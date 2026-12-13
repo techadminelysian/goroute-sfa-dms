@@ -1,21 +1,22 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useAppStore } from '../../data/store';
 import { UserRole } from '../../types';
+import { THEME_CLASSES } from '../../theme/tokens';
+import { resolveDisplayUserCode } from '../../utils/userCode';
+import { GroPulseLogo } from '../common/GroPulseLogo';
 import {
   Shield,
   Settings,
   RefreshCw,
   Sparkles,
   Database,
-  User,
   LogOut,
   LogIn,
-  KeyRound,
   Sun,
   Moon,
   Languages
 } from 'lucide-react';
-import { sanitizeMobileNumber, isTenantSettingsAuthorized, isOnboardingAuthorized, isMobileOnlyRole } from '../../utils/authClient';
+import { isTenantSettingsAuthorized, isOnboardingAuthorized, isMobileOnlyRole } from '../../utils/authClient';
 
 interface HeaderProps {
   onOpenOnboarding: () => void;
@@ -32,7 +33,6 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenAuth,
 }) => {
   const {
-    activeTenant,
     activeRole,
     currentUser,
     isAuthenticated,
@@ -45,12 +45,14 @@ export const Header: React.FC<HeaderProps> = ({
     logout
   } = useAppStore();
 
-  const roleLabelMap: Record<UserRole, { label: string; platform: 'WEB' | 'MOBILE' }> = {
+  const [confirmingReset, setConfirmingReset] = useState(false);
+
+  const roleLabelMap: Record<UserRole, { label: string; platform: 'WEB' | 'MOBILE' | 'BOTH' }> = {
     ADMIN: { label: 'Admin', platform: 'WEB' },
     SUB_ADMIN: { label: 'Sub-Admin', platform: 'WEB' },
     BILLING: { label: 'Billing Executive', platform: 'WEB' },
     ORDER_PUNCHER: { label: 'Order Puncher', platform: 'WEB' },
-    DISPATCHER: { label: 'Dispatcher', platform: 'MOBILE' },
+    DISPATCHER: { label: 'Dispatcher', platform: 'BOTH' },
     ACCOUNTANT: { label: 'Accountant', platform: 'WEB' },
     DISTRIBUTOR: { label: 'Distributor', platform: 'MOBILE' },
     SALES_EXECUTIVE: { label: 'Sales Executive', platform: 'MOBILE' },
@@ -62,85 +64,79 @@ export const Header: React.FC<HeaderProps> = ({
   const roleInfo = roleLabelMap[userAssignedRole] || { label: userAssignedRole, platform: 'WEB' };
   const isMobileUserRole = isMobileOnlyRole(userAssignedRole);
 
-  // Super-admin / backend developer check strictly scoped to user ID / mobile 7830260134
   const isSuperTechAdmin = isTenantSettingsAuthorized(currentUser);
-  // Onboarding Wizard check strictly scoped to user Yash Sharma
   const isYashSharma = isOnboardingAuthorized(currentUser);
 
   return (
-    <header className="sticky top-0 z-40 bg-slate-950 border-b border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-slate-200 shadow-sm">
+    <header className={THEME_CLASSES.headerBar}>
       {/* Left: Single Client Branding */}
       <div className="flex items-center gap-3">
-        {/* Brand Logo & Name */}
         <div className="flex items-center gap-2.5">
-          <div
-            className="w-8 h-8 rounded-lg flex items-center justify-center p-1.5 shadow-inner font-black text-white text-xs uppercase"
-            style={{ backgroundColor: activeTenant?.accent_color || '#2563eb' }}
-          >
-            GR
-          </div>
+          <GroPulseLogo size="md" />
           <div>
-            <div className="text-sm font-bold tracking-tight text-white leading-none flex items-center gap-2">
-              Go Route
+            <div className="text-sm font-bold tracking-tight text-fg-emphasized leading-none flex items-center gap-2">
+              GroPulse
             </div>
-            <div className="text-[10px] font-semibold text-slate-400 mt-0.5">
-              Distributor Operations Console
+            <div className="text-[10px] font-semibold text-fg-muted mt-0.5">
+              Enterprise Suite
             </div>
           </div>
         </div>
       </div>
 
-      {/* Right Controls: User Profile, Role Simulator, Device View Toggle, Settings */}
+      {/* Right Controls */}
       <div className="flex items-center gap-2 flex-wrap">
         {/* Authenticated User Profile Badge & Sign In/Out */}
         {isAuthenticated && currentUser ? (
-          <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-xs">
-            <div className="w-5 h-5 rounded-full bg-blue-600/30 text-blue-300 border border-blue-500/40 flex items-center justify-center font-bold text-[10px]">
+          <div className="flex items-center gap-2 bg-muted border border-border-strong rounded-lg px-2.5 py-1 text-xs">
+            <div className="w-5 h-5 rounded-md bg-brand-subtle text-brand-fg border border-brand-border flex items-center justify-center font-bold text-[10px]">
               {currentUser.name.charAt(0)}
             </div>
             <div className="flex flex-col">
-              <span className="text-[11px] font-semibold text-white leading-tight">
+              <span className="text-[11px] font-semibold text-fg-emphasized leading-tight">
                 {currentUser.name}
               </span>
-              <span className="text-[9px] font-mono text-slate-400">
-                +91 {currentUser.mobile_number || 'N/A'} • {currentUser.role}
+              <span className="text-[9px] font-mono text-fg-muted tabular-nums">
+                {resolveDisplayUserCode(currentUser)} • {currentUser.role}
               </span>
             </div>
             <button
+              type="button"
               onClick={() => {
                 logout();
                 if (onOpenAuth) onOpenAuth();
               }}
-              className="ml-1.5 p-1 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded transition-colors flex items-center gap-1"
+              className="ml-1 px-1.5 py-1 text-fg-muted hover:text-destructive-fg hover:bg-destructive-subtle rounded transition-colors flex items-center gap-1 cursor-pointer"
               title="Sign Out of Session"
             >
               <LogOut size={13} />
-              <span className="text-[10px] text-slate-400 hover:text-rose-400">Logout</span>
+              <span className="text-[10px] font-medium">Logout</span>
             </button>
           </div>
         ) : (
           <button
+            type="button"
             onClick={onOpenAuth}
-            className="px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 bg-blue-600 hover:bg-blue-500 text-white transition-all shadow-sm"
+            className={THEME_CLASSES.buttonPrimary}
           >
             <LogIn size={13} />
             <span>Sign In</span>
           </button>
         )}
 
-        {/* Static Logged-in User Role Badge (Role switching dropdown removed) */}
-        <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1 text-xs">
-          <Shield size={13} className="text-blue-400" />
-          <span className="text-[11px] text-slate-400 font-medium">Role:</span>
-          <span className="font-semibold text-white bg-slate-800 border border-slate-700/80 px-2 py-0.5 rounded text-[11px] flex items-center gap-1">
+        {/* Logged-in User Role Badge */}
+        <div className="flex items-center gap-1.5 bg-muted border border-border-strong rounded-lg px-2.5 py-1 text-xs">
+          <Shield size={13} className="text-brand-fg" />
+          <span className="text-[11px] text-fg-muted font-medium">Role:</span>
+          <span className="font-semibold text-fg-emphasized bg-surface border border-border-strong px-2 py-0.5 rounded text-[11px] flex items-center gap-1">
             <span>{roleInfo.label}</span>
-            <span className="text-[9px] font-mono text-slate-400 font-normal">({roleInfo.platform})</span>
+            <span className="text-[9px] font-mono text-fg-muted font-normal">({roleInfo.platform})</span>
           </span>
         </div>
 
         {/* Theme Selector: Light and Dark Options */}
-        <div 
-          className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-xs shadow-xs"
+        <div
+          className="flex items-center bg-muted border border-border-strong rounded-lg p-0.5 text-xs"
           role="radiogroup"
           aria-label="UI Theme Options"
         >
@@ -149,37 +145,37 @@ export const Header: React.FC<HeaderProps> = ({
             role="radio"
             aria-checked={theme === 'light'}
             onClick={() => setTheme('light')}
-            className={`px-2 py-1 rounded-md font-medium text-xs flex items-center gap-1.5 transition-all ${
+            className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
               theme === 'light'
-                ? 'bg-[#EFF6FF] text-[#1E40AF] border border-[#BFDBFE] font-semibold shadow-xs'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                ? 'bg-surface text-brand-fg border border-border-strong font-semibold shadow-xs'
+                : 'text-fg-muted hover:text-fg-emphasized border border-transparent font-medium'
             }`}
-            title="Switch to Haute-Minimalist Executive Light Theme"
+            title="Switch to Light Theme"
           >
-            <Sun size={13} className={theme === 'light' ? 'text-[#1E40AF]' : 'text-slate-400'} />
-            <span className="hidden sm:inline font-semibold">Light</span>
+            <Sun size={13} className={theme === 'light' ? 'text-brand-fg' : 'text-fg-muted'} />
+            <span className="hidden sm:inline">Light</span>
           </button>
           <button
             type="button"
             role="radio"
             aria-checked={theme === 'dark'}
             onClick={() => setTheme('dark')}
-            className={`px-2 py-1 rounded-md font-medium text-xs flex items-center gap-1.5 transition-all ${
+            className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
               theme === 'dark'
-                ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40 font-semibold shadow-xs'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                ? 'bg-surface text-brand-fg border border-border-strong font-semibold shadow-xs'
+                : 'text-fg-muted hover:text-fg-emphasized border border-transparent font-medium'
             }`}
-            title="Switch to Dark Theme (Current Default)"
+            title="Switch to Dark Theme"
           >
-            <Moon size={13} className={theme === 'dark' ? 'text-blue-400' : 'text-slate-400'} />
-            <span className="hidden sm:inline font-semibold">Dark</span>
+            <Moon size={13} className={theme === 'dark' ? 'text-brand-fg' : 'text-fg-muted'} />
+            <span className="hidden sm:inline">Dark</span>
           </button>
         </div>
 
-        {/* Language Selector: English vs Hindi (Restricted strictly to Commission Agents and Dispatchers) */}
+        {/* Language Selector (Mobile-only roles) */}
         {isMobileUserRole && (
           <div
-            className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-xs shadow-xs"
+            className="flex items-center bg-muted border border-border-strong rounded-lg p-0.5 text-xs"
             role="radiogroup"
             aria-label="Language Options"
           >
@@ -188,14 +184,14 @@ export const Header: React.FC<HeaderProps> = ({
               role="radio"
               aria-checked={language === 'en'}
               onClick={() => setLanguage('en')}
-              className={`px-2 py-1 rounded-md font-bold text-xs flex items-center gap-1 transition-all ${
+              className={`px-2 py-1 rounded-md font-bold text-xs flex items-center gap-1 transition-colors cursor-pointer ${
                 language === 'en'
-                  ? 'bg-blue-600 text-white shadow-xs'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-brand-solid text-white'
+                  : 'text-fg-muted hover:text-fg'
               }`}
               title="Switch Language to English"
             >
-              <Languages size={13} className={language === 'en' ? 'text-white' : 'text-slate-400'} />
+              <Languages size={13} className={language === 'en' ? 'text-white' : 'text-fg-muted'} />
               <span>EN</span>
             </button>
             <button
@@ -203,10 +199,10 @@ export const Header: React.FC<HeaderProps> = ({
               role="radio"
               aria-checked={language === 'hi'}
               onClick={() => setLanguage('hi')}
-              className={`px-2.5 py-1 rounded-md font-bold text-xs flex items-center gap-1 transition-all ${
+              className={`px-2.5 py-1 rounded-md font-bold text-xs flex items-center gap-1 transition-colors cursor-pointer ${
                 language === 'hi'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-success-solid text-white'
+                  : 'text-fg-muted hover:text-fg'
               }`}
               title="हिंदी भाषा में बदलें (Switch to Hindi)"
             >
@@ -215,20 +211,20 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         )}
 
-        {/* Technical & Super-Admin Exclusive Controls (Visible only to User ID / Mobile: 7830260134) */}
+        {/* Technical & Super-Admin Exclusive Controls */}
         {isSuperTechAdmin && (
-          <div className="flex items-center gap-1.5 pl-1.5 border-l border-slate-800">
-            {/* Firestore Database Connection & Seeding Button */}
+          <div className="flex items-center gap-1.5 pl-1.5 border-l border-border-strong">
             <button
+              type="button"
               onClick={onOpenFirebaseModal}
-              className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-all ${
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
                 firebaseStatus === 'CONNECTED'
-                  ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/60'
+                  ? 'bg-success-subtle border-success-border text-success-fg'
                   : firebaseStatus === 'SYNCING'
-                  ? 'bg-blue-950/60 border-blue-500/40 text-blue-300 animate-pulse'
+                  ? 'bg-info-subtle border-info-border text-info-fg'
                   : firebaseStatus === 'PERMISSION_DENIED'
-                  ? 'bg-amber-950/60 border-amber-500/40 text-amber-300 hover:bg-amber-900/60'
-                  : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                  ? 'bg-warning-subtle border-warning-border text-warning-fg'
+                  : 'bg-surface border-border-strong text-fg hover:bg-muted'
               }`}
               title={
                 firebaseStatus === 'PERMISSION_DENIED'
@@ -236,16 +232,7 @@ export const Header: React.FC<HeaderProps> = ({
                   : 'Cloud Firestore Database Connection & Initial Seeder'
               }
             >
-              <Database
-                size={14}
-                className={
-                  firebaseStatus === 'CONNECTED'
-                    ? 'text-emerald-400'
-                    : firebaseStatus === 'PERMISSION_DENIED'
-                    ? 'text-amber-400'
-                    : 'text-blue-400'
-                }
-              />
+              <Database size={14} />
               <span className="hidden sm:inline">
                 {firebaseStatus === 'CONNECTED'
                   ? 'Firestore'
@@ -256,32 +243,32 @@ export const Header: React.FC<HeaderProps> = ({
                   : 'Firestore DB'}
               </span>
               <span
-                className={`w-1.5 h-1.5 rounded-full ${
+                className={`w-2 h-2 rounded-full ${
                   firebaseStatus === 'CONNECTED'
-                    ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]'
+                    ? 'bg-success-solid'
                     : firebaseStatus === 'SYNCING'
-                    ? 'bg-blue-400 animate-ping'
+                    ? 'bg-info-solid'
                     : firebaseStatus === 'PERMISSION_DENIED'
-                    ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]'
-                    : 'bg-slate-500'
+                    ? 'bg-warning-solid'
+                    : 'bg-fg-subtle'
                 }`}
               />
             </button>
 
-            {/* Client System Setup */}
             <button
+              type="button"
               onClick={onOpenSettings}
-              className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700 transition-all"
+              className="p-1.5 rounded-lg bg-surface border border-border-strong text-fg-muted hover:text-fg hover:bg-muted transition-colors cursor-pointer"
               title="Distributor Settings (Credit limits, Claim window, Accounting integration)"
             >
               <Settings size={16} />
             </button>
 
-            {/* Run Setup Wizard - Strictly accessible to user Yash Sharma */}
             {isYashSharma && (
               <button
+                type="button"
                 onClick={onOpenOnboarding}
-                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 bg-blue-600 hover:bg-blue-500 text-white transition-all shadow-sm"
+                className={THEME_CLASSES.buttonPrimary}
                 title="Run System Setup Wizard"
               >
                 <Sparkles size={14} />
@@ -289,22 +276,40 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
 
-            {/* Reset Store Data */}
-            <button
-              onClick={() => {
-                if (confirm('Reset distributor data to defaults?')) {
-                  resetStoreToDefault();
-                }
-              }}
-              className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-500 hover:text-amber-400 transition-all"
-              title="Reset Store Data (Backend Admin Only)"
-            >
-              <RefreshCw size={14} />
-            </button>
+            {confirmingReset ? (
+              <div className="flex items-center gap-1 bg-destructive-subtle border border-destructive-border rounded-lg px-2 py-1 text-[11px]">
+                <span className="text-destructive-fg font-semibold">Reset?</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetStoreToDefault();
+                    setConfirmingReset(false);
+                  }}
+                  className="px-1.5 py-0.5 rounded bg-destructive-solid text-white font-semibold cursor-pointer"
+                >
+                  Yes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingReset(false)}
+                  className="px-1.5 py-0.5 rounded bg-surface border border-border text-fg font-medium cursor-pointer"
+                >
+                  No
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingReset(true)}
+                className="p-1.5 rounded-lg bg-surface border border-border-strong text-fg-muted hover:text-warning-fg hover:bg-muted transition-colors cursor-pointer"
+                title="Reset Store Data (Backend Admin Only)"
+              >
+                <RefreshCw size={14} />
+              </button>
+            )}
           </div>
         )}
       </div>
     </header>
   );
 };
-

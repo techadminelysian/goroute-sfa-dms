@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
 import { DistributorInstitution } from '../../types';
+import { THEME_CLASSES } from '../../theme/tokens';
+import { resolveDisplayUserCode } from '../../utils/userCode';
 import {
   Building2,
   X,
@@ -8,10 +10,8 @@ import {
   AlertCircle,
   FileText,
   CreditCard,
-  MapPin,
   Phone,
   Mail,
-  User,
   Shield,
   ArrowRight,
   Plus,
@@ -71,7 +71,6 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
     setCreatedClient(null);
   };
 
-  // Reset form whenever modal opens so it never displays stale completed card
   useEffect(() => {
     if (isOpen) {
       handleResetForm();
@@ -85,7 +84,6 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
 
   if (!isOpen) return null;
 
-  // Auto-derive PAN from GSTIN if 15 chars (chars 3 to 12)
   const handleGstinChange = (val: string) => {
     const clean = val.toUpperCase().trim();
     setGstin(clean);
@@ -100,7 +98,6 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
     if (!name.trim()) errs.name = 'Firm / Entity name is required';
     if (!contactPerson.trim()) errs.contactPerson = 'Contact person / Key representative is required';
 
-    // Strict Phone validation using Indian mobile standard
     const phoneVal = validatePhoneNumber(phone, true);
     if (!phoneVal.isValid) {
       errs.phone = phoneVal.error || 'Valid 10-digit Indian mobile number is required (starts with 6-9)';
@@ -188,30 +185,29 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
       created_at: new Date().toISOString(),
     };
 
-    // Save directly to distributors collection in DB / store
     addDistributor(newClient);
     setCreatedClient(newClient);
   };
 
   return (
-    <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-slate-900 border border-slate-700/80 rounded-2xl p-6 max-w-2xl w-full space-y-5 shadow-2xl animate-fadeIn my-6">
+    <div className="fixed inset-0 bg-[rgba(9,11,14,0.55)] backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
+      <div className="modal-panel rounded-2xl p-6 max-w-2xl w-full space-y-5 my-6">
         {/* Header */}
-        <div className="flex items-start justify-between pb-3 border-b border-slate-800">
+        <div className="flex items-start justify-between pb-3 border-b border-border">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-purple-950/80 border border-purple-800/80 text-purple-400 flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-brand-subtle border border-brand-border text-brand-fg flex items-center justify-center shrink-0">
               <Building2 size={20} />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="font-bold text-white text-base">
+                <h3 className="font-bold text-fg-emphasized text-base">
                   Onboard Distributor / Institution
                 </h3>
-                <span className="px-2 py-0.5 rounded font-semibold text-[10px] bg-purple-950 text-purple-300 border border-purple-800/60">
+                <span className={THEME_CLASSES.badgeBrand}>
                   BE Direct Client
                 </span>
               </div>
-              <p className="text-xs text-slate-400 mt-0.5">
+              <p className="text-xs text-fg-muted mt-0.5">
                 Standard FMCG commercial setup • Direct order punching without Commission Agent or Beat mapping
               </p>
             </div>
@@ -219,7 +215,7 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
           <button
             type="button"
             onClick={handleModalClose}
-            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+            className="p-1.5 text-fg-muted hover:text-fg hover:bg-muted rounded-lg transition-colors cursor-pointer"
           >
             <X size={18} />
           </button>
@@ -227,37 +223,37 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
 
         {/* Success Screen */}
         {createdClient ? (
-          <div className="p-6 bg-slate-950 rounded-xl border border-emerald-800/60 text-center space-y-4 animate-fadeIn">
-            <div className="w-12 h-12 bg-emerald-950 border border-emerald-600 rounded-full flex items-center justify-center mx-auto text-emerald-400">
+          <div className="p-6 bg-muted rounded-xl border border-success-border text-center space-y-4">
+            <div className="w-12 h-12 bg-success-subtle border border-success-border rounded-full flex items-center justify-center mx-auto text-success-fg">
               <CheckCircle2 size={24} />
             </div>
             <div>
-              <h4 className="text-sm font-bold text-white">Client Successfully Onboarded!</h4>
-              <p className="text-xs text-slate-400 mt-1">
-                <strong className="text-emerald-300">{createdClient.name}</strong> ({createdClient.code}) is now active as a {createdClient.channel === 'DISTRIBUTOR' ? 'Distributor' : 'Institution'}.
+              <h4 className="text-sm font-bold text-fg-emphasized">Client Successfully Onboarded!</h4>
+              <p className="text-xs text-fg-muted mt-1">
+                <strong className="text-success-fg">{createdClient.name}</strong> ({createdClient.code}) is now active as a {createdClient.channel === 'DISTRIBUTOR' ? 'Distributor' : 'Institution'}.
               </p>
             </div>
 
-            <div className="p-3 bg-slate-900 border border-slate-800 rounded-lg text-left text-xs space-y-1.5 max-w-md mx-auto font-mono text-slate-300">
+            <div className="p-3 bg-surface border border-border rounded-lg text-left text-xs space-y-1.5 max-w-md mx-auto font-mono text-fg">
               <div className="flex justify-between">
-                <span className="text-slate-500">Client Code:</span>
-                <span className="text-amber-400 font-bold">{createdClient.code}</span>
+                <span className="text-fg-muted">Client Code:</span>
+                <span className="text-warning-fg font-bold">{createdClient.code}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-500">Channel:</span>
-                <span className="text-purple-300">{createdClient.channel}</span>
+                <span className="text-fg-muted">Channel:</span>
+                <span className="text-brand-fg font-semibold">{createdClient.channel}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-500">Credit Limit:</span>
-                <span className="text-emerald-400 font-bold">₹{createdClient.credit_limit.toLocaleString('en-IN')}</span>
+                <span className="text-fg-muted">Credit Limit:</span>
+                <span className="text-success-fg font-bold tabular-nums">₹{createdClient.credit_limit.toLocaleString('en-IN')}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-500">Payment Terms:</span>
+                <span className="text-fg-muted">Payment Terms:</span>
                 <span>{createdClient.credit_days || 0} Days</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-500">Beat Management:</span>
-                <span className="text-slate-400">Direct / None (BE Managed)</span>
+                <span className="text-fg-muted">Beat Management:</span>
+                <span className="text-fg-muted">Direct / None (BE Managed)</span>
               </div>
             </div>
 
@@ -265,7 +261,7 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
               <button
                 type="button"
                 onClick={handleResetForm}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 + Onboard Another
               </button>
@@ -277,7 +273,7 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
                   if (onSuccess && client) onSuccess(client, true);
                   onClose();
                 }}
-                className="px-5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs transition-all shadow-md flex items-center gap-1.5 cursor-pointer"
+                className={THEME_CLASSES.buttonPrimary}
               >
                 <span>Punch Order for this Client</span>
                 <ArrowRight size={14} />
@@ -288,24 +284,24 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
           <form onSubmit={handleSubmit} className="space-y-4">
             {/* Channel Selection */}
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                Client Classification (FMCG Segment) <span className="text-rose-400">*</span>
+              <label className="block text-xs font-semibold text-fg mb-1.5">
+                Client Classification (FMCG Segment) <span className="text-destructive-fg">*</span>
               </label>
               <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
                   onClick={() => setChannel('DISTRIBUTOR')}
-                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
                     channel === 'DISTRIBUTOR'
-                      ? 'bg-purple-950/70 border-purple-500 text-white shadow-sm'
-                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                      ? 'bg-brand-subtle border-brand-border text-fg-emphasized'
+                      : 'bg-muted border-border text-fg-muted hover:text-fg'
                   }`}
                 >
                   <div className="font-bold text-xs flex items-center gap-1.5">
-                    <Building2 size={14} className={channel === 'DISTRIBUTOR' ? 'text-purple-400' : 'text-slate-500'} />
+                    <Building2 size={14} className={channel === 'DISTRIBUTOR' ? 'text-brand-fg' : 'text-fg-muted'} />
                     <span>Distributor / Super Stockist</span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-1">
+                  <p className="text-[11px] text-fg-muted mt-1">
                     B2B regional stockist, redistribution point, or wholesale agency.
                   </p>
                 </button>
@@ -313,66 +309,62 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
                 <button
                   type="button"
                   onClick={() => setChannel('INSTITUTIONAL')}
-                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
                     channel === 'INSTITUTIONAL'
-                      ? 'bg-purple-950/70 border-purple-500 text-white shadow-sm'
-                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                      ? 'bg-brand-subtle border-brand-border text-fg-emphasized'
+                      : 'bg-muted border-border text-fg-muted hover:text-fg'
                   }`}
                 >
                   <div className="font-bold text-xs flex items-center gap-1.5">
-                    <Shield size={14} className={channel === 'INSTITUTIONAL' ? 'text-purple-400' : 'text-slate-500'} />
+                    <Shield size={14} className={channel === 'INSTITUTIONAL' ? 'text-brand-fg' : 'text-fg-muted'} />
                     <span>Institutional Client</span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-1">
+                  <p className="text-[11px] text-fg-muted mt-1">
                     Hospitals, corporate canteens, hotels, armed forces mess, or educational bodies.
                   </p>
                 </button>
               </div>
             </div>
 
-            {/* Section 1: Entity Name & Key Contact */}
+            {/* Section 1 */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  Firm / Trade Legal Name <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-fg mb-1">
+                  Firm / Trade Legal Name <span className="text-destructive-fg">*</span>
                 </label>
                 <input
                   type="text"
                   placeholder="e.g. Apex Super Distributors Pvt Ltd"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className={`w-full bg-slate-950 border rounded-lg px-3 py-1.5 text-xs text-white outline-none placeholder:text-slate-600 ${
-                    errors.name ? 'border-rose-500 focus:border-rose-400' : 'border-slate-800 focus:border-purple-500'
-                  }`}
+                  className={`${THEME_CLASSES.input} w-full py-1.5 ${errors.name ? 'border-destructive-solid' : ''}`}
                 />
-                {errors.name && <p className="text-[10px] text-rose-400 mt-0.5">{errors.name}</p>}
+                {errors.name && <p className="text-[10px] text-destructive-fg mt-0.5">{errors.name}</p>}
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  Contact Person / Authorized Rep <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-fg mb-1">
+                  Contact Person / Authorized Rep <span className="text-destructive-fg">*</span>
                 </label>
                 <input
                   type="text"
                   placeholder="e.g. Rajesh Khurana (Managing Partner)"
                   value={contactPerson}
                   onChange={(e) => setContactPerson(e.target.value)}
-                  className={`w-full bg-slate-950 border rounded-lg px-3 py-1.5 text-xs text-white outline-none placeholder:text-slate-600 ${
-                    errors.contactPerson ? 'border-rose-500 focus:border-rose-400' : 'border-slate-800 focus:border-purple-500'
-                  }`}
+                  className={`${THEME_CLASSES.input} w-full py-1.5 ${errors.contactPerson ? 'border-destructive-solid' : ''}`}
                 />
-                {errors.contactPerson && <p className="text-[10px] text-rose-400 mt-0.5">{errors.contactPerson}</p>}
+                {errors.contactPerson && <p className="text-[10px] text-destructive-fg mt-0.5">{errors.contactPerson}</p>}
               </div>
             </div>
 
-            {/* Section 2: Contact Numbers */}
+            {/* Section 2 */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  Mobile / Phone Number <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-fg mb-1">
+                  Mobile / Phone Number <span className="text-destructive-fg">*</span>
                 </label>
                 <div className="relative">
-                  <Phone size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
+                  <Phone size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle" />
                   <input
                     type="tel"
                     maxLength={10}
@@ -397,13 +389,11 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
                         }
                       }
                     }}
-                    className={`w-full bg-slate-950 border rounded-lg pl-9 pr-3 py-1.5 text-xs text-white font-mono outline-none placeholder:text-slate-600 ${
-                      errors.phone ? 'border-rose-500 focus:border-rose-400' : 'border-slate-800 focus:border-purple-500'
-                    }`}
+                    className={`${THEME_CLASSES.input} w-full pl-9 pr-3 py-1.5 font-mono ${errors.phone ? 'border-destructive-solid' : ''}`}
                   />
                 </div>
                 {errors.phone && (
-                  <p className="text-[10px] text-rose-400 mt-1 flex items-center gap-1">
+                  <p className="text-[10px] text-destructive-fg mt-1 flex items-center gap-1">
                     <AlertCircle size={11} className="shrink-0" />
                     <span>{errors.phone}</span>
                   </p>
@@ -411,71 +401,63 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                <label className="block text-xs font-semibold text-fg mb-1">
                   Official Email Address (Optional)
                 </label>
                 <div className="relative">
-                  <Mail size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
+                  <Mail size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle" />
                   <input
                     type="email"
                     placeholder="accounts@apexdistributors.com"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-purple-500 rounded-lg pl-9 pr-3 py-1.5 text-xs text-white outline-none placeholder:text-slate-600"
+                    className={`${THEME_CLASSES.input} w-full pl-9 pr-3 py-1.5`}
                   />
                 </div>
               </div>
             </div>
 
             {/* Section 3: Tax & Regulatory Compliance */}
-            <div className="p-3 bg-slate-950/70 border border-slate-800/80 rounded-xl space-y-2.5">
-              <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                <FileText size={12} className="text-purple-400" />
-                <span>Tax & Statutory Compliance</span>
+            <div className="p-3 bg-muted border border-border rounded-xl space-y-2.5">
+              <div className="text-[11px] font-bold text-fg-muted uppercase tracking-wider flex items-center gap-1.5">
+                <FileText size={12} className="text-brand-fg" />
+                <span>Tax &amp; Statutory Compliance</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    GSTIN (15 Digits)
-                  </label>
+                  <label className="block text-[11px] text-fg-muted mb-1">GSTIN (15 Digits)</label>
                   <input
                     type="text"
                     maxLength={15}
                     placeholder="07AAAAA0000A1Z5"
                     value={gstin}
                     onChange={(e) => handleGstinChange(e.target.value)}
-                    className={`w-full bg-slate-900 border rounded-lg px-2.5 py-1 text-xs text-white font-mono uppercase outline-none placeholder:text-slate-600 ${
-                      errors.gstin ? 'border-rose-500' : 'border-slate-800 focus:border-purple-500'
-                    }`}
+                    className={`${THEME_CLASSES.input} w-full py-1 font-mono uppercase ${errors.gstin ? 'border-destructive-solid' : ''}`}
                   />
-                  {errors.gstin && <p className="text-[9px] text-rose-400 mt-0.5">{errors.gstin}</p>}
+                  {errors.gstin && <p className="text-[9px] text-destructive-fg mt-0.5">{errors.gstin}</p>}
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    PAN Number (10 Digits)
-                  </label>
+                  <label className="block text-[11px] text-fg-muted mb-1">PAN Number (10 Digits)</label>
                   <input
                     type="text"
                     maxLength={10}
                     placeholder="ABCDE1234F"
                     value={pan}
                     onChange={(e) => setPan(e.target.value.toUpperCase().trim())}
-                    className="w-full bg-slate-900 border border-slate-800 focus:border-purple-500 rounded-lg px-2.5 py-1 text-xs text-white font-mono uppercase outline-none placeholder:text-slate-600"
+                    className={`${THEME_CLASSES.input} w-full py-1 font-mono uppercase`}
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    FSSAI License No. (14 Digits)
-                  </label>
+                  <label className="block text-[11px] text-fg-muted mb-1">FSSAI License No. (14 Digits)</label>
                   <input
                     type="text"
                     maxLength={14}
                     placeholder="10019011000123"
                     value={fssai}
                     onChange={(e) => setFssai(e.target.value.trim())}
-                    className="w-full bg-slate-900 border border-slate-800 focus:border-purple-500 rounded-lg px-2.5 py-1 text-xs text-white font-mono outline-none placeholder:text-slate-600"
+                    className={`${THEME_CLASSES.input} w-full py-1 font-mono`}
                   />
                 </div>
               </div>
@@ -484,68 +466,64 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
             {/* Section 4: Address & Delivery Point */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div className="sm:col-span-2">
-                <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  Delivery / Godown Address <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-fg mb-1">
+                  Delivery / Godown Address <span className="text-destructive-fg">*</span>
                 </label>
                 <input
                   type="text"
                   placeholder="Plot 45, Okhla Industrial Area Phase II"
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  className={`w-full bg-slate-950 border rounded-lg px-3 py-1.5 text-xs text-white outline-none placeholder:text-slate-600 ${
-                    errors.address ? 'border-rose-500' : 'border-slate-800 focus:border-purple-500'
-                  }`}
+                  className={`${THEME_CLASSES.input} w-full py-1.5 ${errors.address ? 'border-destructive-solid' : ''}`}
                 />
-                {errors.address && <p className="text-[10px] text-rose-400 mt-0.5">{errors.address}</p>}
+                {errors.address && <p className="text-[10px] text-destructive-fg mt-0.5">{errors.address}</p>}
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  City <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-fg mb-1">
+                  City <span className="text-destructive-fg">*</span>
                 </label>
                 <input
                   type="text"
                   placeholder="New Delhi"
                   value={city}
                   onChange={(e) => setCity(e.target.value)}
-                  className={`w-full bg-slate-950 border rounded-lg px-3 py-1.5 text-xs text-white outline-none placeholder:text-slate-600 ${
-                    errors.city ? 'border-rose-500' : 'border-slate-800 focus:border-purple-500'
-                  }`}
+                  className={`${THEME_CLASSES.input} w-full py-1.5 ${errors.city ? 'border-destructive-solid' : ''}`}
                 />
-                {errors.city && <p className="text-[10px] text-rose-400 mt-0.5">{errors.city}</p>}
+                {errors.city && <p className="text-[10px] text-destructive-fg mt-0.5">{errors.city}</p>}
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">State / Territory</label>
+                <label className="block text-[11px] text-fg-muted mb-1">State / Territory</label>
                 <input
                   type="text"
                   value={stateName}
                   onChange={(e) => setStateName(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 focus:border-purple-500 rounded-lg px-3 py-1.5 text-xs text-white outline-none"
+                  className={`${THEME_CLASSES.input} w-full py-1.5`}
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Pincode</label>
+                <label className="block text-[11px] text-fg-muted mb-1">Pincode</label>
                 <input
                   type="text"
                   maxLength={6}
                   placeholder="110020"
                   value={pincode}
                   onChange={(e) => setPincode(e.target.value.replace(/\D/g, ''))}
-                  className="w-full bg-slate-950 border border-slate-800 focus:border-purple-500 rounded-lg px-3 py-1.5 text-xs text-white outline-none font-mono"
+                  className={`${THEME_CLASSES.input} w-full py-1.5 font-mono`}
                 />
-                {errors.pincode && <p className="text-[10px] text-rose-400 mt-0.5">{errors.pincode}</p>}
+                {errors.pincode && <p className="text-[10px] text-destructive-fg mt-0.5">{errors.pincode}</p>}
               </div>
 
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Mapped Dispatch Point / Depot</label>
+                <label className="block text-[11px] text-fg-muted mb-1">Mapped Dispatch Point / Depot</label>
                 <select
                   value={dispatchPointId}
                   onChange={(e) => setDispatchPointId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 focus:border-purple-500 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
+                  className={`${THEME_CLASSES.select} w-full py-1.5`}
                 >
                   {dispatchPoints.map((dp) => (
                     <option key={dp.id} value={dp.id}>
@@ -557,15 +535,15 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
             </div>
 
             {/* Section 5: Commercial Terms */}
-            <div className="p-3 bg-purple-950/30 border border-purple-900/60 rounded-xl space-y-2">
-              <div className="text-[11px] font-bold text-purple-300 uppercase tracking-wider flex items-center gap-1.5">
-                <CreditCard size={12} className="text-purple-400" />
-                <span>Commercial & Credit Terms</span>
+            <div className="p-3 bg-info-muted border border-info-border rounded-xl space-y-2">
+              <div className="text-[11px] font-bold text-info-fg uppercase tracking-wider flex items-center gap-1.5">
+                <CreditCard size={12} />
+                <span>Commercial &amp; Credit Terms</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] text-slate-300 mb-1">
-                    Approved Credit Limit (₹) <span className="text-rose-400">*</span>
+                  <label className="block text-[11px] text-fg mb-1">
+                    Approved Credit Limit (₹) <span className="text-destructive-fg">*</span>
                   </label>
                   <input
                     type="number"
@@ -573,21 +551,21 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
                     step={10000}
                     value={creditLimit}
                     onChange={(e) => setCreditLimit(Number(e.target.value))}
-                    className="w-full bg-slate-900 border border-slate-800 focus:border-purple-500 rounded-lg px-3 py-1.5 text-xs text-emerald-400 font-bold outline-none"
+                    className={`${THEME_CLASSES.input} w-full py-1.5 text-success-fg font-bold font-mono tabular-nums`}
                   />
-                  <p className="text-[10px] text-slate-500 mt-0.5">
+                  <p className="text-[10px] text-fg-subtle mt-0.5">
                     Orders beyond this will trigger an advisory alert for Billing Executives.
                   </p>
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-300 mb-1">
+                  <label className="block text-[11px] text-fg mb-1">
                     Payment Terms / Credit Days
                   </label>
                   <select
                     value={creditDays}
                     onChange={(e) => setCreditDays(Number(e.target.value))}
-                    className="w-full bg-slate-900 border border-slate-800 focus:border-purple-500 rounded-lg px-3 py-1.5 text-xs text-white outline-none"
+                    className={`${THEME_CLASSES.select} w-full py-1.5`}
                   >
                     <option value={0}>Immediate Advance / Spot Cash (0 Days)</option>
                     <option value={7}>7 Days Credit</option>
@@ -602,44 +580,44 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
             </div>
 
             {/* Section 6: Mapped Billing Executive */}
-            <div className="p-3 bg-indigo-950/30 border border-indigo-900/60 rounded-xl space-y-2">
-              <div className="text-[11px] font-bold text-indigo-300 uppercase tracking-wider flex items-center gap-1.5">
-                <UserCheck size={12} className="text-indigo-400" />
+            <div className="p-3 bg-brand-muted border border-brand-border rounded-xl space-y-2">
+              <div className="text-[11px] font-bold text-brand-fg uppercase tracking-wider flex items-center gap-1.5">
+                <UserCheck size={12} />
                 <span>Mapped Billing Executive (BE Verification Desk)</span>
               </div>
               <div>
-                <label className="block text-[11px] text-slate-300 mb-1">
-                  Designated Billing Executive <span className="text-rose-400">*</span>
+                <label className="block text-[11px] text-fg mb-1">
+                  Designated Billing Executive <span className="text-destructive-fg">*</span>
                 </label>
                 <select
                   value={billingExecutiveId}
                   onChange={(e) => setBillingExecutiveId(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-lg px-3 py-1.5 text-xs text-white outline-none"
+                  className={`${THEME_CLASSES.select} w-full py-1.5`}
                 >
                   {users.filter(u => u.role === 'BILLING').map((be) => (
                     <option key={be.id} value={be.id}>
-                      {be.name} ({be.email || be.mobile_number}) {be.id === currentUser?.id ? '• (Current User)' : ''}
+                      {be.name} ({resolveDisplayUserCode(be)}) {be.id === currentUser?.id ? '• (Current User)' : ''}
                     </option>
                   ))}
                 </select>
-                <p className="text-[10px] text-slate-500 mt-1">
-                  Orders placed by or for this distributor route directly to this Billing Executive's desk for order clearance and verification.
+                <p className="text-[10px] text-fg-subtle mt-1">
+                  Orders placed by or for this distributor route directly to this Billing Executive&apos;s desk for order clearance and verification.
                 </p>
               </div>
             </div>
 
             {/* Footer Buttons */}
-            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-800">
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-border">
               <button
                 type="button"
                 onClick={handleModalClose}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="px-5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs transition-all shadow-md flex items-center gap-1.5 cursor-pointer"
+                className={THEME_CLASSES.buttonPrimary}
               >
                 <Plus size={14} />
                 <span>Onboard {channel === 'DISTRIBUTOR' ? 'Distributor' : 'Institution'}</span>

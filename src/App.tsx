@@ -19,10 +19,11 @@ import { TenantSettingsModal } from './components/settings/TenantSettingsModal';
 import { FirebaseConfigModal } from './components/settings/FirebaseConfigModal';
 import { AuthModal } from './components/auth/AuthModal';
 import { isTenantSettingsAuthorized, isOnboardingAuthorized, isMobileOnlyRole, formatRoleDisplayName, getWebPortalBlockedMessage } from './utils/authClient';
+import { THEME_CLASSES } from './theme/tokens';
 import { Languages, ShieldAlert, Smartphone, LogOut } from 'lucide-react';
 
 export default function App() {
-  const { activeTenant, activeRole, isMobilePreview, isAuthenticated, theme, language, setLanguage, currentUser, logout } = useAppStore();
+  const { activeRole, isMobilePreview, isAuthenticated, theme, language, setLanguage, currentUser, logout } = useAppStore();
 
   const isTenantSettingsAllowed = isTenantSettingsAuthorized(currentUser);
   const isOnboardingAllowed = isOnboardingAuthorized(currentUser);
@@ -43,8 +44,8 @@ export default function App() {
   // If user is not authenticated, render full-screen secure authentication gate
   if (!isAuthenticated) {
     return (
-      <div 
-        className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white transition-colors duration-200"
+      <div
+        className="min-h-screen bg-bg text-fg flex flex-col font-sans selection:bg-brand-solid selection:text-white transition-colors duration-200"
         data-theme={theme}
       >
         <AuthModal
@@ -60,27 +61,27 @@ export default function App() {
   if (isMobileOnlyRole(activeRole)) {
     return (
       <div
-        className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center p-6 font-sans"
+        className="min-h-screen bg-bg text-fg flex flex-col items-center justify-center p-6 font-sans"
         data-theme={theme}
       >
-        <div className="max-w-md w-full bg-slate-900 border border-rose-500/40 rounded-2xl p-6 text-center space-y-4 shadow-2xl">
-          <div className="w-16 h-16 rounded-2xl bg-rose-950/70 border border-rose-700/60 text-rose-400 flex items-center justify-center mx-auto">
+        <div className="max-w-md w-full bg-surface border border-destructive-border rounded-2xl p-6 text-center space-y-4 shadow-[var(--shadow-modal)]">
+          <div className="w-16 h-16 rounded-2xl bg-destructive-subtle border border-destructive-border text-destructive-fg flex items-center justify-center mx-auto">
             <ShieldAlert size={32} />
           </div>
           <div className="space-y-1">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-rose-400">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-destructive-fg">
               Web Portal Access Blocked
             </p>
-            <h1 className="text-xl font-bold text-white">
+            <h1 className="text-xl font-bold text-fg-emphasized">
               Mobile Application Required
             </h1>
           </div>
-          <p className="text-xs text-slate-300 leading-relaxed">
+          <p className="text-xs text-fg-muted leading-relaxed">
             {getWebPortalBlockedMessage(activeRole)}
           </p>
-          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs flex items-center justify-between">
-            <span className="text-slate-400">Account Role:</span>
-            <span className="font-semibold text-amber-300 flex items-center gap-1.5">
+          <div className="bg-muted border border-border rounded-xl p-3 text-xs flex items-center justify-between">
+            <span className="text-fg-muted">Account Role:</span>
+            <span className="font-semibold text-warning-fg flex items-center gap-1.5">
               <Smartphone size={13} />
               {formatRoleDisplayName(activeRole)}
             </span>
@@ -91,7 +92,7 @@ export default function App() {
               logout();
               setIsAuthOpen(true);
             }}
-            className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            className={`${THEME_CLASSES.buttonDestructiveSolid} w-full py-2.5`}
           >
             <LogOut size={14} />
             <span>Sign Out & Return to Web Login</span>
@@ -101,11 +102,11 @@ export default function App() {
     );
   }
 
-  // Define module role permissions (strictly Web Portal roles)
+  // Define module role permissions (strictly Web Portal roles + dual-platform DISPATCHER)
   const moduleRoleRules: Record<string, string[]> = {
-    home: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'ACCOUNTANT'],
+    home: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'ACCOUNTANT', 'DISPATCHER'],
     orders: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER'],
-    inventory: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER'],
+    inventory: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'DISPATCHER'],
     billing: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ACCOUNTANT'],
     credit: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'],
     claims: ['ADMIN', 'SUB_ADMIN'],
@@ -120,8 +121,10 @@ export default function App() {
   };
 
   return (
-    <div 
-      className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white transition-colors duration-200"
+    <div
+      className={`${
+        isMobilePreview ? 'min-h-screen' : 'h-screen overflow-hidden'
+      } bg-bg text-fg flex flex-col font-sans selection:bg-brand-solid selection:text-white transition-colors duration-200`}
       data-theme={theme}
     >
       {/* Top Header */}
@@ -140,9 +143,9 @@ export default function App() {
       {/* Main Container */}
       {isMobilePreview ? (
         /* Mobile Field View Container */
-        <main className="flex-1 p-4 flex flex-col items-center justify-center bg-slate-950">
+        <main className="mobile-preview-host flex-1 p-4 flex flex-col items-center justify-center bg-bg">
           <div className="mb-3 w-full max-w-md flex items-center justify-between gap-2 px-1">
-            <span className="text-xs font-semibold text-blue-400 bg-blue-500/10 px-3 py-1 rounded-full border border-blue-500/20">
+            <span className="text-xs font-semibold text-brand-fg bg-brand-subtle px-3 py-1 rounded-md border border-brand-border">
               {language === 'hi'
                 ? `मोबाइल टर्मिनल (${
                     activeRole === 'DISPATCHER'
@@ -165,27 +168,27 @@ export default function App() {
             </span>
 
             {/* Direct Language Switcher in Mobile Mode Top Banner */}
-            <div className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-xs shadow-xs">
+            <div className="flex items-center bg-surface border border-border rounded-lg p-0.5 text-xs">
               <button
                 type="button"
                 onClick={() => setLanguage('en')}
-                className={`px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 ${
+                className={`px-2 py-0.5 rounded text-[11px] font-bold transition-colors flex items-center gap-1 cursor-pointer ${
                   language === 'en'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-brand-solid text-white'
+                    : 'text-fg-muted hover:text-fg'
                 }`}
                 title="Switch to English"
               >
-                <Languages size={12} className={language === 'en' ? 'text-white' : 'text-slate-400'} />
+                <Languages size={12} className={language === 'en' ? 'text-white' : 'text-fg-muted'} />
                 <span>EN</span>
               </button>
               <button
                 type="button"
                 onClick={() => setLanguage('hi')}
-                className={`px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 ${
+                className={`px-2 py-0.5 rounded text-[11px] font-bold transition-colors flex items-center gap-1 cursor-pointer ${
                   language === 'hi'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-success-solid text-white'
+                    : 'text-fg-muted hover:text-fg'
                 }`}
                 title="हिंदी भाषा में बदलें (Switch to Hindi)"
               >
@@ -199,7 +202,7 @@ export default function App() {
         </main>
       ) : (
         /* Desktop Enterprise Layout */
-        <div className="flex-1 flex overflow-hidden">
+        <div className="flex-1 min-h-0 flex overflow-hidden">
           {/* Navigation Sidebar */}
           <Sidebar
             activeModule={activeModule}
@@ -210,7 +213,7 @@ export default function App() {
           />
 
           {/* Main Module Canvas */}
-          <main className="flex-1 p-6 overflow-y-auto bg-slate-950">
+          <main className="flex-1 min-h-0 min-w-0 p-6 overflow-y-auto bg-bg">
             <ErrorBoundary fallbackTitle="Enterprise Module View Notice">
               {!isModuleAllowed(activeModule) ? (
                 <AccessDenied
@@ -268,11 +271,11 @@ export default function App() {
 
       {/* Onboarding Modal Overlay - Strictly restricted to user Yash Sharma */}
       {isOnboardingOpen && isOnboardingAllowed && (
-        <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md overflow-y-auto p-4">
+        <div className="fixed inset-0 z-50 bg-[rgba(9,11,14,0.55)] backdrop-blur-sm overflow-y-auto p-4">
           <div className="relative max-w-4xl mx-auto">
             <button
               onClick={() => setIsOnboardingOpen(false)}
-              className="absolute right-4 top-4 text-slate-400 hover:text-white font-bold text-sm bg-slate-800 px-3 py-1 rounded-lg border border-slate-700 z-10"
+              className={`absolute right-4 top-4 ${THEME_CLASSES.buttonSecondary} z-10`}
             >
               ✕ Close
             </button>
@@ -298,4 +301,3 @@ export default function App() {
     </div>
   );
 }
-

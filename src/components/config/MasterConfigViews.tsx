@@ -1,9 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
-import { Company, DispatchPoint, User, UserRole } from '../../types';
+import { Company, DispatchPoint, User, UserRole, CfsPayoutCycle } from '../../types';
 import { validateStoreName, validateGSTIN } from '../../utils/validators';
 import { generateSecurePassword, isValidMobileNumber, sanitizeMobileNumber, getPlatformForRole } from '../../utils/authClient';
-import { resolveDispatchPointSupervisor, UNMAPPED_DISPATCH_POINT_LABEL } from '../../utils/dispatchRouting';
+import {
+  resolveDispatchPointSupervisor,
+  resolveDefaultIsCentralWarehouse,
+  UNMAPPED_DISPATCH_POINT_LABEL,
+} from '../../utils/dispatchRouting';
+import { generateNextUserCode, resolveDisplayUserCode } from '../../utils/userCode';
 import { CAMappingMatrix } from './CAMappingMatrix';
 import { BEAbsenceRemappingTool } from './BEAbsenceRemappingTool';
 import { CompanySKUAccessMatrix } from './CompanySKUAccessMatrix';
@@ -40,12 +45,24 @@ import {
   Upload,
   FileSpreadsheet,
   CheckSquare,
-  UserCheck
+  UserCheck,
+  Target,
+  Image as ImageIcon,
+  Loader2,
+  Link2,
+  Percent,
+  Coins,
+  Calendar
 } from 'lucide-react';
+import { computeSalesRepPerformanceMetrics, getISTMonthStringSafe } from '../../utils/salesRepMetrics';
+import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
+import { uploadCompanyLogo } from '../../firebase/storageService';
+import { CompanyLogo } from '../common/CompanyLogo';
 
 export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USERS' }> = ({ type }) => {
   const {
     activeTenant,
+    activeTenantSettings,
     activeRole,
     currentUser,
     companies,
@@ -54,11 +71,15 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
     users,
     skus,
     orders,
+    payments = [],
+    salesRepRemittanceLedger = [],
+    distributors = [],
     addCompany,
     updateCompany,
     deleteCompany,
     bulkUpsertCompanies,
     addDispatchPoint,
+    updateDispatchPoint,
     deleteDispatchPoint,
     addUser,
     updateUser,
@@ -81,6 +102,9 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
   const [compPhone, setCompPhone] = useState('');
   const [compEmail, setCompEmail] = useState('');
   const [compDispatchPointId, setCompDispatchPointId] = useState('');
+  const [compLogoUrl, setCompLogoUrl] = useState('');
+  const [isUploadingAddLogo, setIsUploadingAddLogo] = useState(false);
+  const [addLogoUploadError, setAddLogoUploadError] = useState<string | null>(null);
   const [compError, setCompError] = useState<string | null>(null);
   const [compSuccess, setCompSuccess] = useState<string | null>(null);
 
@@ -94,6 +118,9 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
   const [editCompPhone, setEditCompPhone] = useState('');
   const [editCompEmail, setEditCompEmail] = useState('');
   const [editCompDispatchPointId, setEditCompDispatchPointId] = useState('');
+  const [editCompLogoUrl, setEditCompLogoUrl] = useState('');
+  const [isUploadingEditLogo, setIsUploadingEditLogo] = useState(false);
+  const [editLogoUploadError, setEditLogoUploadError] = useState<string | null>(null);
   const [editCompError, setEditCompError] = useState<string | null>(null);
 
   // Company Deletion Confirmation Modal State
@@ -111,6 +138,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       contact_person?: string;
       phone?: string;
       email?: string;
+      logo_url?: string | null;
       isValid: boolean;
       isUpdate: boolean;
       validationMsg: string;
@@ -119,6 +147,8 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
   const [dpName, setDpName] = useState('');
   const [dpCode, setDpCode] = useState('');
+  const [dpIsCentral, setDpIsCentral] = useState(false);
+  const [dpIsCentralManual, setDpIsCentralManual] = useState(false);
   const [deletingDispatchPoint, setDeletingDispatchPoint] = useState<DispatchPoint | null>(null);
   const [dpError, setDpError] = useState<string | null>(null);
   const [dpSuccess, setDpSuccess] = useState<string | null>(null);
@@ -131,7 +161,25 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
   const [usrDispatchPointId, setUsrDispatchPointId] = useState('');
   const [usrBeatId, setUsrBeatId] = useState('');
   const [usrBillingExecutiveId, setUsrBillingExecutiveId] = useState('');
+  const [usrMonthlyTarget, setUsrMonthlyTarget] = useState<string>('');
+  const [usrCfsMarginRate, setUsrCfsMarginRate] = useState<string>('2.5');
+  const [usrCfsPayoutCycle, setUsrCfsPayoutCycle] = useState<CfsPayoutCycle>(
+    activeTenantSettings?.default_cfs_payout_cycle || 'WEEKLY'
+  );
+  const [usrCfsCompanyRates, setUsrCfsCompanyRates] = useState<Record<string, string>>({});
+  const [showCreateCompanyRates, setShowCreateCompanyRates] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Sales Rep Monthly Target Edit Modal
+  const [editingTargetUser, setEditingTargetUser] = useState<User | null>(null);
+  const [editTargetAmountInput, setEditTargetAmountInput] = useState<string>('0');
+  const [editTargetMonthInput, setEditTargetMonthInput] = useState<string>(() => getISTMonthStringSafe());
+
+  // CFS Margin & Payout Cycle Edit Modal
+  const [editingCfsMarginUser, setEditingCfsMarginUser] = useState<User | null>(null);
+  const [editCfsMarginRateInput, setEditCfsMarginRateInput] = useState<string>('0');
+  const [editCfsPayoutCycleInput, setEditCfsPayoutCycleInput] = useState<CfsPayoutCycle>('WEEKLY');
+  const [editCfsCompanyRatesInput, setEditCfsCompanyRatesInput] = useState<Record<string, string>>({});
 
   // Success Modal State for showing generated credentials to Admin
   const [createdCredentials, setCreatedCredentials] = useState<{
@@ -163,6 +211,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
   const [dbStats, setDbStats] = useState<{ total_records?: number; last_seeded_at?: string; users?: number } | null>(null);
   const [isSeedingDb, setIsSeedingDb] = useState(false);
   const [seedSuccessMsg, setSeedSuccessMsg] = useState<string | null>(null);
+  const [seedError, setSeedError] = useState<string | null>(null);
 
   // Sub-tabs in Users & Roles (horizontally aligned): Create User & Roster, CA Mapping Matrix, BE Absence Tool, Field SKU Matrix
   const [userSubTab, setUserSubTab] = useState<'USERS_ROSTER' | 'CA_MATRIX' | 'BE_ABSENCE' | 'FIELD_SKU_MATRIX'>('USERS_ROSTER');
@@ -252,10 +301,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
         setSeedSuccessMsg(`Database seeded successfully! (${data.total_records} master records stored in persistent DB)`);
         await fetchDbStats();
       } else {
-        alert('Database seeding error: ' + data.error);
+        setSeedError('Database seeding error: ' + data.error);
       }
     } catch (err: any) {
-      alert('Failed to connect to database seeding endpoint: ' + err.message);
+      setSeedError('Failed to connect to database seeding endpoint: ' + err.message);
     } finally {
       setIsSeedingDb(false);
     }
@@ -297,6 +346,16 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       return;
     }
 
+    const rawLogoInput = compLogoUrl.trim();
+    if (
+      rawLogoInput &&
+      !rawLogoInput.startsWith('data:image/') &&
+      !/^https?:\/\/.+/i.test(rawLogoInput)
+    ) {
+      setCompError('Logo URL must start with http:// or https:// (or upload an image file).');
+      return;
+    }
+
     const addedName = nameVal.formatted!;
     const addedGstin = gstinVal.formatted!;
     const linkedDp = dispatchPoints.find((dp) => dp.id === assignedDpId);
@@ -313,6 +372,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       phone: compPhone.trim() || '+91 98000 00000',
       dispatch_point_id: assignedDpId,
       dispatch_point_name: linkedDp?.name,
+      logo_url: rawLogoInput || null,
     });
 
     setCompName('');
@@ -321,9 +381,49 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
     setCompContact('');
     setCompPhone('');
     setCompEmail('');
+    setCompLogoUrl('');
+    setAddLogoUploadError(null);
     setCompDispatchPointId(dispatchPoints[0]?.id || '');
     setCompSuccess(`Principal Company "${addedName}" successfully created and mapped to Dispatch Point "${linkedDp?.name || assignedDpId}" (GSTIN: ${addedGstin})`);
     setTimeout(() => setCompSuccess(null), 5000);
+  };
+
+  const handleAddLogoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAddLogoUploadError(null);
+    setIsUploadingAddLogo(true);
+    const res = await uploadCompanyLogo(
+      file,
+      compCode.trim() || compName.trim() || 'company',
+      activeTenant.id
+    );
+    setIsUploadingAddLogo(false);
+    if (res.success && res.url) {
+      setCompLogoUrl(res.url);
+    } else {
+      setAddLogoUploadError(res.error || 'Logo upload failed.');
+    }
+  };
+
+  const handleEditLogoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !editingCompany) return;
+    setEditLogoUploadError(null);
+    setIsUploadingEditLogo(true);
+    const res = await uploadCompanyLogo(
+      file,
+      editCompCode.trim() || editCompName.trim() || editingCompany.id,
+      activeTenant.id
+    );
+    setIsUploadingEditLogo(false);
+    if (res.success && res.url) {
+      setEditCompLogoUrl(res.url);
+    } else {
+      setEditLogoUploadError(res.error || 'Logo upload failed.');
+    }
   };
 
   const handleStartEditCompany = (company: Company) => {
@@ -337,6 +437,8 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
     setEditCompPhone(company.phone || '');
     setEditCompEmail(company.email || '');
     setEditCompDispatchPointId(company.dispatch_point_id || (dispatchPoints[0]?.id || ''));
+    setEditCompLogoUrl(company.logo_url || '');
+    setEditLogoUploadError(null);
     setEditCompError(null);
   };
 
@@ -378,6 +480,16 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       return;
     }
 
+    const rawEditLogoInput = editCompLogoUrl.trim();
+    if (
+      rawEditLogoInput &&
+      !rawEditLogoInput.startsWith('data:image/') &&
+      !/^https?:\/\/.+/i.test(rawEditLogoInput)
+    ) {
+      setEditCompError('Logo URL must start with http:// or https:// (or upload an image file).');
+      return;
+    }
+
     const updatedName = nameVal.formatted!;
     const updatedGstin = gstinVal.formatted!;
     const linkedDp = dispatchPoints.find((dp) => dp.id === assignedDpId);
@@ -392,6 +504,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       phone: editCompPhone.trim() || '+91 98000 00000',
       dispatch_point_id: assignedDpId,
       dispatch_point_name: linkedDp?.name,
+      logo_url: rawEditLogoInput || null,
     });
 
     setEditingCompany(null);
@@ -453,7 +566,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
   // Export Current Principal Companies to CSV
   const handleExportCompaniesCsv = () => {
     if (companies.length === 0) {
-      alert('No principal companies configured to export.');
+      setCompError('No principal companies configured to export.');
       return;
     }
 
@@ -464,7 +577,8 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       'GSTIN',
       'Contact Person',
       'Phone',
-      'Email'
+      'Email',
+      'Logo URL'
     ];
 
     const rows = companies.map((c) => [
@@ -474,7 +588,8 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       c.gstin || '',
       c.contact_person || '',
       c.phone || '',
-      c.email || ''
+      c.email || '',
+      c.logo_url || ''
     ]);
 
     const csvContent =
@@ -516,6 +631,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       const rawContact = cleanCells[4] || '';
       const rawPhone = cleanCells[5] || '';
       const rawEmail = cleanCells[6] || '';
+      const rawLogoUrl = cleanCells[7] || '';
 
       // Normalize relationship
       let rel: 'CF' | 'SS' | 'TCD' = 'CF';
@@ -563,6 +679,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
         contact_person: rawContact || 'Manager',
         phone: rawPhone || '+91 98000 00000',
         email: rawEmail || 'sales@company.com',
+        logo_url: rawLogoUrl ? rawLogoUrl : undefined,
         isValid,
         isUpdate: Boolean(existingComp),
         validationMsg
@@ -590,7 +707,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
   const handleCommitCompBulkImport = () => {
     const validRows = parsedPreviewCompanies.filter((r) => r.isValid);
     if (validRows.length === 0) {
-      alert('No valid company records found to import.');
+      setCompError('No valid company records found to import.');
       return;
     }
 
@@ -610,6 +727,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
         email: r.email || 'sales@company.com',
         phone: r.phone || '+91 98000 00000',
         dispatch_point_id: existing?.dispatch_point_id || '',
+        logo_url: r.logo_url !== undefined ? r.logo_url : (existing?.logo_url ?? null),
       };
     });
 
@@ -630,18 +748,26 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       return;
     }
 
+    const formattedCode = dpCode.trim().toUpperCase() || `WH-${Math.floor(100 + Math.random() * 900)}`;
+    const resolvedHubFlag = dpIsCentralManual
+      ? dpIsCentral
+      : resolveDefaultIsCentralWarehouse(formattedCode, nameVal.formatted!);
+
     addDispatchPoint({
       id: `dp_${Date.now()}`,
       tenant_id: activeTenant.id,
       name: nameVal.formatted!,
-      code: dpCode.trim().toUpperCase() || `WH-${Math.floor(100 + Math.random() * 900)}`,
+      code: formattedCode,
       address: 'Hub Depot Premises',
       supervisor_name: 'No Supervisor',
       phone: '+91 98111 00000',
+      is_central_warehouse: resolvedHubFlag,
     });
 
     setDpName('');
     setDpCode('');
+    setDpIsCentral(false);
+    setDpIsCentralManual(false);
     setDpSuccess(`Dispatch point "${nameVal.formatted}" added successfully!`);
     setTimeout(() => setDpSuccess(null), 4000);
   };
@@ -729,8 +855,31 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
     // 5. Auto-generate secure password as per current security standards
     const autoGeneratedPassword = generateSecurePassword(14);
 
+    const parsedTarget =
+      usrRole === 'SALES_EXECUTIVE' ? Math.max(0, Number(usrMonthlyTarget) || 0) : 0;
+
+    let parsedCfsMarginRate = 0;
+    const parsedCompanyMarginRates: Record<string, number> = {};
+    if (usrRole === 'COMMISSION_AGENT') {
+      const rawRate = Number(usrCfsMarginRate);
+      if (Number.isNaN(rawRate) || rawRate < 0 || rawRate > 100) {
+        setFormError('CFS Margin Rate (%) must be between 0 and 100.');
+        return;
+      }
+      parsedCfsMarginRate = Math.round(rawRate * 100) / 100;
+      Object.entries(usrCfsCompanyRates).forEach(([compId, valStr]) => {
+        const trimmed = String(valStr || '').trim();
+        if (!trimmed) return;
+        const n = Number(trimmed);
+        if (!Number.isNaN(n) && n >= 0 && n <= 100) {
+          parsedCompanyMarginRates[compId] = Math.round(n * 100) / 100;
+        }
+      });
+    }
+
     const newUser: User = {
       id: `usr_${Date.now()}`,
+      user_code: generateNextUserCode(usrRole, users),
       tenant_id: activeTenant.id,
       name: usrName.trim(),
       email: trimmedEmail || '',
@@ -743,6 +892,24 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       beat_name: selectedBeat ? selectedBeat.name : null,
       platform: getPlatformForRole(usrRole),
       is_active: true,
+      ...(usrRole === 'COMMISSION_AGENT'
+        ? {
+            credit_gate_enabled: true,
+            cfs_margin_rate_percent: parsedCfsMarginRate,
+            cfs_payout_cycle: usrCfsPayoutCycle || activeTenantSettings?.default_cfs_payout_cycle || 'WEEKLY',
+            ...(Object.keys(parsedCompanyMarginRates).length > 0
+              ? { cfs_company_margin_rates: parsedCompanyMarginRates }
+              : {}),
+          }
+        : {}),
+      ...(usrRole === 'SALES_EXECUTIVE'
+        ? {
+            credit_gate_enabled: false,
+            monthly_sales_target: parsedTarget,
+            target_month: getISTMonthStringSafe(),
+            pending_remittance: 0,
+          }
+        : {}),
     };
 
     // Save in store & sync to backend database (also syncs Dispatch Point supervisor if role is DISPATCHER)
@@ -772,6 +939,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
     setUsrDispatchPointId(dispatchPoints.length > 0 ? dispatchPoints[0].id : '');
     setUsrBeatId('');
     setUsrBillingExecutiveId('');
+    setUsrMonthlyTarget('');
+    setUsrCfsMarginRate('2.5');
+    setUsrCfsPayoutCycle(activeTenantSettings?.default_cfs_payout_cycle || 'WEEKLY');
+    setUsrCfsCompanyRates({});
+    setShowCreateCompanyRates(false);
     fetchDbStats();
   };
 
@@ -784,7 +956,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
   const handleCopyAllCredentials = () => {
     if (!createdCredentials) return;
-    const credsText = `Decode FMCG User Credentials\n------------------------\nName: ${createdCredentials.user.name}\nRole: ${createdCredentials.user.role}\nMobile (Login): +91 ${createdCredentials.user.mobile_number}\nPassword: ${createdCredentials.rawPassword}${createdCredentials.user.email ? `\nEmail: ${createdCredentials.user.email}` : ''}${createdCredentials.dispatchPointName ? `\nDispatch Point: ${createdCredentials.dispatchPointName}` : ''}${createdCredentials.beatName ? `\nAssigned Beat: ${createdCredentials.beatName}` : ''}\nLogin at: ${window.location.origin}`;
+    const credsText = `Decode FMCG User Credentials\n------------------------\nUser Code: ${resolveDisplayUserCode(createdCredentials.user)}\nName: ${createdCredentials.user.name}\nRole: ${createdCredentials.user.role}\nMobile (Login): +91 ${createdCredentials.user.mobile_number}\nPassword: ${createdCredentials.rawPassword}${createdCredentials.user.email ? `\nEmail: ${createdCredentials.user.email}` : ''}${createdCredentials.dispatchPointName ? `\nDispatch Point: ${createdCredentials.dispatchPointName}` : ''}${createdCredentials.beatName ? `\nAssigned Beat: ${createdCredentials.beatName}` : ''}\nLogin at: ${window.location.origin}`;
     navigator.clipboard.writeText(credsText);
     setCopiedAll(true);
     setTimeout(() => setCopiedAll(false), 2000);
@@ -792,7 +964,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
   const handleOpenResetModal = (user: User) => {
     if (user.role === 'ADMIN') {
-      alert('Security Policy: Admin account passwords cannot be reset from the web console. They can only be reset by the Dev Team via backend CLI script.');
+      setUserRosterBanner({
+        type: 'error',
+        text: 'Security Policy: Admin account passwords cannot be reset from the web console. They can only be reset by the Dev Team via backend CLI script.',
+      });
       return;
     }
     setResetTargetUser(user);
@@ -854,7 +1029,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
   const handleCopyResetHandover = () => {
     if (!resetSuccessData) return;
-    const handoverText = `Hello ${resetSuccessData.user.name},\nYour Decode FMCG login password has been reset by the Administrator.\n\nLogin Mobile: +91 ${resetSuccessData.user.mobile_number}\nTemporary Password: ${resetSuccessData.newPassword}\nPortal Link: ${window.location.origin}\n\nPlease keep your credentials secure.`;
+    const handoverText = `Hello ${resetSuccessData.user.name},\nYour Decode FMCG login password has been reset by the Administrator.\n\nUser Code: ${resolveDisplayUserCode(resetSuccessData.user)}\nLogin Mobile: +91 ${resetSuccessData.user.mobile_number}\nTemporary Password: ${resetSuccessData.newPassword}\nPortal Link: ${window.location.origin}\n\nPlease keep your credentials secure.`;
     navigator.clipboard.writeText(handoverText);
     setCopiedResetHandover(true);
     setTimeout(() => setCopiedResetHandover(false), 2000);
@@ -865,13 +1040,13 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       {/* Companies Management */}
       {type === 'COMPANIES' && (
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900 border border-slate-800 p-4 rounded-2xl">
+          <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 ${THEME_CLASSES.card}`}>
             <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <Building size={16} className="text-blue-400" />
-                Principal Companies ({companies.length} Configured)
+              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <Building size={16} className="text-brand-fg" />
+                <span>Principal Companies (<span className="tabular-nums">{companies.length}</span> Configured)</span>
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className={THEME_CLASSES.bodyMuted}>
                 Principal companies associated with tenant "{activeTenant.name}".
               </p>
             </div>
@@ -880,19 +1055,19 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               <button
                 type="button"
                 onClick={handleDownloadCompanyTemplate}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs flex items-center gap-1.5 border border-slate-700 transition-colors shadow-xs cursor-pointer"
+                className={THEME_CLASSES.buttonSecondary}
                 title="Download standard CSV template with headers & samples"
               >
-                <Download size={13} className="text-blue-400" />
+                <Download size={13} className="text-brand-fg" />
                 <span>Template</span>
               </button>
               <button
                 type="button"
                 onClick={handleExportCompaniesCsv}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs flex items-center gap-1.5 border border-slate-700 transition-colors shadow-xs cursor-pointer"
+                className={THEME_CLASSES.buttonSecondary}
                 title="Export all configured principal companies to CSV"
               >
-                <FileSpreadsheet size={13} className="text-emerald-400" />
+                <FileSpreadsheet size={13} className="text-success-fg" />
                 <span>Export CSV</span>
               </button>
               <button
@@ -902,7 +1077,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   setParsedPreviewCompanies([]);
                   setIsCompBulkOpen(true);
                 }}
-                className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-blue-900/30 cursor-pointer"
+                className={THEME_CLASSES.buttonPrimary}
                 title="Bulk upload or paste CSV data"
               >
                 <Upload size={13} />
@@ -911,17 +1086,16 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
             </div>
           </div>
 
-          {/* Feedback & Error Alerts */}
           {compError && (
-            <div className="p-3 bg-rose-950/60 border border-rose-500/40 text-rose-300 rounded-xl text-xs flex items-center justify-between shadow-sm animate-in fade-in">
+            <div className="p-3 bg-destructive-subtle border border-destructive-border text-destructive-fg rounded-xl text-xs flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <AlertCircle size={15} className="text-rose-400 shrink-0" />
+                <AlertCircle size={15} className="shrink-0" />
                 <span>{compError}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setCompError(null)}
-                className="text-rose-400 hover:text-white p-1 rounded"
+                className="p-1 rounded hover:bg-muted text-destructive-fg cursor-pointer"
               >
                 <X size={14} />
               </button>
@@ -929,128 +1103,196 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
           )}
 
           {compSuccess && (
-            <div className="p-3 bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 rounded-xl text-xs flex items-center justify-between shadow-sm animate-in fade-in">
+            <div className="p-3 bg-success-subtle border border-success-border text-success-fg rounded-xl text-xs flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
+                <CheckCircle2 size={16} className="shrink-0" />
                 <span className="font-semibold">{compSuccess}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setCompSuccess(null)}
-                className="text-emerald-400 hover:text-white p-1 rounded"
+                className="p-1 rounded hover:bg-muted text-success-fg cursor-pointer"
               >
                 <X size={14} />
               </button>
             </div>
           )}
 
-          {/* Add Company Form with Mandatory GST Field & Mandatory Dispatch Point */}
           {canManageCompany ? (
-            <form onSubmit={handleAddCompany} className="p-3.5 bg-slate-900 border border-slate-800 rounded-xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 text-xs">
-              <input
-                type="text"
-                placeholder="Company Name *"
-                value={compName}
-                onChange={(e) => setCompName(e.target.value)}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white focus:outline-hidden focus:border-blue-500"
-                required
-              />
-              <input
-                type="text"
-                placeholder="Code (e.g. BRIT)"
-                value={compCode}
-                onChange={(e) => setCompCode(e.target.value.toUpperCase())}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white uppercase font-mono focus:outline-hidden focus:border-blue-500"
-              />
-              <input
-                type="text"
-                placeholder="Mandatory GSTIN * (15 chars)"
-                value={compGstin}
-                onChange={(e) => setCompGstin(e.target.value.toUpperCase().replace(/[\s-]/g, ''))}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono uppercase font-semibold text-emerald-400 focus:outline-hidden focus:border-emerald-500"
-                maxLength={15}
-                required
-              />
-              <select
-                value={compRel}
-                onChange={(e) => setCompRel(e.target.value as any)}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white focus:outline-hidden focus:border-blue-500"
-              >
-                <option value="CF">C&F Relationship</option>
-                <option value="SS">Super Stockist</option>
-                <option value="TCD">Transporter-Distributor</option>
-              </select>
-              <select
-                value={compDispatchPointId || (dispatchPoints.length > 0 ? dispatchPoints[0].id : '')}
-                onChange={(e) => setCompDispatchPointId(e.target.value)}
-                className="bg-slate-950 border border-blue-500/60 rounded-lg px-2.5 py-2 text-blue-300 font-medium focus:outline-hidden focus:border-blue-400"
-                required
-              >
-                <option value="">Select Dispatch Point *</option>
-                {dispatchPoints.map((dp) => (
-                  <option key={dp.id} value={dp.id}>
-                    {dp.name} ({dp.code})
-                  </option>
-                ))}
-              </select>
-              <button
-                type="submit"
-                className="bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-lg px-3 py-2 flex items-center justify-center gap-1.5 shadow transition-all cursor-pointer"
-              >
-                <Plus size={14} /> Add Company
-              </button>
+            <form onSubmit={handleAddCompany} className={`p-3.5 ${THEME_CLASSES.card} space-y-3 text-xs`}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2">
+                <input
+                  type="text"
+                  placeholder="Company Name *"
+                  value={compName}
+                  onChange={(e) => setCompName(e.target.value)}
+                  className={THEME_CLASSES.input}
+                  required
+                />
+                <input
+                  type="text"
+                  placeholder="Code (e.g. BRIT)"
+                  value={compCode}
+                  onChange={(e) => setCompCode(e.target.value.toUpperCase())}
+                  className={`${THEME_CLASSES.input} uppercase font-mono`}
+                />
+                <input
+                  type="text"
+                  placeholder="Mandatory GSTIN * (15 chars)"
+                  value={compGstin}
+                  onChange={(e) => setCompGstin(e.target.value.toUpperCase().replace(/[\s-]/g, ''))}
+                  className={`${THEME_CLASSES.input} font-mono uppercase font-semibold`}
+                  maxLength={15}
+                  required
+                />
+                <select
+                  value={compRel}
+                  onChange={(e) => setCompRel(e.target.value as any)}
+                  className={THEME_CLASSES.select}
+                >
+                  <option value="CF">C&F Relationship</option>
+                  <option value="SS">Super Stockist</option>
+                  <option value="TCD">Transporter-Distributor</option>
+                </select>
+                <select
+                  value={compDispatchPointId || (dispatchPoints.length > 0 ? dispatchPoints[0].id : '')}
+                  onChange={(e) => setCompDispatchPointId(e.target.value)}
+                  className={THEME_CLASSES.select}
+                  required
+                >
+                  <option value="">Select Dispatch Point *</option>
+                  {dispatchPoints.map((dp) => (
+                    <option key={dp.id} value={dp.id}>
+                      {dp.name} ({dp.code})
+                    </option>
+                  ))}
+                </select>
+                <button type="submit" className={THEME_CLASSES.buttonPrimary}>
+                  <Plus size={14} /> Add Company
+                </button>
+              </div>
+
+              <div className="pt-2.5 border-t border-border flex flex-wrap items-center gap-3">
+                <CompanyLogo
+                  logoUrl={compLogoUrl}
+                  name={compName || 'Company'}
+                  code={compCode}
+                  size="md"
+                />
+                <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+                  <label
+                    className={`${THEME_CLASSES.buttonSecondary} cursor-pointer ${
+                      isUploadingAddLogo ? 'opacity-60 pointer-events-none' : ''
+                    }`}
+                  >
+                    {isUploadingAddLogo ? (
+                      <Loader2 size={13} className="animate-spin text-brand-fg" />
+                    ) : (
+                      <Upload size={13} className="text-brand-fg" />
+                    )}
+                    <span>{isUploadingAddLogo ? 'Uploading Logo...' : 'Upload Logo'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif"
+                      onChange={handleAddLogoFileUpload}
+                      disabled={isUploadingAddLogo}
+                      className="sr-only"
+                    />
+                  </label>
+
+                  <div className="relative flex-1 min-w-[220px]">
+                    <Link2 size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-subtle pointer-events-none" />
+                    <input
+                      type="text"
+                      placeholder={
+                        compLogoUrl.startsWith('data:image/')
+                          ? 'Uploaded logo attached — or paste https:// URL to replace'
+                          : 'Optional Company Logo URL (https://...) — or upload image'
+                      }
+                      value={compLogoUrl.startsWith('data:image/') ? '' : compLogoUrl}
+                      onChange={(e) => {
+                        setCompLogoUrl(e.target.value);
+                        if (addLogoUploadError) setAddLogoUploadError(null);
+                      }}
+                      className={`${THEME_CLASSES.input} w-full pl-8`}
+                    />
+                  </div>
+
+                  {compLogoUrl.startsWith('data:image/') && (
+                    <span className={THEME_CLASSES.badgeSuccess}>
+                      <CheckCircle2 size={11} /> Image Ready
+                    </span>
+                  )}
+
+                  {compLogoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setCompLogoUrl('')}
+                      className={THEME_CLASSES.buttonSecondary}
+                      title="Remove company logo"
+                    >
+                      <X size={13} /> Clear
+                    </button>
+                  )}
+                </div>
+
+                {addLogoUploadError && (
+                  <div className="w-full text-[11px] text-destructive-fg bg-destructive-subtle border border-destructive-border px-2.5 py-1.5 rounded-lg flex items-center gap-1.5">
+                    <AlertCircle size={13} className="shrink-0" />
+                    <span>{addLogoUploadError}</span>
+                  </div>
+                )}
+              </div>
             </form>
           ) : (
-            <div className="p-3 bg-slate-900/60 border border-slate-800 rounded-xl text-slate-400 text-xs flex items-center gap-2">
-              <Shield size={14} className="text-amber-400 shrink-0" />
+            <div className={`p-3 ${THEME_CLASSES.cardMuted} text-fg-muted text-xs flex items-center gap-2`}>
+              <Shield size={14} className="text-warning-fg shrink-0" />
               <span>Principal Company creation and Dispatch Point assignment is restricted to Admin and Sub-Admin accounts.</span>
             </div>
           )}
 
-          {/* Principal Companies Table with Edit Action Icon in Front & Dispatch Point Column */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden text-xs shadow-md">
+          <div className={`${THEME_CLASSES.tableWrapper} text-xs`}>
             <div className="overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
-                  <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase font-semibold">
+                  <tr className={THEME_CLASSES.tableHeadRow}>
                     <th className="p-3 text-center w-36">Actions</th>
                     <th className="p-3">Company Code</th>
-                    <th className="p-3">Name</th>
+                    <th className="p-3">Principal Company</th>
                     <th className="p-3">Type</th>
                     <th className="p-3">Assigned Dispatch Point</th>
                     <th className="p-3">GSTIN (Mandatory)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800 text-slate-200">
+                <tbody className="divide-y divide-border text-fg">
                   {companies.map((c) => (
-                    <tr key={c.id} className="hover:bg-slate-800/40 transition-colors">
-                      {/* Action buttons (Edit & Delete) - restricted to Admin & Sub-Admin */}
+                    <tr key={c.id} className={THEME_CLASSES.tableRow}>
                       <td className="p-3 text-center">
                         {canManageCompany ? (
                           <div className="flex items-center justify-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => handleStartEditCompany(c)}
-                              className="p-1.5 rounded-lg bg-blue-600/15 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 transition-all inline-flex items-center gap-1 shadow-xs cursor-pointer"
+                              className={THEME_CLASSES.buttonSecondary}
                               title={`Edit Principal Company ${c.name} & Dispatch Point`}
                             >
-                              <Edit2 size={13} />
-                              <span className="text-[11px] font-bold">Edit</span>
+                              <Edit2 size={12} />
+                              <span>Edit</span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => setDeletingCompany(c)}
-                              className="p-1.5 rounded-lg bg-rose-600/15 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 transition-all inline-flex items-center gap-1 shadow-xs cursor-pointer"
+                              className={THEME_CLASSES.buttonDestructiveSubtle}
                               title={`Delete Principal Company ${c.name}`}
                             >
-                              <Trash2 size={13} />
-                              <span className="text-[11px] font-bold">Delete</span>
+                              <Trash2 size={12} />
+                              <span>Delete</span>
                             </button>
                           </div>
                         ) : (
                           <span
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950 text-slate-500 border border-slate-800 text-[10px] select-none"
+                            className={THEME_CLASSES.badgeNeutral}
                             title="Admin or Sub-Admin access required to edit or delete"
                           >
                             <Lock size={10} />
@@ -1058,14 +1300,22 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                           </span>
                         )}
                       </td>
-                      <td className="p-3 font-mono font-bold text-white">
-                        <span className="px-2 py-0.5 rounded bg-slate-800 text-blue-400 border border-slate-700 font-mono text-[10px]">
-                          {c.code}
-                        </span>
+                      <td className="p-3 font-mono font-bold">
+                        <span className={`${THEME_CLASSES.badgeBrand} font-mono`}>{c.code}</span>
                       </td>
-                      <td className="p-3 font-semibold text-white">{c.name}</td>
                       <td className="p-3">
-                        <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
+                        <div className="flex items-center gap-2.5">
+                          <CompanyLogo logoUrl={c.logo_url} name={c.name} code={c.code} size="sm" />
+                          <div>
+                            <div className="font-semibold text-fg-emphasized">{c.name}</div>
+                            {c.logo_url && (
+                              <div className="text-[10px] text-success-fg font-medium">Logo Synced</div>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="p-3">
+                        <span className={`${THEME_CLASSES.badgeNeutral} font-mono`}>
                           {c.relationship_type === 'CF' ? 'C&F' : c.relationship_type === 'SS' ? 'Super Stockist' : 'Transporter-Distributor'}
                         </span>
                       </td>
@@ -1073,17 +1323,17 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                         {(() => {
                           const dp = dispatchPoints.find((d) => d.id === c.dispatch_point_id);
                           return dp ? (
-                            <div className="flex items-center gap-1.5">
-                              <span className="p-1 rounded bg-blue-950/80 border border-blue-800/60 text-blue-400 shrink-0">
+                            <div className="flex items-center gap-2">
+                              <span className="p-1 rounded-md bg-brand-subtle border border-brand-border text-brand-fg shrink-0">
                                 <Warehouse size={12} />
                               </span>
                               <div>
-                                <div className="font-semibold text-white leading-tight">{dp.name}</div>
-                                <div className="text-[10px] text-slate-400 font-mono">{dp.code}</div>
+                                <div className="font-semibold text-fg-emphasized leading-tight">{dp.name}</div>
+                                <div className="text-[10px] text-fg-muted font-mono">{dp.code}</div>
                               </div>
                             </div>
                           ) : (
-                            <span className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-500/40 text-amber-300 text-[10px] font-mono">
+                            <span className={`${THEME_CLASSES.badgePending} font-mono`}>
                               {UNMAPPED_DISPATCH_POINT_LABEL}
                             </span>
                           );
@@ -1091,13 +1341,9 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                       </td>
                       <td className="p-3 font-mono font-bold">
                         {c.gstin ? (
-                          <span className="px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 font-mono text-xs">
-                            {c.gstin}
-                          </span>
+                          <span className={`${THEME_CLASSES.badgeSuccess} font-mono`}>{c.gstin}</span>
                         ) : (
-                          <span className="px-2 py-0.5 rounded bg-rose-950/60 border border-rose-500/40 text-rose-300 text-[10px]">
-                            Missing GSTIN
-                          </span>
+                          <span className={THEME_CLASSES.badgeAlert}>Missing GSTIN</span>
                         )}
                       </td>
                     </tr>
@@ -1111,16 +1357,16 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
       {/* EDIT PRINCIPAL COMPANY MODAL */}
       {editingCompany && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="font-bold text-white text-sm flex items-center gap-2">
-                <Edit2 size={16} className="text-blue-400" /> Edit Principal Company: {editingCompany.name}
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-lg w-full p-5 space-y-4`}>
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <h3 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <Edit2 size={16} className="text-brand-fg" /> Edit Principal Company: {editingCompany.name}
               </h3>
               <button
                 type="button"
                 onClick={() => setEditingCompany(null)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted transition-colors cursor-pointer"
               >
                 <X size={16} />
               </button>
@@ -1128,7 +1374,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
             <form onSubmit={handleSaveEditCompany} className="space-y-4 text-xs">
               {editCompError && (
-                <div className="p-2.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-rose-300 flex items-center gap-2">
+                <div className="p-2.5 rounded-lg bg-destructive-subtle border border-destructive-border text-destructive-fg flex items-center gap-2">
                   <AlertCircle size={14} className="shrink-0" />
                   <span>{editCompError}</span>
                 </div>
@@ -1136,24 +1382,24 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold">Company Name *</label>
+                  <label className="text-fg font-semibold block">Company Name *</label>
                   <input
                     type="text"
                     value={editCompName}
                     onChange={(e) => setEditCompName(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-hidden focus:border-blue-500"
+                    className={`w-full ${THEME_CLASSES.input}`}
                     placeholder="e.g. Britannia Industries"
                     required
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold">Company Code *</label>
+                  <label className="text-fg font-semibold block">Company Code *</label>
                   <input
                     type="text"
                     value={editCompCode}
                     onChange={(e) => setEditCompCode(e.target.value.toUpperCase())}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono uppercase focus:outline-hidden focus:border-blue-500"
+                    className={`w-full ${THEME_CLASSES.input} font-mono uppercase`}
                     placeholder="e.g. BRIT"
                     required
                   />
@@ -1162,11 +1408,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold">Relationship Type *</label>
+                  <label className="text-fg font-semibold block">Relationship Type *</label>
                   <select
                     value={editCompRel}
                     onChange={(e) => setEditCompRel(e.target.value as any)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-hidden focus:border-blue-500"
+                    className={`w-full ${THEME_CLASSES.select}`}
                   >
                     <option value="CF">C&F Relationship</option>
                     <option value="SS">Super Stockist</option>
@@ -1175,15 +1421,15 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold flex items-center gap-1">
+                  <label className="text-fg font-semibold flex items-center gap-1">
                     <span>Mandatory GSTIN *</span>
-                    <span className="text-[10px] text-amber-400 font-normal">(15 digits)</span>
+                    <span className="text-[10px] text-warning-fg font-normal">(15 digits)</span>
                   </label>
                   <input
                     type="text"
                     value={editCompGstin}
                     onChange={(e) => setEditCompGstin(e.target.value.toUpperCase().replace(/[\s-]/g, ''))}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono uppercase font-bold text-emerald-400 focus:outline-hidden focus:border-emerald-500"
+                    className={`w-full ${THEME_CLASSES.input} font-mono uppercase font-bold`}
                     placeholder="07AAAAA0000A1Z5"
                     maxLength={15}
                     required
@@ -1192,14 +1438,14 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               </div>
 
               <div className="space-y-1">
-                <label className="text-slate-300 font-semibold flex items-center gap-1.5">
-                  <Warehouse size={13} className="text-blue-400" />
+                <label className="text-fg font-semibold flex items-center gap-1.5">
+                  <Warehouse size={13} className="text-brand-fg" />
                   <span>Associated Dispatch Point * (Admin / Sub-Admin Only)</span>
                 </label>
                 <select
                   value={editCompDispatchPointId}
                   onChange={(e) => setEditCompDispatchPointId(e.target.value)}
-                  className="w-full bg-slate-950 border border-blue-700/80 focus:border-blue-500 rounded-lg px-3 py-2 text-white font-medium focus:outline-hidden"
+                  className={`w-full ${THEME_CLASSES.select} font-medium`}
                   required
                 >
                   <option value="">-- Select Dispatch Point --</option>
@@ -1209,58 +1455,134 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     </option>
                   ))}
                 </select>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px] text-fg-muted">
                   Every Principal Company must have an assigned Dispatch Point. Only Admin or Sub-Admin can edit this mapping.
                 </p>
               </div>
 
+              <div className="p-3 rounded-xl bg-muted border border-border space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-fg font-semibold flex items-center gap-1.5">
+                    <ImageIcon size={13} className="text-brand-fg" />
+                    <span>Company Logo (Web &amp; Mobile App)</span>
+                  </label>
+                  {editCompLogoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setEditCompLogoUrl('')}
+                      className="text-[11px] font-semibold text-destructive-fg hover:underline cursor-pointer"
+                    >
+                      Remove Logo
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <CompanyLogo
+                    logoUrl={editCompLogoUrl}
+                    name={editCompName || editingCompany.name}
+                    code={editCompCode || editingCompany.code}
+                    size="lg"
+                  />
+                  <div className="flex-1 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        className={`${THEME_CLASSES.buttonSecondary} cursor-pointer ${
+                          isUploadingEditLogo ? 'opacity-60 pointer-events-none' : ''
+                        }`}
+                      >
+                        {isUploadingEditLogo ? (
+                          <Loader2 size={13} className="animate-spin text-brand-fg" />
+                        ) : (
+                          <Upload size={13} className="text-brand-fg" />
+                        )}
+                        <span>{isUploadingEditLogo ? 'Uploading to Storage...' : 'Upload Image File'}</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif"
+                          onChange={handleEditLogoFileUpload}
+                          disabled={isUploadingEditLogo}
+                          className="sr-only"
+                        />
+                      </label>
+                      <span className="text-[10px] text-fg-muted">
+                        PNG, JPG, WEBP or SVG (max 5 MB)
+                      </span>
+                      {editCompLogoUrl.startsWith('data:image/') && (
+                        <span className={THEME_CLASSES.badgeSuccess}>
+                          <CheckCircle2 size={11} /> Image Ready
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="relative">
+                      <Link2 size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-subtle pointer-events-none" />
+                      <input
+                        type="text"
+                        value={editCompLogoUrl.startsWith('data:image/') ? '' : editCompLogoUrl}
+                        onChange={(e) => {
+                          setEditCompLogoUrl(e.target.value);
+                          if (editLogoUploadError) setEditLogoUploadError(null);
+                        }}
+                        className={`w-full ${THEME_CLASSES.input} pl-8`}
+                        placeholder={
+                          editCompLogoUrl.startsWith('data:image/')
+                            ? 'Uploaded logo attached — or paste https:// URL to replace'
+                            : 'Or paste direct image URL (https://...)'
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {editLogoUploadError && (
+                  <div className="text-[11px] text-destructive-fg bg-destructive-subtle border border-destructive-border px-2.5 py-1.5 rounded-lg flex items-center gap-1.5">
+                    <AlertCircle size={13} className="shrink-0" />
+                    <span>{editLogoUploadError}</span>
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold">Contact Person</label>
+                  <label className="text-fg font-semibold block">Contact Person</label>
                   <input
                     type="text"
                     value={editCompContact}
                     onChange={(e) => setEditCompContact(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-hidden focus:border-blue-500"
+                    className={`w-full ${THEME_CLASSES.input}`}
                     placeholder="Key Account Mgr"
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold">Phone Number</label>
+                  <label className="text-fg font-semibold block">Phone Number</label>
                   <input
                     type="text"
                     value={editCompPhone}
                     onChange={(e) => setEditCompPhone(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-hidden focus:border-blue-500"
+                    className={`w-full ${THEME_CLASSES.input}`}
                     placeholder="+91 98000 00000"
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold">Email Address</label>
+                  <label className="text-fg font-semibold block">Email Address</label>
                   <input
                     type="email"
                     value={editCompEmail}
                     onChange={(e) => setEditCompEmail(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-hidden focus:border-blue-500"
+                    className={`w-full ${THEME_CLASSES.input}`}
                     placeholder="sales@company.com"
                   />
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-2 border-t border-slate-800 pt-3">
-                <button
-                  type="button"
-                  onClick={() => setEditingCompany(null)}
-                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs cursor-pointer"
-                >
+              <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
+                <button type="button" onClick={() => setEditingCompany(null)} className={THEME_CLASSES.buttonSecondary}>
                   Cancel
                 </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow cursor-pointer transition-all"
-                >
+                <button type="submit" className={THEME_CLASSES.buttonPrimary} disabled={isUploadingEditLogo}>
                   <CheckCircle2 size={14} /> Save Company Changes
                 </button>
               </div>
@@ -1271,66 +1593,65 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
       {/* DELETE PRINCIPAL COMPANY CONFIRMATION MODAL POPUP */}
       {deletingCompany && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-rose-500/40 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150 text-slate-200">
-            {/* Modal Header */}
-            <div className="flex items-start justify-between pb-3 border-b border-slate-800">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} border-destructive-border max-w-md w-full p-6 space-y-4 text-fg`}>
+            <div className="flex items-start justify-between pb-3 border-b border-border">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-rose-500/20 text-rose-400 border border-rose-500/30">
+                <div className="p-2.5 rounded-xl bg-destructive-subtle text-destructive-fg border border-destructive-border">
                   <AlertTriangle size={22} />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">
-                    Delete Principal Company?
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Confirmation required to prevent accidental removal
-                  </p>
+                  <h3 className={THEME_CLASSES.heading2}>Delete Principal Company?</h3>
+                  <p className={THEME_CLASSES.bodyMuted}>Confirmation required to prevent accidental removal</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setDeletingCompany(null)}
-                className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                className="p-1.5 text-fg-muted hover:text-fg hover:bg-muted rounded-lg transition-colors cursor-pointer"
               >
                 <X size={16} />
               </button>
             </div>
 
-            {/* Target Company Info Card */}
-            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Company Name:</span>
-                <span className="font-bold text-white text-sm">{deletingCompany.name}</span>
+            <div className={`${THEME_CLASSES.cardMuted} p-3.5 space-y-2 text-xs`}>
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">Company Name:</span>
+                <div className="flex items-center gap-2">
+                  <CompanyLogo
+                    logoUrl={deletingCompany.logo_url}
+                    name={deletingCompany.name}
+                    code={deletingCompany.code}
+                    size="sm"
+                  />
+                  <span className="font-bold text-fg-emphasized text-sm">{deletingCompany.name}</span>
+                </div>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Company Code:</span>
-                <span className="px-2 py-0.5 rounded bg-slate-800 text-blue-400 font-mono font-bold text-xs border border-slate-700">
-                  {deletingCompany.code}
-                </span>
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">Company Code:</span>
+                <span className={`${THEME_CLASSES.badgeBrand} font-mono`}>{deletingCompany.code}</span>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Relationship Type:</span>
-                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[11px]">
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">Relationship Type:</span>
+                <span className={`${THEME_CLASSES.badgeNeutral} font-mono`}>
                   {deletingCompany.relationship_type === 'CF' ? 'C&F' : deletingCompany.relationship_type === 'SS' ? 'Super Stockist' : 'Transporter-Distributor'}
                 </span>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Assigned Dispatch Point:</span>
-                <span className="font-semibold text-white flex items-center gap-1 text-[11px]">
-                  <Warehouse size={12} className="text-blue-400" />
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">Assigned Dispatch Point:</span>
+                <span className="font-semibold text-fg-emphasized flex items-center gap-1 text-[11px]">
+                  <Warehouse size={12} className="text-brand-fg" />
                   {dispatchPoints.find((dp) => dp.id === deletingCompany.dispatch_point_id)?.name || UNMAPPED_DISPATCH_POINT_LABEL}
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">GSTIN:</span>
-                <span className="font-mono text-emerald-400 font-semibold text-xs">
+                <span className="text-fg-muted">GSTIN:</span>
+                <span className="font-mono text-success-fg font-semibold text-xs">
                   {deletingCompany.gstin || 'None'}
                 </span>
               </div>
             </div>
 
-            {/* Impact Warning Notice */}
             {(() => {
               const linkedSkusCount = (skus || []).filter((s) => s.company_id === deletingCompany.id).length;
               const linkedOrdersCount = (orders || []).filter(
@@ -1338,12 +1659,12 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               ).length;
 
               return (
-                <div className="p-3 bg-rose-950/30 border border-rose-800/50 rounded-xl space-y-1.5 text-xs text-rose-300">
-                  <div className="font-bold flex items-center gap-1.5 text-rose-200">
-                    <AlertCircle size={14} className="text-rose-400 shrink-0" />
+                <div className="p-3 bg-destructive-subtle border border-destructive-border rounded-xl space-y-1.5 text-xs text-destructive-fg">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <AlertCircle size={14} className="shrink-0" />
                     <span>Permanent Deletion Warning</span>
                   </div>
-                  <p className="text-[11px] leading-relaxed text-rose-300/90">
+                  <p className="text-[11px] leading-relaxed">
                     Deleting this company will permanently remove it from your principal company registry.
                     {linkedSkusCount > 0 && ` Note: ${linkedSkusCount} SKU(s) in catalog currently belong to this manufacturer.`}
                     {linkedOrdersCount > 0 && ` ${linkedOrdersCount} order(s) currently reference this company.`}
@@ -1352,20 +1673,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               );
             })()}
 
-            {/* Modal Actions */}
-            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => setDeletingCompany(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
-              >
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-border">
+              <button type="button" onClick={() => setDeletingCompany(null)} className={THEME_CLASSES.buttonSecondary}>
                 Cancel
               </button>
-              <button
-                type="button"
-                onClick={handleConfirmDeleteCompany}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-rose-950/40 cursor-pointer"
-              >
+              <button type="button" onClick={handleConfirmDeleteCompany} className={THEME_CLASSES.buttonDestructiveSolid}>
                 <Trash2 size={14} />
                 <span>Yes, Delete Company</span>
               </button>
@@ -1376,17 +1688,16 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
       {/* BULK UPLOAD PRINCIPAL COMPANIES MODAL */}
       {isCompBulkOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-5 space-y-4 shadow-2xl max-h-[90vh] flex flex-col animate-in fade-in zoom-in-95 duration-150">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-4xl w-full p-5 space-y-4 max-h-[90vh] flex flex-col`}>
+            <div className="flex items-center justify-between border-b border-border pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400">
+                <div className="w-8 h-8 rounded-lg bg-brand-subtle border border-brand-border flex items-center justify-center text-brand-fg">
                   <Upload size={16} />
                 </div>
                 <div>
-                  <h3 className="font-bold text-white text-sm">Bulk Import Principal Companies</h3>
-                  <p className="text-xs text-slate-400">
+                  <h3 className={THEME_CLASSES.heading3}>Bulk Import Principal Companies</h3>
+                  <p className={THEME_CLASSES.bodyMuted}>
                     Upload a CSV file or paste raw table data to register or update manufacturing partners.
                   </p>
                 </div>
@@ -1394,52 +1705,45 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               <button
                 type="button"
                 onClick={() => setIsCompBulkOpen(false)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted transition-colors cursor-pointer"
               >
                 <X size={16} />
               </button>
             </div>
 
             <div className="space-y-4 overflow-y-auto flex-1 pr-1">
-              {/* File Upload Box */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl flex flex-col justify-center space-y-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                    <FileSpreadsheet size={15} className="text-blue-400" />
+                <div className={`p-4 ${THEME_CLASSES.cardMuted} flex flex-col justify-center space-y-2`}>
+                  <div className="flex items-center gap-2 text-xs font-semibold text-fg-emphasized">
+                    <FileSpreadsheet size={15} className="text-brand-fg" />
                     <span>Select CSV File from Computer:</span>
                   </div>
                   <input
                     type="file"
                     accept=".csv,text/csv"
                     onChange={handleCompFileUpload}
-                    className="mt-1 text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-blue-600 file:text-white hover:file:bg-blue-500 cursor-pointer"
+                    className="mt-1 text-xs text-fg-muted file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-brand-solid file:text-white hover:file:bg-brand-solid-hover cursor-pointer"
                   />
-                  <span className="text-[11px] text-slate-500">Supports standard comma-delimited (.csv) files.</span>
+                  <span className="text-[11px] text-fg-subtle">Supports standard comma-delimited (.csv) files.</span>
                 </div>
 
-                {/* Quick CSV Template Helper */}
-                <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl space-y-2 text-xs flex flex-col justify-between">
+                <div className={`p-4 ${THEME_CLASSES.cardMuted} space-y-2 text-xs flex flex-col justify-between`}>
                   <div>
-                    <span className="font-bold text-slate-200 block mb-1">Expected CSV Format (Mandatory GSTIN):</span>
-                    <code className="block bg-slate-900 p-2 rounded text-[10px] text-blue-300 font-mono overflow-x-auto whitespace-nowrap">
+                    <span className="font-bold text-fg-emphasized block mb-1">Expected CSV Format (Mandatory GSTIN):</span>
+                    <code className="block bg-surface border border-border p-2 rounded text-[10px] text-brand-fg font-mono overflow-x-auto whitespace-nowrap">
                       Company Code, Company Name, Relationship Type, GSTIN, Contact Person, Phone, Email
                     </code>
                   </div>
                   <div className="pt-2 flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleDownloadCompanyTemplate}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-blue-400 text-[11px] font-bold flex items-center gap-1.5 border border-slate-700 transition-colors cursor-pointer"
-                    >
+                    <button type="button" onClick={handleDownloadCompanyTemplate} className={THEME_CLASSES.buttonSecondary}>
                       <Download size={13} /> Download Sample Template
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Direct CSV Text Area */}
               <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-slate-300 flex items-center justify-between">
+                <label className="text-xs font-bold text-fg flex items-center justify-between">
                   <span>Or Paste CSV Raw Data Below:</span>
                   {compCsvText && (
                     <button
@@ -1448,7 +1752,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                         setCompCsvText('');
                         setParsedPreviewCompanies([]);
                       }}
-                      className="text-[11px] text-rose-400 hover:underline cursor-pointer"
+                      className="text-[11px] text-destructive-fg hover:underline cursor-pointer"
                     >
                       Clear Data
                     </button>
@@ -1462,35 +1766,34 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     setCompCsvText(e.target.value);
                     handleParseCompCsvContent(e.target.value);
                   }}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-3 text-xs text-white font-mono placeholder-slate-600 focus:outline-hidden focus:border-blue-500"
+                  className={`w-full ${THEME_CLASSES.input} font-mono`}
                 />
               </div>
 
-              {/* Parsed Preview Table */}
               {parsedPreviewCompanies.length > 0 && (
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-white flex items-center gap-1.5">
-                      <CheckSquare size={14} className="text-emerald-400" /> Validation Preview ({parsedPreviewCompanies.filter((r) => r.isValid).length} Valid of {parsedPreviewCompanies.length} Rows)
+                    <span className="font-bold text-fg-emphasized flex items-center gap-1.5">
+                      <CheckSquare size={14} className="text-success-fg" /> Validation Preview (<span className="tabular-nums">{parsedPreviewCompanies.filter((r) => r.isValid).length}</span> Valid of <span className="tabular-nums">{parsedPreviewCompanies.length}</span> Rows)
                     </span>
-                    <div className="flex items-center gap-3 text-[11px]">
-                      <span className="text-emerald-400 font-semibold">
+                    <div className="flex items-center gap-3 text-[11px] tabular-nums">
+                      <span className="text-success-fg font-semibold">
                         {parsedPreviewCompanies.filter((r) => r.isValid && !r.isUpdate).length} New
                       </span>
-                      <span className="text-amber-400 font-semibold">
+                      <span className="text-warning-fg font-semibold">
                         {parsedPreviewCompanies.filter((r) => r.isValid && r.isUpdate).length} Updates
                       </span>
                       {parsedPreviewCompanies.filter((r) => !r.isValid).length > 0 && (
-                        <span className="text-rose-400 font-bold">
+                        <span className="text-destructive-fg font-bold">
                           {parsedPreviewCompanies.filter((r) => !r.isValid).length} Errors
                         </span>
                       )}
                     </div>
                   </div>
 
-                  <div className="max-h-56 overflow-y-auto border border-slate-800 rounded-xl bg-slate-950 text-[11px]">
+                  <div className={`max-h-56 overflow-y-auto ${THEME_CLASSES.tableWrapper} text-[11px]`}>
                     <table className="w-full text-left">
-                      <thead className="bg-slate-900 border-b border-slate-800 text-slate-400 sticky top-0">
+                      <thead className={`${THEME_CLASSES.tableHeadRow} sticky top-0`}>
                         <tr>
                           <th className="p-2">Code</th>
                           <th className="p-2">Company Name</th>
@@ -1500,35 +1803,31 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                           <th className="p-2 text-center">Status</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-800 text-slate-200 font-mono">
+                      <tbody className="divide-y divide-border text-fg font-mono">
                         {parsedPreviewCompanies.map((r, idx) => (
-                          <tr key={idx} className={r.isValid ? 'hover:bg-slate-900/60' : 'bg-rose-950/20'}>
-                            <td className="p-2 font-bold text-white">{r.code}</td>
-                            <td className="p-2 font-sans font-medium text-slate-200">{r.name}</td>
-                            <td className="p-2 font-sans text-slate-300">
-                              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-800 border border-slate-700">
+                          <tr key={idx} className={r.isValid ? THEME_CLASSES.tableRow : 'bg-destructive-subtle/40'}>
+                            <td className="p-2 font-bold text-fg-emphasized">{r.code}</td>
+                            <td className="p-2 font-sans font-medium">{r.name}</td>
+                            <td className="p-2 font-sans">
+                              <span className={THEME_CLASSES.badgeNeutral}>
                                 {r.relationship_type === 'CF' ? 'C&F' : r.relationship_type === 'SS' ? 'Super Stockist' : 'Transporter'}
                               </span>
                             </td>
-                            <td className="p-2 text-emerald-400">
-                              {r.gstin || <span className="text-rose-400 italic font-sans">Missing</span>}
+                            <td className="p-2 text-success-fg">
+                              {r.gstin || <span className="text-destructive-fg italic font-sans">Missing</span>}
                             </td>
-                            <td className="p-2 font-sans text-slate-400">
+                            <td className="p-2 font-sans text-fg-muted">
                               {r.contact_person || '—'} {r.phone ? `(${r.phone})` : ''}
                             </td>
                             <td className="p-2 text-center font-sans">
                               {r.isValid ? (
                                 r.isUpdate ? (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold text-[9px] border border-amber-500/30">
-                                    Update Existing
-                                  </span>
+                                  <span className={THEME_CLASSES.badgePending}>Update Existing</span>
                                 ) : (
-                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold text-[9px] border border-emerald-500/30">
-                                    Ready (New)
-                                  </span>
+                                  <span className={THEME_CLASSES.badgeSuccess}>Ready (New)</span>
                                 )
                               ) : (
-                                <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-bold text-[9px] border border-rose-500/30" title={r.validationMsg}>
+                                <span className={THEME_CLASSES.badgeAlert} title={r.validationMsg}>
                                   {r.validationMsg}
                                 </span>
                               )}
@@ -1542,28 +1841,23 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               )}
             </div>
 
-            {/* Modal Actions */}
-            <div className="flex items-center justify-between border-t border-slate-800 pt-3">
-              <span className="text-xs text-slate-400">
+            <div className="flex items-center justify-between border-t border-border pt-3">
+              <span className="text-xs text-fg-muted">
                 {parsedPreviewCompanies.filter((r) => r.isValid).length > 0 && (
                   <span>
-                    Ready to commit <strong className="text-white">{parsedPreviewCompanies.filter((r) => r.isValid).length}</strong> companies.
+                    Ready to commit <strong className="text-fg-emphasized tabular-nums">{parsedPreviewCompanies.filter((r) => r.isValid).length}</strong> companies.
                   </span>
                 )}
               </span>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsCompBulkOpen(false)}
-                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors cursor-pointer"
-                >
+                <button type="button" onClick={() => setIsCompBulkOpen(false)} className={THEME_CLASSES.buttonSecondary}>
                   Cancel
                 </button>
                 <button
                   type="button"
                   onClick={handleCommitCompBulkImport}
                   disabled={parsedPreviewCompanies.filter((r) => r.isValid).length === 0}
-                  className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-blue-900/30 transition-all cursor-pointer"
+                  className={THEME_CLASSES.buttonPrimary}
                 >
                   <CheckCircle2 size={15} /> Commit Bulk Companies
                 </button>
@@ -1576,75 +1870,100 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       {/* Dispatch Points Management */}
       {type === 'DISPATCH' && (
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between bg-slate-900 border border-slate-800 p-4 rounded-2xl gap-3">
+          <div className={`flex flex-col sm:flex-row sm:items-center justify-between p-4 gap-3 ${THEME_CLASSES.card}`}>
             <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <Warehouse size={16} className="text-emerald-400" />
-                Dispatch Points ({dispatchPoints.length} Configured)
+              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <Warehouse size={16} className="text-success-fg" />
+                <span>Dispatch Points (<span className="tabular-nums">{dispatchPoints.length}</span> Configured)</span>
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className={THEME_CLASSES.bodyMuted}>
                 Warehouses & depots linked to tenant "{activeTenant.name}".
               </p>
             </div>
             {!canManageCompany && (
-              <span className="text-[11px] font-semibold text-amber-400/90 bg-amber-950/40 border border-amber-800/50 px-2.5 py-1 rounded-lg">
+              <span className={THEME_CLASSES.badgePending}>
                 View Only (Admin / Sub-Admin access required to modify)
               </span>
             )}
           </div>
 
           {dpSuccess && (
-            <div className="p-3 bg-emerald-950/40 border border-emerald-800/60 rounded-xl text-emerald-300 text-xs flex items-center gap-2 animate-in fade-in duration-150">
-              <CheckCircle2 size={15} className="shrink-0 text-emerald-400" />
+            <div className="p-3 bg-success-subtle border border-success-border rounded-xl text-success-fg text-xs flex items-center gap-2">
+              <CheckCircle2 size={15} className="shrink-0" />
               <span>{dpSuccess}</span>
             </div>
           )}
 
           {dpError && (
-            <div className="p-3 bg-rose-950/40 border border-rose-800/60 rounded-xl text-rose-300 text-xs flex items-center gap-2 animate-in fade-in duration-150">
-              <AlertCircle size={15} className="shrink-0 text-rose-400" />
+            <div className="p-3 bg-destructive-subtle border border-destructive-border rounded-xl text-destructive-fg text-xs flex items-center gap-2">
+              <AlertCircle size={15} className="shrink-0" />
               <span>{dpError}</span>
             </div>
           )}
 
           {canManageCompany && (
-            <form onSubmit={handleAddDispatch} className="p-3 bg-slate-900 border border-slate-800 rounded-xl grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+            <form onSubmit={handleAddDispatch} className={`p-3 ${THEME_CLASSES.card} grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs items-center`}>
               <input
                 type="text"
                 placeholder="Warehouse / Depot Name"
                 value={dpName}
-                onChange={(e) => setDpName(e.target.value)}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                onChange={(e) => {
+                  const nextName = e.target.value;
+                  setDpName(nextName);
+                  if (!dpIsCentralManual) {
+                    setDpIsCentral(resolveDefaultIsCentralWarehouse(dpCode, nextName));
+                  }
+                }}
+                className={THEME_CLASSES.input}
                 required
               />
               <input
                 type="text"
-                placeholder="Code (e.g. WH-01)"
+                placeholder="Code (e.g. OFC-01, KNP-02)"
                 value={dpCode}
-                onChange={(e) => setDpCode(e.target.value)}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono uppercase"
+                onChange={(e) => {
+                  const nextCode = e.target.value;
+                  setDpCode(nextCode);
+                  if (!dpIsCentralManual) {
+                    setDpIsCentral(resolveDefaultIsCentralWarehouse(nextCode, dpName));
+                  }
+                }}
+                className={`${THEME_CLASSES.input} font-mono uppercase`}
               />
-              <button type="submit" className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg px-3 py-1.5 cursor-pointer transition-colors">
-                + Add Dispatch Point
+              <label className="flex items-center gap-2 px-3 py-2 rounded-lg bg-muted border border-border cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={dpIsCentral}
+                  onChange={(e) => {
+                    setDpIsCentralManual(true);
+                    setDpIsCentral(e.target.checked);
+                  }}
+                  className="rounded border-border text-brand-solid focus:ring-brand-solid"
+                />
+                <span className="text-fg font-medium">Central Warehouse Hub</span>
+              </label>
+              <button type="submit" className={THEME_CLASSES.buttonSuccess}>
+                <Plus size={14} /> Add Dispatch Point
               </button>
             </form>
           )}
 
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden text-xs shadow-md">
+          <div className={`${THEME_CLASSES.tableWrapper} text-xs`}>
             <table className="w-full text-left">
               <thead>
-                <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase font-semibold">
+                <tr className={THEME_CLASSES.tableHeadRow}>
                   <th className="p-3">Hub Code</th>
                   <th className="p-3">Name</th>
+                  <th className="p-3">Hub Topology</th>
                   <th className="p-3">Supervisor</th>
                   <th className="p-3">Linked Principal Companies</th>
                   <th className="p-3 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800 text-slate-200">
+              <tbody className="divide-y divide-border text-fg">
                 {dispatchPoints.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="p-6 text-center text-slate-500">
+                    <td colSpan={6} className="p-6 text-center text-fg-muted">
                       No Dispatch Points found.
                     </td>
                   </tr>
@@ -1652,34 +1971,51 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   dispatchPoints.map((dp) => {
                     const linkedComps = companies.filter((c) => c.dispatch_point_id === dp.id);
                     const supervisorInfo = resolveDispatchPointSupervisor(dp, users);
+                    const isHub = Boolean(dp.is_central_warehouse);
                     return (
-                      <tr key={dp.id} className="hover:bg-slate-800/40 transition-colors">
-                        <td className="p-3 font-mono font-bold text-white">{dp.code}</td>
-                        <td className="p-3 font-semibold text-slate-100">{dp.name}</td>
+                      <tr key={dp.id} className={THEME_CLASSES.tableRow}>
+                        <td className="p-3 font-mono font-bold text-fg-emphasized">{dp.code}</td>
+                        <td className="p-3 font-semibold text-fg-emphasized">{dp.name}</td>
+                        <td className="p-3">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className={isHub ? THEME_CLASSES.badgeSuccess : THEME_CLASSES.badgeNeutral}>
+                              {isHub ? 'Central Warehouse (Hub)' : 'Spoke Depot'}
+                            </span>
+                            {canManageCompany && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextHub = !isHub;
+                                  updateDispatchPoint(dp.id, { is_central_warehouse: nextHub });
+                                  setDpSuccess(
+                                    `${dp.name} (${dp.code}) updated to ${nextHub ? 'Central Warehouse Hub' : 'Spoke Depot'}.`
+                                  );
+                                  setTimeout(() => setDpSuccess(null), 3500);
+                                }}
+                                className="text-[11px] font-semibold text-brand-fg hover:underline cursor-pointer"
+                                title="Toggle Central Warehouse Hub role for closing stock transfers"
+                              >
+                                {isHub ? 'Mark Spoke' : 'Set as Hub'}
+                              </button>
+                            )}
+                          </div>
+                        </td>
                         <td className="p-3">
                           {supervisorInfo.supervisorName === 'No Supervisor' ? (
-                            <span className="text-slate-500 italic">No Supervisor</span>
+                            <span className="text-fg-subtle italic">No Supervisor</span>
                           ) : (
-                            <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium">
-                              <UserCheck size={13} className="text-emerald-400 shrink-0" />
+                            <span className="inline-flex items-center gap-1.5 text-fg font-medium">
+                              <UserCheck size={13} className="text-success-fg shrink-0" />
                               <span>{supervisorInfo.supervisorName}</span>
                               {supervisorInfo.isAssignedDispatcher && (
-                                <span className="px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-800/60 text-emerald-300 text-[9px] font-mono">
-                                  DISPATCHER
-                                </span>
+                                <span className={`${THEME_CLASSES.badgeSuccess} font-mono`}>DISPATCHER</span>
                               )}
                             </span>
                           )}
                         </td>
                         <td className="p-3">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
-                              linkedComps.length > 0
-                                ? 'bg-blue-950/40 text-blue-300 border-blue-800/50 font-bold'
-                                : 'bg-slate-800/60 text-slate-400 border-slate-700/50'
-                            }`}
-                          >
-                            {linkedComps.length} {linkedComps.length === 1 ? 'Company' : 'Companies'}
+                          <span className={linkedComps.length > 0 ? THEME_CLASSES.badgeInfo : THEME_CLASSES.badgeNeutral}>
+                            <span className="tabular-nums">{linkedComps.length}</span> {linkedComps.length === 1 ? 'Company' : 'Companies'}
                           </span>
                         </td>
                         <td className="p-3 text-right">
@@ -1687,14 +2023,14 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                             <button
                               type="button"
                               onClick={() => setDeletingDispatchPoint(dp)}
-                              className="px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 border border-rose-500/30 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                              className={THEME_CLASSES.buttonDestructiveSubtle}
                               title={`Delete Dispatch Point "${dp.name}"`}
                             >
                               <Trash2 size={13} />
                               <span>Delete</span>
                             </button>
                           ) : (
-                            <span className="text-[11px] text-slate-500 italic">View Only</span>
+                            <span className="text-[11px] text-fg-subtle italic">View Only</span>
                           )}
                         </td>
                       </tr>
@@ -1705,61 +2041,51 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
             </table>
           </div>
 
-          {/* DELETE DISPATCH POINT CONFIRMATION MODAL POPUP */}
           {deletingDispatchPoint && (
-            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-rose-500/40 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150 text-slate-200">
-                {/* Modal Header */}
-                <div className="flex items-start justify-between pb-3 border-b border-slate-800">
+            <div className={THEME_CLASSES.modalBackdrop}>
+              <div className={`${THEME_CLASSES.modalPanel} border-destructive-border max-w-md w-full p-6 space-y-4 text-fg`}>
+                <div className="flex items-start justify-between pb-3 border-b border-border">
                   <div className="flex items-center gap-3">
-                    <div className="p-2.5 rounded-xl bg-rose-500/20 text-rose-400 border border-rose-500/30">
+                    <div className="p-2.5 rounded-xl bg-destructive-subtle text-destructive-fg border border-destructive-border">
                       <AlertTriangle size={22} />
                     </div>
                     <div>
-                      <h3 className="text-base font-bold text-white">
-                        Delete Dispatch Point?
-                      </h3>
-                      <p className="text-xs text-slate-400">
-                        Confirmation required to prevent accidental removal
-                      </p>
+                      <h3 className={THEME_CLASSES.heading2}>Delete Dispatch Point?</h3>
+                      <p className={THEME_CLASSES.bodyMuted}>Confirmation required to prevent accidental removal</p>
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => setDeletingDispatchPoint(null)}
-                    className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                    className="p-1.5 text-fg-muted hover:text-fg hover:bg-muted rounded-lg transition-colors cursor-pointer"
                   >
                     <X size={16} />
                   </button>
                 </div>
 
-                {/* Target Dispatch Point Info Card */}
-                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2 text-xs">
-                  <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                    <span className="text-slate-400">Hub / Depot Name:</span>
-                    <span className="font-bold text-white text-sm">{deletingDispatchPoint.name}</span>
+                <div className={`${THEME_CLASSES.cardMuted} p-3.5 space-y-2 text-xs`}>
+                  <div className="flex items-center justify-between pb-2 border-b border-border">
+                    <span className="text-fg-muted">Hub / Depot Name:</span>
+                    <span className="font-bold text-fg-emphasized text-sm">{deletingDispatchPoint.name}</span>
                   </div>
-                  <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                    <span className="text-slate-400">Hub Code:</span>
-                    <span className="px-2 py-0.5 rounded bg-slate-800 text-emerald-400 font-mono font-bold text-xs border border-slate-700">
-                      {deletingDispatchPoint.code}
-                    </span>
+                  <div className="flex items-center justify-between pb-2 border-b border-border">
+                    <span className="text-fg-muted">Hub Code:</span>
+                    <span className={`${THEME_CLASSES.badgeSuccess} font-mono`}>{deletingDispatchPoint.code}</span>
                   </div>
-                  <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                    <span className="text-slate-400">Supervisor:</span>
-                    <span className="text-slate-200 font-medium">
+                  <div className="flex items-center justify-between pb-2 border-b border-border">
+                    <span className="text-fg-muted">Supervisor:</span>
+                    <span className="text-fg font-medium">
                       {resolveDispatchPointSupervisor(deletingDispatchPoint, users).supervisorName}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-slate-400">Address / Location:</span>
-                    <span className="text-slate-300 font-medium truncate max-w-[200px]" title={deletingDispatchPoint.address}>
+                    <span className="text-fg-muted">Address / Location:</span>
+                    <span className="text-fg font-medium truncate max-w-[200px]" title={deletingDispatchPoint.address}>
                       {deletingDispatchPoint.address || 'Standard Hub Depot'}
                     </span>
                   </div>
                 </div>
 
-                {/* Impact Analysis & Warning Notice */}
                 {(() => {
                   const linkedCompanies = (companies || []).filter((c) => c.dispatch_point_id === deletingDispatchPoint.id);
                   const linkedUsers = (users || []).filter((u) => u.dispatch_point_id === deletingDispatchPoint.id);
@@ -1767,12 +2093,12 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
                   if (isOnlyDispatchPoint) {
                     return (
-                      <div className="p-3.5 bg-rose-950/40 border border-rose-700/60 rounded-xl space-y-1.5 text-xs text-rose-300">
-                        <div className="font-bold flex items-center gap-1.5 text-rose-200">
-                          <AlertCircle size={15} className="text-rose-400 shrink-0" />
+                      <div className="p-3.5 bg-destructive-subtle border border-destructive-border rounded-xl space-y-1.5 text-xs text-destructive-fg">
+                        <div className="font-bold flex items-center gap-1.5">
+                          <AlertCircle size={15} className="shrink-0" />
                           <span>Deletion Blocked: Only Active Dispatch Point</span>
                         </div>
-                        <p className="text-[11px] leading-relaxed text-rose-300/90">
+                        <p className="text-[11px] leading-relaxed">
                           Every tenant must maintain at least one active Dispatch Point for supply chain operations and Principal Company associations. You cannot delete the only remaining dispatch point.
                         </p>
                       </div>
@@ -1780,19 +2106,19 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   }
 
                   return (
-                    <div className="p-3.5 bg-rose-950/30 border border-rose-800/50 rounded-xl space-y-2 text-xs text-rose-300">
-                      <div className="font-bold flex items-center gap-1.5 text-rose-200">
-                        <AlertCircle size={15} className="text-rose-400 shrink-0" />
+                    <div className="p-3.5 bg-destructive-subtle border border-destructive-border rounded-xl space-y-2 text-xs text-destructive-fg">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <AlertCircle size={15} className="shrink-0" />
                         <span>Permanent Deletion Warning</span>
                       </div>
-                      <p className="text-[11px] leading-relaxed text-rose-300/90">
+                      <p className="text-[11px] leading-relaxed">
                         Deleting this dispatch point will permanently remove this warehouse hub from your organization.
                       </p>
                       {(linkedCompanies.length > 0 || linkedUsers.length > 0) && (
-                        <div className="pt-1.5 border-t border-rose-800/40 text-[11px] space-y-1.5 text-amber-200">
+                        <div className="pt-1.5 border-t border-destructive-border text-[11px] space-y-1.5 text-warning-fg">
                           {linkedCompanies.length > 0 && (
                             <div className="flex items-start gap-1.5">
-                              <Building size={13} className="text-amber-400 shrink-0 mt-0.5" />
+                              <Building size={13} className="shrink-0 mt-0.5" />
                               <span>
                                 <strong>{linkedCompanies.length}</strong> Principal Company(s) currently mapped to this dispatch point ({linkedCompanies.map((c) => c.name).slice(0, 2).join(', ')}{linkedCompanies.length > 2 ? '...' : ''}).
                               </span>
@@ -1800,7 +2126,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                           )}
                           {linkedUsers.length > 0 && (
                             <div className="flex items-center gap-1.5">
-                              <Users size={13} className="text-amber-400 shrink-0" />
+                              <Users size={13} className="shrink-0" />
                               <span>
                                 <strong>{linkedUsers.length}</strong> User account(s) currently stationed at this hub.
                               </span>
@@ -1812,20 +2138,15 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   );
                 })()}
 
-                {/* Modal Actions */}
-                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setDeletingDispatchPoint(null)}
-                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
-                  >
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-border">
+                  <button type="button" onClick={() => setDeletingDispatchPoint(null)} className={THEME_CLASSES.buttonSecondary}>
                     Cancel
                   </button>
                   <button
                     type="button"
                     onClick={handleConfirmDeleteDispatchPoint}
                     disabled={dispatchPoints.length <= 1}
-                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-rose-950/40 cursor-pointer"
+                    className={THEME_CLASSES.buttonDestructiveSolid}
                   >
                     <Trash2 size={14} />
                     <span>Yes, Delete Dispatch Point</span>
@@ -1840,13 +2161,13 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       {/* Users Management */}
       {type === 'USERS' && (
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between bg-slate-900 border border-slate-800 p-4 rounded-2xl gap-3">
+          <div className={`flex flex-col sm:flex-row sm:items-center justify-between p-4 gap-3 ${THEME_CLASSES.card}`}>
             <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <Users size={16} className="text-purple-400" />
-                Tenant Users, Mappings & Role Provisioning ({users.length} Users)
+              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <Users size={16} className="text-brand-fg" />
+                <span>Tenant Users, Mappings & Role Provisioning (<span className="tabular-nums">{users.length}</span> Users)</span>
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className={THEME_CLASSES.bodyMuted}>
                 Manage accounts, many-to-one CA-to-BE routing, and absence failover within tenant "{activeTenant.name}".
               </p>
             </div>
@@ -1856,59 +2177,70 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 type="button"
                 onClick={handleSeedDatabase}
                 disabled={isSeedingDb}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/60 text-indigo-200 text-xs font-semibold transition-colors disabled:opacity-50"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 <Database size={13} className={isSeedingDb ? 'animate-spin' : ''} />
-                {isSeedingDb ? 'Seeding Database...' : 'Seed Master Data in DB'}
+                <span>{isSeedingDb ? 'Seeding Database...' : 'Seed Master Data in DB'}</span>
               </button>
             </div>
           </div>
 
           {seedSuccessMsg && (
-            <div className="p-3 bg-emerald-950/40 border border-emerald-800/60 rounded-xl text-emerald-300 text-xs flex items-center gap-2">
-              <CheckCircle2 size={15} className="shrink-0 text-emerald-400" />
+            <div className="p-3 bg-success-subtle border border-success-border rounded-xl text-success-fg text-xs flex items-center gap-2">
+              <CheckCircle2 size={15} className="shrink-0" />
               <span>{seedSuccessMsg}</span>
             </div>
           )}
 
+          {seedError && (
+            <div className="p-3 bg-destructive-subtle border border-destructive-border rounded-xl text-destructive-fg text-xs flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertCircle size={15} className="shrink-0" />
+                <span>{seedError}</span>
+              </div>
+              <button type="button" onClick={() => setSeedError(null)} className="p-1 rounded hover:bg-muted cursor-pointer">
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
           {dbStats && (
-            <div className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl flex flex-wrap items-center justify-between text-[11px] text-slate-400 gap-2">
+            <div className={`p-2.5 ${THEME_CLASSES.cardMuted} flex flex-wrap items-center justify-between text-[11px] text-fg-muted gap-2`}>
               <div className="flex items-center gap-3">
-                <span className="flex items-center gap-1 text-slate-300">
-                  <Database size={12} className="text-blue-400" />
-                  DB Records: <strong className="text-white font-mono">{dbStats.total_records || users.length}</strong>
+                <span className="flex items-center gap-1 text-fg">
+                  <Database size={12} className="text-brand-fg" />
+                  DB Records: <strong className="text-fg-emphasized font-mono tabular-nums">{dbStats.total_records || users.length}</strong>
                 </span>
-                <span className="text-slate-500">•</span>
+                <span aria-hidden="true">·</span>
                 <span>
-                  DB Users: <strong className="text-purple-300 font-mono">{dbStats.users || users.length}</strong>
+                  DB Users: <strong className="text-brand-fg font-mono tabular-nums">{dbStats.users || users.length}</strong>
                 </span>
               </div>
               {dbStats.last_seeded_at && (
-                <span className="text-slate-500">
+                <span className="text-fg-subtle tabular-nums">
                   Last Seeded: {new Date(dbStats.last_seeded_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 </span>
               )}
             </div>
           )}
 
-          {/* Horizontally Aligned Navigation Sub-Tabs beside "Create New User / User Accounts" */}
-          <div className="flex flex-wrap items-center gap-2 p-1.5 bg-slate-900/90 border border-slate-800 rounded-2xl shadow-inner">
+          <div className={`flex flex-wrap items-center gap-1.5 p-1.5 ${THEME_CLASSES.cardMuted}`}>
             <button
               type="button"
               onClick={() => setUserSubTab('USERS_ROSTER')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
                 userSubTab === 'USERS_ROSTER'
-                  ? 'bg-purple-600 text-white shadow-md shadow-purple-950/50'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
+                  ? 'bg-brand-solid text-white'
+                  : 'text-fg-muted hover:text-fg hover:bg-surface'
               }`}
             >
-              <UserPlus size={15} />
+              <UserPlus size={14} />
               <span>Create New User & User Accounts</span>
               <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold ${
+                className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-semibold tabular-nums ${
                   userSubTab === 'USERS_ROSTER'
-                    ? 'bg-purple-800 text-purple-100'
-                    : 'bg-slate-800 text-slate-400'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-surface text-fg-muted border border-border'
                 }`}
               >
                 {users.length}
@@ -1918,19 +2250,19 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
             <button
               type="button"
               onClick={() => setUserSubTab('CA_MATRIX')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
                 userSubTab === 'CA_MATRIX'
-                  ? 'bg-blue-600 text-white shadow-md shadow-blue-950/50'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
+                  ? 'bg-brand-solid text-white'
+                  : 'text-fg-muted hover:text-fg hover:bg-surface'
               }`}
             >
-              <Layers size={15} />
-              <span>Raiser to BE Mapping Matrix (CFS • SE • Distributor)</span>
+              <Layers size={14} />
+              <span>Raiser to BE Mapping Matrix (CFS · SE · Distributor)</span>
               <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold ${
+                className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-semibold tabular-nums ${
                   userSubTab === 'CA_MATRIX'
-                    ? 'bg-blue-800 text-blue-100'
-                    : 'bg-slate-800 text-slate-400'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-surface text-fg-muted border border-border'
                 }`}
               >
                 {users.filter((u) => u.role === 'COMMISSION_AGENT' || u.role === 'SALES_EXECUTIVE' || u.role === 'DISTRIBUTOR').length} Raisers
@@ -1940,19 +2272,19 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
             <button
               type="button"
               onClick={() => setUserSubTab('BE_ABSENCE')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
                 userSubTab === 'BE_ABSENCE'
-                  ? 'bg-amber-600 text-white shadow-md shadow-amber-950/50'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
+                  ? 'bg-brand-solid text-white'
+                  : 'text-fg-muted hover:text-fg hover:bg-surface'
               }`}
             >
-              <Zap size={15} />
+              <Zap size={14} />
               <span>BE Absence Quick Re-mapping Tool</span>
               <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold ${
+                className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-semibold ${
                   userSubTab === 'BE_ABSENCE'
-                    ? 'bg-amber-800 text-amber-100'
-                    : 'bg-slate-800 text-slate-400'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-surface text-fg-muted border border-border'
                 }`}
               >
                 Failover
@@ -1962,19 +2294,19 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
             <button
               type="button"
               onClick={() => setUserSubTab('FIELD_SKU_MATRIX')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer ${
                 userSubTab === 'FIELD_SKU_MATRIX'
-                  ? 'bg-emerald-600 text-white shadow-md shadow-emerald-950/50'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
+                  ? 'bg-brand-solid text-white'
+                  : 'text-fg-muted hover:text-fg hover:bg-surface'
               }`}
             >
-              <Shield size={15} />
+              <Shield size={14} />
               <span>Field SKU Access Matrix</span>
               <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold ${
+                className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-semibold tabular-nums ${
                   userSubTab === 'FIELD_SKU_MATRIX'
-                    ? 'bg-emerald-800 text-emerald-100'
-                    : 'bg-slate-800 text-slate-400'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-surface text-fg-muted border border-border'
                 }`}
               >
                 {companies.length} Brands
@@ -1982,25 +2314,21 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
             </button>
           </div>
 
-          {/* SUB-VIEW 1: CREATE NEW USER & ROSTER */}
           {userSubTab === 'USERS_ROSTER' && (
-            <div className="space-y-4 animate-fadeIn">
-              {/* User Creation Section - ONLY ACCESSIBLE TO ADMIN / SUB-ADMIN */}
+            <div className="space-y-4">
               {isAdmin ? (
-                <div className="bg-slate-900/90 border border-purple-900/50 rounded-2xl p-4 space-y-4">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                    <div className="flex items-center gap-2">
-                      <div className="p-1.5 bg-purple-500/20 text-purple-400 rounded-lg border border-purple-500/30">
+                <div className={`${THEME_CLASSES.card} p-4 space-y-4`}>
+                  <div className="flex items-center justify-between border-b border-border pb-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="p-1.5 bg-brand-subtle text-brand-fg rounded-lg border border-brand-border">
                         <UserPlus size={16} />
                       </div>
                       <div>
-                        <h3 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
+                        <h3 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
                           <span>Create New User</span>
-                          <span className="px-2 py-0.5 rounded-full bg-purple-950 border border-purple-700/60 text-purple-300 text-[10px] normal-case font-medium">
-                            Admin / Sub-Admin Only
-                          </span>
+                          <span className={THEME_CLASSES.badgeBrand}>Admin / Sub-Admin Only</span>
                         </h3>
-                        <p className="text-[11px] text-slate-400">
+                        <p className="text-[11px] text-fg-muted">
                           Auto-generates a secure password as per security standards and displays credentials upon creation.
                         </p>
                       </div>
@@ -2008,44 +2336,42 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   </div>
 
                   {formError && (
-                    <div className="p-2.5 bg-rose-950/50 border border-rose-800 rounded-xl text-rose-300 text-xs flex items-center gap-2">
-                      <AlertCircle size={14} className="shrink-0 text-rose-400" />
+                    <div className="p-2.5 bg-destructive-subtle border border-destructive-border rounded-xl text-destructive-fg text-xs flex items-center gap-2">
+                      <AlertCircle size={14} className="shrink-0" />
                       <span>{formError}</span>
                     </div>
                   )}
 
                   <form onSubmit={handleAddUser} className="space-y-3 text-xs">
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                      {/* Name (Mandatory) */}
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                          Full Name <span className="text-rose-400">*</span>
+                        <label className="block text-[11px] font-semibold text-fg mb-1">
+                          Full Name <span className="text-destructive-fg">*</span>
                         </label>
                         <input
                           type="text"
                           placeholder="e.g. Ramesh Patil"
                           value={usrName}
                           onChange={(e) => setUsrName(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-700 focus:border-purple-500 focus:ring-1 focus:ring-purple-500 rounded-lg px-2.5 py-2 text-white placeholder-slate-500 outline-none"
+                          className={`w-full ${THEME_CLASSES.input}`}
                           required
                         />
                       </div>
 
-                      {/* Role (Mandatory) */}
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                          Role <span className="text-rose-400">*</span>
+                        <label className="block text-[11px] font-semibold text-fg mb-1">
+                          Role <span className="text-destructive-fg">*</span>
                         </label>
                         <select
                           value={usrRole}
                           onChange={(e) => setUsrRole(e.target.value as UserRole)}
-                          className="w-full bg-slate-950 border border-slate-700 focus:border-purple-500 focus:ring-1 focus:ring-purple-500 rounded-lg px-2.5 py-2 text-white outline-none"
+                          className={`w-full ${THEME_CLASSES.select}`}
                           required
                         >
                           <option value="COMMISSION_AGENT">Commission Agent</option>
                           <option value="ADMIN">Admin</option>
                           <option value="SUB_ADMIN">Sub-Admin</option>
-                          <option value="BILLING">Billing Executive </option>
+                          <option value="BILLING">Billing Executive</option>
                           <option value="ORDER_PUNCHER">Order Puncher</option>
                           <option value="DISPATCHER">Dispatcher</option>
                           <option value="ACCOUNTANT">Accountant</option>
@@ -2055,50 +2381,47 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                         </select>
                       </div>
 
-                      {/* Mobile Number (Mandatory) */}
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                          Mobile Number <span className="text-rose-400">*</span> <span className="text-slate-400 text-[10px] font-normal">(Login ID)</span>
+                        <label className="block text-[11px] font-semibold text-fg mb-1">
+                          Mobile Number <span className="text-destructive-fg">*</span> <span className="text-fg-muted text-[10px] font-normal">(Login ID)</span>
                         </label>
                         <div className="relative">
-                          <span className="absolute left-2.5 top-2 text-slate-400 font-mono text-xs">+91</span>
+                          <span className="absolute left-2.5 top-2 text-fg-muted font-mono text-xs">+91</span>
                           <input
                             type="tel"
                             placeholder="9810012345"
                             value={usrMobile}
                             onChange={(e) => setUsrMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
-                            className="w-full bg-slate-950 border border-slate-700 focus:border-purple-500 focus:ring-1 focus:ring-purple-500 rounded-lg pl-10 pr-2.5 py-2 text-white font-mono placeholder-slate-500 outline-none"
+                            className={`w-full ${THEME_CLASSES.input} pl-10 font-mono`}
                             maxLength={10}
                             required
                           />
                         </div>
                       </div>
 
-                      {/* Email (Optional) */}
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                          Email Address <span className="text-slate-400 text-[10px] font-normal">(Optional)</span>
+                        <label className="block text-[11px] font-semibold text-fg mb-1">
+                          Email Address <span className="text-fg-muted text-[10px] font-normal">(Optional)</span>
                         </label>
                         <input
                           type="email"
                           placeholder="user@example.com (optional)"
                           value={usrEmail}
                           onChange={(e) => setUsrEmail(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-700 focus:border-purple-500 focus:ring-1 focus:ring-purple-500 rounded-lg px-2.5 py-2 text-white placeholder-slate-500 outline-none"
+                          className={`w-full ${THEME_CLASSES.input}`}
                         />
                       </div>
                     </div>
 
-                    {/* Dispatch Point Field - ONLY for DISPATCHER; Commission Agents have NO Dispatch Point association */}
                     {usrRole === 'DISPATCHER' && (
-                      <div className="bg-blue-950/30 border border-blue-800/40 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center animate-fadeIn">
+                      <div className="bg-info-subtle border border-info-border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
                         <div>
-                          <label className="block text-xs font-semibold text-blue-200 mb-1 flex items-center gap-1.5">
-                            <Warehouse size={13} className="text-blue-400" />
+                          <label className="text-xs font-semibold text-info-fg mb-1 flex items-center gap-1.5">
+                            <Warehouse size={13} />
                             <span>Assigned Warehouse / Depot</span>
-                            <span className="text-rose-400">*</span>
+                            <span className="text-destructive-fg">*</span>
                           </label>
-                          <p className="text-[10px] text-blue-300/80">
+                          <p className="text-[10px] text-fg-muted">
                             Dispatchers oversee inventory inwarding, gate passes, and outward stock at their designated depot.
                           </p>
                         </div>
@@ -2107,7 +2430,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                           <select
                             value={effectiveUsrDispatchPointId}
                             onChange={(e) => setUsrDispatchPointId(e.target.value)}
-                            className="w-full bg-slate-950 border border-blue-700 focus:border-blue-400 rounded-lg px-3 py-2 text-white outline-none font-medium"
+                            className={`w-full ${THEME_CLASSES.select} font-medium`}
                             required
                           >
                             {dispatchPoints.length === 0 ? (
@@ -2124,67 +2447,145 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                       </div>
                     )}
 
-                    {/* Beat Selection & Assignment Field - ONLY VISIBLE IF ROLE IS COMMISSION AGENT */}
                     {usrRole === 'COMMISSION_AGENT' && (
-                      <div className="bg-amber-950/30 border border-amber-800/40 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center animate-fadeIn">
-                        <div>
-                          <label className="block text-xs font-semibold text-amber-200 mb-1 flex items-center gap-1.5">
-                            <MapPin size={13} className="text-amber-400" />
-                            <span>Beat Selection & Territory Assignment</span>
-                            <span className="text-amber-400 font-normal text-[10px]">(Primary Beat)</span>
-                          </label>
-                          <p className="text-[10px] text-amber-300/80">
-                            Assign an FMCG sales beat territory to this Commission Agent for daily retailer visits and field order booking.
-                          </p>
+                      <div className="space-y-3">
+                        <div className="bg-warning-subtle border border-warning-border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                          <div>
+                            <label className="text-xs font-semibold text-warning-fg mb-1 flex items-center gap-1.5">
+                              <MapPin size={13} />
+                              <span>Beat Selection &amp; Territory Assignment</span>
+                              <span className="font-normal text-[10px]">(Primary Beat)</span>
+                            </label>
+                            <p className="text-[10px] text-fg-muted">
+                              Assign an FMCG sales beat territory to this Commission Agent for daily retailer visits and field order booking.
+                            </p>
+                          </div>
+
+                          <div>
+                            <select
+                              value={usrBeatId}
+                              onChange={(e) => setUsrBeatId(e.target.value)}
+                              className={`w-full ${THEME_CLASSES.select} font-medium`}
+                            >
+                              <option value="">-- Select Beat Route (Optional / Assign Later) --</option>
+                              {beats.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.name} ({b.code}) {b.assigned_agent_name ? `· Current: ${b.assigned_agent_name}` : '· [Available]'}
+                                </option>
+                              ))}
+                            </select>
+                            {usrBeatId && (
+                              (() => {
+                                const b = beats.find((item) => item.id === usrBeatId);
+                                if (!b) return null;
+                                return (
+                                  <div className="mt-1.5 flex items-center justify-between text-[10px] text-fg bg-surface px-2.5 py-1 rounded-md border border-border">
+                                    <span className="tabular-nums">{b.retailer_ids?.length || 0} Outlets Mapped</span>
+                                    {b.assigned_agent_name ? (
+                                      <span className="text-warning-fg font-semibold">Reassigns from: {b.assigned_agent_name}</span>
+                                    ) : (
+                                      <span className="text-success-fg font-semibold">Currently Unassigned</span>
+                                    )}
+                                  </div>
+                                );
+                              })()
+                            )}
+                          </div>
                         </div>
 
-                        <div>
-                          <select
-                            value={usrBeatId}
-                            onChange={(e) => setUsrBeatId(e.target.value)}
-                            className="w-full bg-slate-950 border border-amber-700 focus:border-amber-400 rounded-lg px-3 py-2 text-white outline-none font-medium"
-                          >
-                            <option value="">-- Select Beat Route (Optional / Assign Later) --</option>
-                            {beats.map((b) => (
-                              <option key={b.id} value={b.id}>
-                                {b.name} ({b.code}) {b.assigned_agent_name ? `• Current: ${b.assigned_agent_name}` : '• [Available]'}
-                              </option>
-                            ))}
-                          </select>
-                          {usrBeatId && (
-                            (() => {
-                              const b = beats.find((item) => item.id === usrBeatId);
-                              if (!b) return null;
-                              return (
-                                <div className="mt-1.5 flex items-center justify-between text-[10px] text-amber-300/90 bg-amber-950/50 px-2.5 py-1 rounded-md border border-amber-800/60">
-                                  <span>{b.retailer_ids?.length || 0} Outlets Mapped</span>
-                                  {b.assigned_agent_name ? (
-                                    <span className="text-amber-200 font-semibold">
-                                      Reassigns from: {b.assigned_agent_name}
-                                    </span>
-                                  ) : (
-                                    <span className="text-emerald-400 font-semibold">
-                                      Currently Unassigned
-                                    </span>
-                                  )}
+                        <div className="bg-success-subtle border border-success-border rounded-xl p-3 space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                            <div>
+                              <label className="text-xs font-semibold text-success-fg mb-1 flex items-center gap-1.5">
+                                <Coins size={13} />
+                                <span>CFS Margin Rate (%) &amp; Payout Cycle</span>
+                              </label>
+                              <p className="text-[10px] text-fg-muted">
+                                Accrued strictly in the isolated CFS Margin Ledger upon invoice generation and unlocked only when 100% gross invoice payment is verified.
+                              </p>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-semibold text-fg-muted mb-1">Default Margin %</label>
+                                <div className="relative">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={100}
+                                    step={0.1}
+                                    value={usrCfsMarginRate}
+                                    onChange={(e) => setUsrCfsMarginRate(e.target.value)}
+                                    className={`w-full ${THEME_CLASSES.input} pr-7 font-mono font-bold tabular-nums`}
+                                    placeholder="2.5"
+                                  />
+                                  <Percent size={12} className="absolute right-2.5 top-2.5 text-fg-muted" />
                                 </div>
-                              );
-                            })()
+                              </div>
+
+                              <div>
+                                <label className="block text-[10px] font-semibold text-fg-muted mb-1">Payout Cycle</label>
+                                <select
+                                  value={usrCfsPayoutCycle}
+                                  onChange={(e) => setUsrCfsPayoutCycle(e.target.value as CfsPayoutCycle)}
+                                  className={`w-full ${THEME_CLASSES.select} font-medium`}
+                                >
+                                  <option value="WEEKLY">Weekly</option>
+                                  <option value="BI_WEEKLY">Bi-Weekly</option>
+                                  <option value="MONTHLY">Monthly</option>
+                                </select>
+                              </div>
+                            </div>
+                          </div>
+
+                          {companies.length > 0 && (
+                            <div className="pt-1 border-t border-success-border/50">
+                              <button
+                                type="button"
+                                onClick={() => setShowCreateCompanyRates((v) => !v)}
+                                className="text-[11px] font-semibold text-success-fg hover:underline cursor-pointer"
+                              >
+                                {showCreateCompanyRates ? 'Hide' : 'Configure'} Optional Per-Company Margin Overrides ({companies.length} Companies)
+                              </button>
+                              {showCreateCompanyRates && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
+                                  {companies.map((c) => (
+                                    <div key={c.id} className="flex items-center justify-between gap-2 bg-surface px-2.5 py-1.5 rounded-lg border border-border">
+                                      <span className="text-[11px] text-fg truncate">{c.name}</span>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={100}
+                                        step={0.1}
+                                        placeholder={usrCfsMarginRate || '0'}
+                                        value={usrCfsCompanyRates[c.id] ?? ''}
+                                        onChange={(e) =>
+                                          setUsrCfsCompanyRates((prev) => ({
+                                            ...prev,
+                                            [c.id]: e.target.value,
+                                          }))
+                                        }
+                                        className={`w-20 ${THEME_CLASSES.input} py-1 text-right font-mono text-[11px] tabular-nums`}
+                                      />
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
                           )}
                         </div>
                       </div>
                     )}
 
-                    {/* Billing Executive Mapping - VISIBLE FOR COMMISSION_AGENT, SALES_EXECUTIVE, and DISTRIBUTOR */}
                     {(usrRole === 'COMMISSION_AGENT' || usrRole === 'SALES_EXECUTIVE' || usrRole === 'DISTRIBUTOR') && (
-                      <div className="bg-purple-950/30 border border-purple-800/40 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center animate-fadeIn">
+                      <div className="bg-brand-subtle border border-brand-border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
                         <div>
-                          <label className="block text-xs font-semibold text-purple-200 mb-1 flex items-center gap-1.5">
-                            <UserCheck size={13} className="text-purple-400" />
+                          <label className="text-xs font-semibold text-brand-fg mb-1 flex items-center gap-1.5">
+                            <UserCheck size={13} />
                             <span>Mapped Billing Executive (BE)</span>
-                            <span className="text-purple-400 font-normal text-[10px]">(Mandatory for Order Verification)</span>
+                            <span className="font-normal text-[10px]">(Mandatory for Order Verification)</span>
                           </label>
-                          <p className="text-[10px] text-purple-300/80">
+                          <p className="text-[10px] text-fg-muted">
                             Orders raised by this {usrRole === 'COMMISSION_AGENT' ? 'Commission Agent' : usrRole === 'SALES_EXECUTIVE' ? 'Sales Executive' : 'Distributor'} will route directly to this Billing Executive's desk for verification and approval.
                           </p>
                         </div>
@@ -2193,12 +2594,12 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                           <select
                             value={usrBillingExecutiveId}
                             onChange={(e) => setUsrBillingExecutiveId(e.target.value)}
-                            className="w-full bg-slate-950 border border-purple-700 focus:border-purple-400 rounded-lg px-3 py-2 text-white outline-none font-medium"
+                            className={`w-full ${THEME_CLASSES.select} font-medium`}
                           >
                             <option value="">-- Select Billing Executive (Auto-Default if blank) --</option>
                             {users.filter((u) => u.role === 'BILLING').map((be) => (
                               <option key={be.id} value={be.id}>
-                                {be.name} ({be.email || be.mobile_number})
+                                {be.name} ({resolveDisplayUserCode(be)})
                               </option>
                             ))}
                           </select>
@@ -2206,19 +2607,42 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                       </div>
                     )}
 
-                    {/* Security & Password Notice */}
+                    {usrRole === 'SALES_EXECUTIVE' && (
+                      <div className="bg-info-subtle border border-info-border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                        <div>
+                          <label className="text-xs font-semibold text-info-fg mb-1 flex items-center gap-1.5">
+                            <Target size={13} />
+                            <span>Monthly Sales Target (₹)</span>
+                            <span className="font-normal text-[10px]">({getISTMonthStringSafe()})</span>
+                          </label>
+                          <p className="text-[10px] text-fg-muted">
+                            Sales Reps have zero credit limit; MTD Target vs. Sales counts Confirmed, Dispatched &amp; Delivered orders only.
+                          </p>
+                        </div>
+
+                        <div>
+                          <input
+                            type="number"
+                            min={0}
+                            step={500}
+                            placeholder="e.g. 250000"
+                            value={usrMonthlyTarget}
+                            onChange={(e) => setUsrMonthlyTarget(e.target.value)}
+                            className={`w-full ${THEME_CLASSES.input} font-mono font-bold tabular-nums`}
+                          />
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
-                      <div className="flex items-center gap-2 text-[11px] text-slate-400 bg-slate-950/60 border border-slate-800 px-3 py-2 rounded-lg">
-                        <Lock size={13} className="text-amber-400 shrink-0" />
+                      <div className={`flex items-center gap-2 text-[11px] text-fg-muted ${THEME_CLASSES.cardMuted} px-3 py-2`}>
+                        <Lock size={13} className="text-warning-fg shrink-0" />
                         <span>
-                          <strong>Auto-Generated Password:</strong> 14-char secure random password with upper, lower, numbers & symbols will be generated and shown upon creation.
+                          <strong className="text-fg">Auto-Generated Password:</strong> 14-char secure random password with upper, lower, numbers & symbols will be generated and shown upon creation.
                         </span>
                       </div>
 
-                      <button
-                        type="submit"
-                        className="flex items-center justify-center gap-1.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold rounded-xl px-5 py-2.5 shadow-md shadow-purple-950/50 transition-all cursor-pointer shrink-0"
-                      >
+                      <button type="submit" className={`${THEME_CLASSES.buttonPrimary} shrink-0 py-2.5 px-5`}>
                         <UserPlus size={14} />
                         <span>Create User & Generate Credentials</span>
                       </button>
@@ -2226,34 +2650,33 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   </form>
                 </div>
               ) : (
-                <div className="bg-slate-900/60 border border-slate-800 p-4 rounded-xl flex items-center gap-3 text-slate-400 text-xs">
-                  <Shield size={18} className="text-blue-400 shrink-0" />
+                <div className={`${THEME_CLASSES.cardMuted} p-4 flex items-center gap-3 text-fg-muted text-xs`}>
+                  <Shield size={18} className="text-brand-fg shrink-0" />
                   <div>
-                    <span className="font-semibold text-slate-200">User Provisioning Restricted:</span> User creation and credential issuance is exclusive to Admin / Sub-Admin roles. You are viewing the tenant user roster in read-only mode.
+                    <span className="font-semibold text-fg-emphasized">User Provisioning Restricted:</span> User creation and credential issuance is exclusive to Admin / Sub-Admin roles. You are viewing the tenant user roster in read-only mode.
                   </div>
                 </div>
               )}
 
-              {/* Filter & Search Bar for User Roster */}
-              <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className={`${THEME_CLASSES.card} p-3 flex flex-wrap items-center justify-between gap-3 text-xs`}>
                 <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[280px]">
                   <div className="relative flex-1 min-w-[180px] max-w-xs">
-                    <Search size={14} className="absolute left-2.5 top-2.5 text-slate-500" />
+                    <Search size={14} className="absolute left-2.5 top-2.5 text-fg-subtle" />
                     <input
                       type="text"
-                      placeholder="Search user name, mobile, email..."
+                      placeholder="Search user code, name, mobile, email..."
                       value={userRosterSearch}
                       onChange={(e) => setUserRosterSearch(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-2.5 py-1.5 text-white placeholder-slate-500 outline-none focus:border-purple-500"
+                      className={`w-full ${THEME_CLASSES.input} pl-8`}
                     />
                   </div>
 
                   <div className="flex items-center gap-1.5">
-                    <span className="text-slate-400 text-[11px] font-semibold">Filter Role:</span>
+                    <span className="text-fg-muted text-[11px] font-semibold">Filter Role:</span>
                     <select
                       value={userRosterRoleFilter}
                       onChange={(e) => setUserRosterRoleFilter(e.target.value)}
-                      className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white outline-none focus:border-purple-500"
+                      className={THEME_CLASSES.select}
                     >
                       <option value="ALL">All Roles ({users.length})</option>
                       <option value="COMMISSION_AGENT">Commission Agents ({users.filter((u) => u.role === 'COMMISSION_AGENT').length})</option>
@@ -2268,7 +2691,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   </div>
                 </div>
 
-                <div className="text-[11px] text-slate-400 font-medium">
+                <div className="text-[11px] text-fg-muted font-medium tabular-nums">
                   {users.length} Active Accounts Configured
                 </div>
               </div>
@@ -2277,51 +2700,52 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 <div
                   className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${
                     userRosterBanner.type === 'success'
-                      ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
-                      : 'bg-rose-950/60 border-rose-500/40 text-rose-200'
+                      ? 'bg-success-subtle border-success-border text-success-fg'
+                      : 'bg-destructive-subtle border-destructive-border text-destructive-fg'
                   }`}
                 >
                   <div className="flex items-center gap-2">
                     {userRosterBanner.type === 'success' ? (
-                      <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+                      <CheckCircle2 size={15} className="shrink-0" />
                     ) : (
-                      <AlertCircle size={15} className="text-rose-400 shrink-0" />
+                      <AlertCircle size={15} className="shrink-0" />
                     )}
                     <span className="font-medium">{userRosterBanner.text}</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => setUserRosterBanner(null)}
-                    className="p-1 rounded hover:bg-black/20 text-slate-300 hover:text-white cursor-pointer"
+                    className="p-1 rounded hover:bg-muted cursor-pointer"
                   >
                     <X size={14} />
                   </button>
                 </div>
               )}
 
-              {/* User List Table */}
-              <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden text-xs shadow-md">
+              <div className={`${THEME_CLASSES.tableWrapper} text-xs`}>
                 <div className="w-full overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase font-semibold text-[11px]">
+                      <tr className={THEME_CLASSES.tableHeadRow}>
                         <th className="px-2.5 py-3 min-w-[130px] max-w-[180px]">User Name</th>
                         <th className="px-2.5 py-3 whitespace-nowrap">Mobile (Login)</th>
                         <th className="px-2.5 py-3 min-w-[120px] max-w-[175px]">Email</th>
                         <th className="px-2.5 py-3 min-w-[100px] max-w-[130px]">Role</th>
                         <th className="px-2.5 py-3 min-w-[110px] max-w-[140px]">Mapped BE</th>
                         <th className="px-2.5 py-3 min-w-[135px] max-w-[170px]">Dispatch Point</th>
-                        <th className="px-2.5 py-3 min-w-[140px] max-w-[195px]">Assigned Beat</th>
+                        <th className="px-2.5 py-3 min-w-[155px] max-w-[210px]">Assigned Beat / Monthly Target</th>
                         <th className="px-2.5 py-3 text-right whitespace-nowrap">Password &amp; Access</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-800 text-slate-200">
+                    <tbody className="divide-y divide-border text-fg">
                       {users
                         .filter((u) => {
+                          const q = userRosterSearch.toLowerCase();
                           const matchesSearch =
-                            u.name.toLowerCase().includes(userRosterSearch.toLowerCase()) ||
+                            u.name.toLowerCase().includes(q) ||
+                            resolveDisplayUserCode(u, '').toLowerCase().includes(q) ||
                             (u.mobile_number && u.mobile_number.includes(userRosterSearch)) ||
-                            (u.email && u.email.toLowerCase().includes(userRosterSearch.toLowerCase()));
+                            (u.email && u.email.toLowerCase().includes(q));
                           const matchesRole =
                             userRosterRoleFilter === 'ALL' || u.role === userRosterRoleFilter;
                           return matchesSearch && matchesRole;
@@ -2340,63 +2764,63 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                               ? 'COMMISSION AGENT'
                               : u.role.replace(/_/g, ' ');
 
+                          const roleBadgeClass =
+                            u.role === 'ADMIN' || u.role === 'SUB_ADMIN' || u.role === 'DISTRIBUTOR'
+                              ? THEME_CLASSES.badgeBrand
+                              : u.role === 'COMMISSION_AGENT'
+                              ? THEME_CLASSES.badgePending
+                              : u.role === 'SALES_EXECUTIVE'
+                              ? THEME_CLASSES.badgeInfo
+                              : u.role === 'DISPATCHER'
+                              ? THEME_CLASSES.badgeSuccess
+                              : THEME_CLASSES.badgeNeutral;
+
                           return (
-                            <tr key={u.id} className="hover:bg-slate-850/50 transition-colors align-top">
-                              <td className="px-2.5 py-2.5 font-semibold text-white max-w-[180px] whitespace-normal break-words">
+                            <tr key={u.id} className={`${THEME_CLASSES.tableRow} align-top`}>
+                              <td className="px-2.5 py-2.5 font-semibold text-fg-emphasized max-w-[180px] whitespace-normal break-words">
                                 <div className="flex items-center gap-2 min-w-0">
-                                  <div className="w-6 h-6 rounded-full bg-slate-800 text-purple-300 flex items-center justify-center font-bold text-[10px] shrink-0">
+                                  <div className="w-6 h-6 rounded-md bg-brand-subtle text-brand-fg border border-brand-border flex items-center justify-center font-bold text-[10px] shrink-0">
                                     {u.name.charAt(0)}
                                   </div>
-                                  <span className="break-words leading-snug">{u.name}</span>
+                                  <div className="min-w-0">
+                                    <div className="break-words leading-snug">{u.name}</div>
+                                    <div className="text-[10px] font-mono font-bold text-brand-fg leading-tight">
+                                      {resolveDisplayUserCode(u)}
+                                    </div>
+                                  </div>
                                 </div>
                               </td>
-                              <td className="px-2.5 py-2.5 text-emerald-400 font-mono font-medium whitespace-nowrap">
+                              <td className="px-2.5 py-2.5 text-success-fg font-mono font-medium whitespace-nowrap tabular-nums">
                                 +91 {u.mobile_number || '9810012345'}
                               </td>
-                              <td className="px-2.5 py-2.5 text-slate-300 font-mono max-w-[175px] whitespace-normal break-all leading-snug">
-                                {u.email || <span className="text-slate-500 italic">None</span>}
+                              <td className="px-2.5 py-2.5 text-fg-muted font-mono max-w-[175px] whitespace-normal break-all leading-snug">
+                                {u.email || <span className="text-fg-subtle italic">None</span>}
                               </td>
                               <td className="px-2.5 py-2.5 max-w-[130px] whitespace-normal">
-                                <span
-                                  className={`inline-block px-2 py-0.5 rounded font-semibold text-[10px] leading-tight whitespace-normal break-words ${
-                                    u.role === 'ADMIN'
-                                      ? 'bg-purple-950 text-purple-300 border border-purple-800/60'
-                                      : u.role === 'COMMISSION_AGENT'
-                                      ? 'bg-amber-950 text-amber-300 border border-amber-800/60'
-                                      : u.role === 'SALES_EXECUTIVE'
-                                      ? 'bg-cyan-950 text-cyan-300 border border-cyan-800/60'
-                                      : u.role === 'DISTRIBUTOR'
-                                      ? 'bg-indigo-950 text-indigo-300 border border-indigo-800/60'
-                                      : u.role === 'DISPATCHER'
-                                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-800/60'
-                                      : 'bg-slate-800 text-blue-300'
-                                  }`}
-                                >
-                                  {roleLabel}
-                                </span>
+                                <span className={`${roleBadgeClass} whitespace-normal break-words`}>{roleLabel}</span>
                               </td>
                               <td className="px-2.5 py-2.5 max-w-[140px] whitespace-normal">
                                 {u.role === 'COMMISSION_AGENT' || u.role === 'SALES_EXECUTIVE' || u.role === 'DISTRIBUTOR' ? (
                                   (() => {
                                     const mappedBE = users.find((be) => be.id === u.billing_executive_id);
                                     return mappedBE ? (
-                                      <span className="inline-flex items-start gap-1 px-2 py-0.5 rounded-lg bg-purple-950/80 border border-purple-700/60 text-purple-300 text-[10px] font-medium font-mono whitespace-normal break-words leading-snug max-w-full">
-                                        <UserCheck size={10} className="text-purple-400 shrink-0 mt-0.5" />
-                                        <span className="break-words">{mappedBE.name}</span>
+                                      <span className={`${THEME_CLASSES.badgeBrand} whitespace-normal break-words max-w-full`}>
+                                        <UserCheck size={10} className="shrink-0" />
+                                        <span className="break-words">
+                                          {mappedBE.name} ({resolveDisplayUserCode(mappedBE)})
+                                        </span>
                                       </span>
                                     ) : (
-                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-950/60 border border-rose-800/60 text-rose-300 text-[10px] font-medium whitespace-normal">
-                                        Unassigned BE
-                                      </span>
+                                      <span className={THEME_CLASSES.badgeAlert}>Unassigned BE</span>
                                     );
                                   })()
                                 ) : (
-                                  <span className="text-slate-500 font-mono text-[11px]">N/A</span>
+                                  <span className="text-fg-subtle font-mono text-[11px]">N/A</span>
                                 )}
                               </td>
                               <td className="px-2.5 py-2.5 max-w-[170px] whitespace-normal">
                                 {u.role === 'COMMISSION_AGENT' ? (
-                                  <span className="text-slate-500 font-mono text-[11px] whitespace-normal break-words block">
+                                  <span className="text-fg-subtle font-mono text-[11px] whitespace-normal break-words block">
                                     N/A (Beats Only)
                                   </span>
                                 ) : u.role === 'DISPATCHER' && isAdmin ? (
@@ -2413,7 +2837,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                           : `Unassigned warehouse from ${u.name}.`,
                                       });
                                     }}
-                                    className="w-full max-w-[160px] truncate bg-slate-950 border border-slate-700 hover:border-emerald-500/60 focus:border-emerald-500 rounded-lg px-2 py-1 text-[11px] text-emerald-300 font-medium outline-none cursor-pointer"
+                                    className={`w-full max-w-[160px] truncate ${THEME_CLASSES.select} py-1 px-2 text-[11px] font-medium cursor-pointer`}
                                     aria-label={`Warehouse assignment for ${u.name}`}
                                   >
                                     <option value="">-- Unassigned --</option>
@@ -2424,64 +2848,149 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                     ))}
                                   </select>
                                 ) : linkedDp ? (
-                                  <span className="text-[11px] text-slate-300 font-medium flex items-start gap-1 whitespace-normal break-words leading-snug">
-                                    <Warehouse size={12} className="text-emerald-400 shrink-0 mt-0.5" />
+                                  <span className="text-[11px] text-fg font-medium flex items-start gap-1 whitespace-normal break-words leading-snug">
+                                    <Warehouse size={12} className="text-success-fg shrink-0 mt-0.5" />
                                     <span className="break-words">{linkedDp.name}</span>
                                   </span>
                                 ) : (
-                                  <span className="text-slate-500 font-mono text-[11px] whitespace-normal break-words block">
+                                  <span className="text-fg-subtle font-mono text-[11px] whitespace-normal break-words block">
                                     All Hubs / N/A
                                   </span>
                                 )}
                               </td>
-                              <td className="px-2.5 py-2.5 max-w-[195px] whitespace-normal">
+                              <td className="px-2.5 py-2.5 max-w-[210px] whitespace-normal">
                                 {u.role === 'COMMISSION_AGENT' ? (
-                                  <div className="flex items-start gap-1.5 flex-wrap">
-                                    {agentAssignedBeats.length === 0 ? (
-                                      <span className="text-slate-500 font-mono text-[11px] flex items-center gap-1">
-                                        <MapPin size={12} className="text-slate-600 shrink-0" />
-                                        <span>Unassigned</span>
-                                      </span>
-                                    ) : (
-                                      <div className="flex items-center gap-1 flex-wrap max-w-[165px]">
-                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-800/80 text-amber-300 text-[10px] font-semibold shrink-0">
-                                          <MapPin size={10} className="text-amber-400" />
-                                          {agentAssignedBeats.length} {agentAssignedBeats.length === 1 ? 'Beat' : 'Beats'}
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-start gap-1.5 flex-wrap">
+                                      {agentAssignedBeats.length === 0 ? (
+                                        <span className="text-fg-subtle font-mono text-[11px] flex items-center gap-1">
+                                          <MapPin size={12} className="shrink-0" />
+                                          <span>Unassigned</span>
                                         </span>
-                                        {agentAssignedBeats.map((b) => (
-                                          <span
-                                            key={b.id}
-                                            className="text-[10px] text-slate-200 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 font-medium whitespace-normal break-words leading-tight"
-                                            title={`${b.name} (${b.code})`}
-                                          >
-                                            {b.name} <span className="text-slate-500 font-mono text-[9px]">({b.code})</span>
+                                      ) : (
+                                        <div className="flex items-center gap-1 flex-wrap max-w-[165px]">
+                                          <span className={THEME_CLASSES.badgePending}>
+                                            <MapPin size={10} />
+                                            <span className="tabular-nums">{agentAssignedBeats.length}</span> {agentAssignedBeats.length === 1 ? 'Beat' : 'Beats'}
                                           </span>
-                                        ))}
-                                      </div>
-                                    )}
-                                    {isAdmin && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenAgentBeatsModal(u)}
-                                        className="p-1.5 text-slate-400 hover:text-amber-300 hover:bg-amber-950/50 rounded-md border border-slate-800 hover:border-amber-700/60 transition-all cursor-pointer shadow-xs shrink-0"
-                                        title={`Assign or edit beats for ${u.name}`}
-                                      >
-                                        <Edit2 size={12} />
-                                      </button>
-                                    )}
+                                          {agentAssignedBeats.map((b) => (
+                                            <span
+                                              key={b.id}
+                                              className="text-[10px] text-fg bg-muted px-1.5 py-0.5 rounded-md border border-border font-medium whitespace-normal break-words leading-tight"
+                                              title={`${b.name} (${b.code})`}
+                                            >
+                                              {b.name} <span className="text-fg-subtle font-mono text-[9px]">({b.code})</span>
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {isAdmin && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleOpenAgentBeatsModal(u)}
+                                          className="p-1.5 text-fg-muted hover:text-warning-fg hover:bg-warning-subtle rounded-md border border-border hover:border-warning-border transition-colors cursor-pointer shrink-0"
+                                          title={`Assign or edit beats for ${u.name}`}
+                                        >
+                                          <Edit2 size={12} />
+                                        </button>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-border/60">
+                                      <span className={THEME_CLASSES.badgeSuccess}>
+                                        <Coins size={10} />
+                                        <span className="font-mono tabular-nums">
+                                          {Number(u.cfs_margin_rate_percent ?? 0).toFixed(2).replace(/\.00$/, '')}%
+                                        </span>
+                                        <span>• {(u.cfs_payout_cycle || activeTenantSettings?.default_cfs_payout_cycle || 'WEEKLY').replace('_', '-')}</span>
+                                      </span>
+                                      {u.cfs_company_margin_rates && Object.keys(u.cfs_company_margin_rates).length > 0 && (
+                                        <span className="text-[10px] font-mono text-fg-muted">
+                                          +{Object.keys(u.cfs_company_margin_rates).length} co.
+                                        </span>
+                                      )}
+                                      {canManageCompany && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingCfsMarginUser(u);
+                                            setEditCfsMarginRateInput(String(u.cfs_margin_rate_percent ?? 0));
+                                            setEditCfsPayoutCycleInput(
+                                              u.cfs_payout_cycle || activeTenantSettings?.default_cfs_payout_cycle || 'WEEKLY'
+                                            );
+                                            const initialCoRates: Record<string, string> = {};
+                                            Object.entries(u.cfs_company_margin_rates || {}).forEach(([cid, r]) => {
+                                              initialCoRates[cid] = String(r);
+                                            });
+                                            setEditCfsCompanyRatesInput(initialCoRates);
+                                          }}
+                                          className="px-1.5 py-0.5 rounded-md bg-success-subtle hover:bg-success-emph text-success-fg border border-success-border text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                          title={`Edit Margin & Cycle for ${u.name}`}
+                                        >
+                                          <Edit2 size={10} /> Edit Margin &amp; Cycle
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
+                                ) : u.role === 'SALES_EXECUTIVE' ? (
+                                  (() => {
+                                    const perf = computeSalesRepPerformanceMetrics({
+                                      rep: u,
+                                      orders,
+                                      payments,
+                                      remittanceLedger: salesRepRemittanceLedger,
+                                      users,
+                                      companies,
+                                      dispatchPoints,
+                                    });
+                                    return (
+                                      <div className="space-y-1 min-w-[155px]">
+                                        <div className="flex items-center justify-between gap-1.5">
+                                          <span className="text-[10px] text-info-fg font-mono font-bold flex items-center gap-1 tabular-nums">
+                                            <Target size={11} className="shrink-0" />
+                                            ₹{perf.monthlyTarget.toLocaleString('en-IN')}
+                                          </span>
+                                          {canManageCompany && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setEditingTargetUser(u);
+                                                setEditTargetAmountInput(String(u.monthly_sales_target || 0));
+                                                setEditTargetMonthInput(u.target_month || getISTMonthStringSafe());
+                                              }}
+                                              className="px-1.5 py-0.5 rounded-md bg-info-subtle hover:bg-info-emph text-info-fg border border-info-border text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                              title={`Set monthly sales target for ${u.name}`}
+                                            >
+                                              <Edit2 size={10} /> Target
+                                            </button>
+                                          )}
+                                        </div>
+                                        <div className="w-full h-1.5 bg-muted rounded-full overflow-hidden">
+                                          <div
+                                            className={`h-full rounded-full ${
+                                              perf.targetAchievementPct >= 100 ? 'bg-success-solid' : 'bg-info-solid'
+                                            }`}
+                                            style={{ width: `${Math.min(100, perf.targetAchievementPct)}%` }}
+                                          />
+                                        </div>
+                                        <div className="text-[10px] text-fg-muted font-mono flex items-center justify-between tabular-nums">
+                                          <span>MTD: ₹{perf.mtdSales.toLocaleString('en-IN')}</span>
+                                          <span className="text-info-fg font-bold">{perf.targetAchievementPct}%</span>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()
                                 ) : (
-                                  <span className="text-slate-500 font-mono text-[11px]">N/A</span>
+                                  <span className="text-fg-subtle font-mono text-[11px]">N/A</span>
                                 )}
                               </td>
                               <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
                                 <div className="flex items-center justify-end gap-1.5 flex-nowrap">
                                   {isUserAdmin ? (
                                     <span
-                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 text-slate-400 border border-slate-800 text-[11px] font-mono select-none shrink-0"
+                                      className={`${THEME_CLASSES.badgeNeutral} font-mono select-none shrink-0`}
                                       title="Admin passwords can only be reset by the Dev Team via backend CLI script"
                                     >
-                                      <Shield size={12} className="text-purple-400 shrink-0" />
+                                      <Shield size={12} className="text-brand-fg shrink-0" />
                                       <span>Backend Dev Only</span>
                                     </span>
                                   ) : isAdmin ? (
@@ -2489,10 +2998,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                       <button
                                         type="button"
                                         onClick={() => handleOpenResetModal(u)}
-                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-950/70 hover:bg-amber-900/90 text-amber-300 hover:text-amber-200 border border-amber-700/60 text-[11px] font-semibold transition-all cursor-pointer shadow-sm shrink-0 whitespace-nowrap"
+                                        className={THEME_CLASSES.buttonSecondary}
                                         title={`Reset password for ${u.name}`}
                                       >
-                                        <Key size={12} className="text-amber-400 shrink-0" />
+                                        <Key size={12} className="text-warning-fg shrink-0" />
                                         <span>Reset Password</span>
                                       </button>
                                       <button
@@ -2505,8 +3014,8 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                         }}
                                         className={`p-1.5 rounded-lg transition-colors shrink-0 ${
                                           u.id === currentUser?.id
-                                            ? 'text-slate-700 cursor-not-allowed'
-                                            : 'text-slate-500 hover:text-rose-400 hover:bg-rose-950/30 cursor-pointer'
+                                            ? 'text-fg-subtle opacity-40 cursor-not-allowed'
+                                            : 'text-fg-muted hover:text-destructive-fg hover:bg-destructive-subtle cursor-pointer'
                                         }`}
                                         title={
                                           u.id === currentUser?.id
@@ -2518,7 +3027,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                       </button>
                                     </>
                                   ) : (
-                                    <span className="text-slate-500 font-mono text-[11px]">Admin Only</span>
+                                    <span className="text-fg-subtle font-mono text-[11px]">Admin Only</span>
                                   )}
                                 </div>
                               </td>
@@ -2557,109 +3066,104 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
       {/* ADMIN-DRIVEN PASSWORD RESET MODAL */}
       {resetTargetUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
-          <div className="bg-slate-900 border border-amber-500/50 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-5 text-slate-200">
-            {/* Header */}
-            <div className="flex items-start justify-between">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-md w-full p-6 space-y-5 text-fg`}>
+            <div className="flex items-start justify-between border-b border-border pb-3">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                <div className="p-2.5 rounded-xl bg-warning-subtle text-warning-fg border border-warning-border">
                   <Key size={22} />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">
-                    Reset Staff Password
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Administrator Credential Override
-                  </p>
+                  <h3 className={THEME_CLASSES.heading2}>Reset Staff Password</h3>
+                  <p className={THEME_CLASSES.bodyMuted}>Administrator Credential Override</p>
                 </div>
               </div>
 
               <button
                 type="button"
                 onClick={() => setResetTargetUser(null)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors"
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted transition-colors cursor-pointer"
               >
-                ✕
+                <X size={16} />
               </button>
             </div>
 
-            {/* Target Account Info */}
-            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2 text-xs">
+            <div className={`${THEME_CLASSES.cardMuted} p-3.5 space-y-2 text-xs`}>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Target Staff:</span>
-                <span className="font-bold text-white">{resetTargetUser.name}</span>
+                <span className="text-fg-muted">User Code:</span>
+                <span className="font-mono font-bold text-brand-fg">{resolveDisplayUserCode(resetTargetUser)}</span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Assigned Role:</span>
-                <span className="px-2 py-0.5 rounded font-semibold bg-purple-950 text-purple-300 border border-purple-800/60 text-[10px]">
+                <span className="text-fg-muted">Target Staff:</span>
+                <span className="font-bold text-fg-emphasized">{resetTargetUser.name}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-fg-muted">Assigned Role:</span>
+                <span className={THEME_CLASSES.badgeBrand}>
                   {resetTargetUser.role === 'COMMISSION_AGENT' ? 'COMMISSION AGENT' : resetTargetUser.role}
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Registered Mobile:</span>
-                <span className="font-mono text-emerald-400 font-bold">+91 {resetTargetUser.mobile_number}</span>
+                <span className="text-fg-muted">Registered Mobile:</span>
+                <span className="font-mono text-success-fg font-bold tabular-nums">+91 {resetTargetUser.mobile_number}</span>
               </div>
             </div>
 
-            {/* Error message */}
             {resetError && (
-              <div className="p-3 bg-rose-950/60 border border-rose-800 text-rose-300 text-xs rounded-xl flex items-start gap-2 animate-fadeIn">
-                <AlertCircle size={15} className="shrink-0 text-rose-400 mt-0.5" />
+              <div className="p-3 bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs rounded-xl flex items-start gap-2">
+                <AlertCircle size={15} className="shrink-0 mt-0.5" />
                 <span>{resetError}</span>
               </div>
             )}
 
-            {/* Form */}
             <form onSubmit={handlePerformReset} className="space-y-4">
-              {/* Generation Mode Selector */}
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-2">
+                <label className="block text-xs font-semibold text-fg mb-2">
                   Password Generation Method:
                 </label>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={() => setResetMode('AUTO')}
-                    className={`py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    className={`py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                       resetMode === 'AUTO'
-                        ? 'bg-amber-950/80 border-amber-500 text-amber-200 shadow-sm'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        ? 'bg-brand-subtle border-brand-border text-brand-fg'
+                        : 'bg-surface border-border text-fg-muted hover:text-fg'
                     }`}
                   >
-                    <Sparkles size={13} className={resetMode === 'AUTO' ? 'text-amber-400' : ''} />
+                    <Sparkles size={13} />
                     <span>Auto-Generate (Strong)</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setResetMode('CUSTOM')}
-                    className={`py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    className={`py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                       resetMode === 'CUSTOM'
-                        ? 'bg-amber-950/80 border-amber-500 text-amber-200 shadow-sm'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        ? 'bg-brand-subtle border-brand-border text-brand-fg'
+                        : 'bg-surface border-border text-fg-muted hover:text-fg'
                     }`}
                   >
-                    <Lock size={13} className={resetMode === 'CUSTOM' ? 'text-amber-400' : ''} />
+                    <Lock size={13} />
                     <span>Custom Password</span>
                   </button>
                 </div>
               </div>
 
               {resetMode === 'AUTO' ? (
-                <div className="p-3 bg-amber-950/20 border border-amber-800/30 rounded-xl text-xs text-amber-300/90 leading-relaxed flex items-start gap-2">
-                  <Info size={14} className="text-amber-400 shrink-0 mt-0.5" />
+                <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl text-xs text-warning-fg leading-relaxed flex items-start gap-2">
+                  <Info size={14} className="shrink-0 mt-0.5" />
                   <span>
                     A cryptographically strong 14-character password will be generated and displayed to you immediately upon confirmation.
                   </span>
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-300">
-                    New Custom Password <span className="text-rose-400">*</span>
+                  <label className="block text-xs font-semibold text-fg">
+                    New Custom Password <span className="text-destructive-fg">*</span>
                   </label>
                   <div className="relative flex items-center">
-                    <div className="absolute left-3 text-slate-400 pointer-events-none">
+                    <div className="absolute left-3 text-fg-muted pointer-events-none">
                       <Lock size={15} />
                     </div>
                     <input
@@ -2667,47 +3171,37 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                       value={customResetPassword}
                       onChange={(e) => setCustomResetPassword(e.target.value)}
                       placeholder="Min 8 chars (letters & numbers)"
-                      className="w-full pl-9 pr-10 py-2.5 bg-slate-950 border border-slate-700 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 rounded-xl text-xs text-white placeholder-slate-500 outline-none font-mono"
+                      className={`w-full ${THEME_CLASSES.input} pl-9 pr-10 py-2.5 font-mono`}
                       required
                       autoFocus
                     />
                     <button
                       type="button"
                       onClick={() => setShowCustomPassword(!showCustomPassword)}
-                      className="absolute right-3 text-slate-400 hover:text-slate-200"
+                      className="absolute right-3 text-fg-muted hover:text-fg cursor-pointer"
                     >
                       {showCustomPassword ? <EyeOff size={15} /> : <Eye size={15} />}
                     </button>
                   </div>
-                  <p className="text-[10px] text-slate-500">
+                  <p className="text-[10px] text-fg-subtle">
                     Must contain minimum 8 characters with letters and numbers.
                   </p>
                 </div>
               )}
 
-              {/* Security Warning */}
-              <div className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-400 flex items-start gap-2">
-                <Shield size={13} className="text-purple-400 shrink-0 mt-0.5" />
+              <div className={`p-2.5 ${THEME_CLASSES.cardMuted} text-[11px] text-fg-muted flex items-start gap-2`}>
+                <Shield size={13} className="text-brand-fg shrink-0 mt-0.5" />
                 <span>
-                  <strong>Session Revocation:</strong> Resetting this password will immediately terminate all active sessions for this user on all devices.
+                  <strong className="text-fg">Session Revocation:</strong> Resetting this password will immediately terminate all active sessions for this user on all devices.
                 </span>
               </div>
 
-              {/* Actions */}
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setResetTargetUser(null)}
-                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
-                >
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
+                <button type="button" onClick={() => setResetTargetUser(null)} className={THEME_CLASSES.buttonSecondary}>
                   Cancel
                 </button>
 
-                <button
-                  type="submit"
-                  disabled={isResetting}
-                  className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-amber-950/40 cursor-pointer"
-                >
+                <button type="submit" disabled={isResetting} className={THEME_CLASSES.buttonPrimary}>
                   {isResetting ? (
                     <>
                       <RefreshCw size={13} className="animate-spin" />
@@ -2728,96 +3222,77 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
       {/* RESET SUCCESS & CREDENTIALS HANDOVER MODAL */}
       {resetSuccessData && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
-          <div className="bg-slate-900 border border-emerald-500/50 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-5 text-slate-200">
-            {/* Header */}
-            <div className="flex items-start justify-between">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} border-success-border max-w-lg w-full p-6 space-y-5 text-fg`}>
+            <div className="flex items-start justify-between border-b border-border pb-3">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                <div className="p-2.5 rounded-xl bg-success-subtle text-success-fg border border-success-border">
                   <CheckCircle2 size={24} />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">
-                    Password Reset Successfully!
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Handover credentials for {resetSuccessData.user.name}
-                  </p>
+                  <h3 className={THEME_CLASSES.heading2}>Password Reset Successfully!</h3>
+                  <p className={THEME_CLASSES.bodyMuted}>Handover credentials for {resetSuccessData.user.name}</p>
                 </div>
               </div>
             </div>
 
-            {/* Details */}
-            <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Staff Name:</span>
-                <span className="font-bold text-white text-sm">{resetSuccessData.user.name}</span>
+            <div className={`${THEME_CLASSES.cardMuted} p-4 space-y-2.5 text-xs`}>
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">User Code:</span>
+                <span className="font-mono font-bold text-brand-fg text-sm">{resolveDisplayUserCode(resetSuccessData.user)}</span>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Assigned Role:</span>
-                <span className="px-2 py-0.5 rounded font-semibold bg-purple-950 text-purple-300 border border-purple-800/60 text-[10px]">
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">Staff Name:</span>
+                <span className="font-bold text-fg-emphasized text-sm">{resetSuccessData.user.name}</span>
+              </div>
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">Assigned Role:</span>
+                <span className={THEME_CLASSES.badgeBrand}>
                   {resetSuccessData.user.role === 'COMMISSION_AGENT' ? 'COMMISSION AGENT' : resetSuccessData.user.role}
                 </span>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Login Mobile:</span>
-                <span className="font-mono font-bold text-emerald-400 text-sm">
+              <div className="flex items-center justify-between">
+                <span className="text-fg-muted">Login Mobile:</span>
+                <span className="font-mono font-bold text-success-fg text-sm tabular-nums">
                   +91 {resetSuccessData.user.mobile_number}
                 </span>
               </div>
             </div>
 
-            {/* Generated Password Box */}
-            <div className="bg-emerald-950/30 border border-emerald-500/40 rounded-xl p-4 space-y-2">
+            <div className="bg-success-subtle border border-success-border rounded-xl p-4 space-y-2">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
-                  <Lock size={14} className="text-emerald-400" />
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-success-fg">
+                  <Lock size={14} />
                   <span>New Password (Active in DB):</span>
                 </div>
-                <span className="text-[10px] text-emerald-300 font-mono bg-emerald-900/60 px-2 py-0.5 rounded border border-emerald-700/50">
-                  PBKDF2 SHA-512 Hashed
-                </span>
+                <span className={`${THEME_CLASSES.badgeSuccess} font-mono`}>PBKDF2 SHA-512 Hashed</span>
               </div>
 
-              <div className="flex items-center justify-between bg-slate-950 border border-emerald-900/60 rounded-lg p-3">
-                <span className="font-mono font-bold text-amber-300 text-sm tracking-wider select-all">
+              <div className="flex items-center justify-between bg-surface border border-border rounded-lg p-3">
+                <span className="font-mono font-bold text-fg-emphasized text-sm tracking-wider select-all">
                   {resetSuccessData.newPassword}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleCopyResetPassword}
-                  className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  {copiedResetPassword ? <Check size={13} className="text-emerald-300" /> : <Copy size={13} />}
+                <button type="button" onClick={handleCopyResetPassword} className={THEME_CLASSES.buttonSuccess}>
+                  {copiedResetPassword ? <Check size={13} /> : <Copy size={13} />}
                   <span>{copiedResetPassword ? 'Copied!' : 'Copy Password'}</span>
                 </button>
               </div>
             </div>
 
-            {/* Guidance */}
-            <div className="p-3 bg-amber-950/30 border border-amber-800/40 rounded-xl text-amber-300/90 text-xs flex items-start gap-2">
-              <Info size={15} className="shrink-0 text-amber-400 mt-0.5" />
+            <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl text-warning-fg text-xs flex items-start gap-2">
+              <Info size={15} className="shrink-0 mt-0.5" />
               <span>
                 <strong>Handover Notice:</strong> Please share this password with {resetSuccessData.user.name}. All existing user sessions have been terminated.
               </span>
             </div>
 
-            {/* Actions */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-              <button
-                type="button"
-                onClick={handleCopyResetHandover}
-                className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
-              >
-                {copiedResetHandover ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-border">
+              <button type="button" onClick={handleCopyResetHandover} className={`${THEME_CLASSES.buttonSecondary} w-full sm:w-auto`}>
+                {copiedResetHandover ? <Check size={14} className="text-success-fg" /> : <Copy size={14} />}
                 <span>{copiedResetHandover ? 'Handover Message Copied!' : 'Copy Handover Message (WhatsApp / SMS)'}</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => setResetSuccessData(null)}
-                className="w-full sm:w-auto px-6 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-md cursor-pointer"
-              >
+              <button type="button" onClick={() => setResetSuccessData(null)} className={`${THEME_CLASSES.buttonSuccess} w-full sm:w-auto px-6 py-2`}>
                 Done & Close
               </button>
             </div>
@@ -2827,129 +3302,117 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
       {/* CREDENTIALS SUCCESS MODAL SHOWN JUST AFTER USER CREATION (TO ADMIN) */}
       {createdCredentials && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
-          <div className="bg-slate-900 border border-purple-500/50 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-5 text-slate-200">
-            {/* Modal Header */}
-            <div className="flex items-start justify-between">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-lg w-full p-6 space-y-5 text-fg`}>
+            <div className="flex items-start justify-between border-b border-border pb-3">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                <div className="p-2.5 rounded-xl bg-success-subtle text-success-fg border border-success-border">
                   <CheckCircle2 size={24} />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">
-                    User Created Successfully!
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Auto-generated security credentials for the new account
-                  </p>
+                  <h3 className={THEME_CLASSES.heading2}>User Created Successfully!</h3>
+                  <p className={THEME_CLASSES.bodyMuted}>Auto-generated security credentials for the new account</p>
                 </div>
               </div>
             </div>
 
-            {/* User Details Summary */}
-            <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">User Name:</span>
-                <span className="font-bold text-white text-sm">{createdCredentials.user.name}</span>
+            <div className={`${THEME_CLASSES.cardMuted} p-4 space-y-2.5 text-xs`}>
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">User Code:</span>
+                <span className="font-mono font-bold text-brand-fg text-sm">
+                  {resolveDisplayUserCode(createdCredentials.user)}
+                </span>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Assigned Role:</span>
-                <span className="px-2 py-0.5 rounded font-semibold bg-purple-950 text-purple-300 border border-purple-800/60">
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">User Name:</span>
+                <span className="font-bold text-fg-emphasized text-sm">{createdCredentials.user.name}</span>
+              </div>
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">Assigned Role:</span>
+                <span className={THEME_CLASSES.badgeBrand}>
                   {createdCredentials.user.role === 'COMMISSION_AGENT' ? 'Commission Agent' : createdCredentials.user.role}
                 </span>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                <span className="text-slate-400">Mobile Number (Login ID):</span>
-                <span className="font-mono font-bold text-emerald-400 text-sm">
+              <div className="flex items-center justify-between pb-2 border-b border-border">
+                <span className="text-fg-muted">Mobile Number (Login ID):</span>
+                <span className="font-mono font-bold text-success-fg text-sm tabular-nums">
                   +91 {createdCredentials.user.mobile_number}
                 </span>
               </div>
               {createdCredentials.user.email ? (
-                <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                  <span className="text-slate-400">Email Address:</span>
-                  <span className="font-mono text-slate-300">{createdCredentials.user.email}</span>
+                <div className="flex items-center justify-between pb-2 border-b border-border">
+                  <span className="text-fg-muted">Email Address:</span>
+                  <span className="font-mono text-fg">{createdCredentials.user.email}</span>
                 </div>
               ) : null}
               {createdCredentials.user.role !== 'COMMISSION_AGENT' && createdCredentials.dispatchPointName ? (
-                <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                  <span className="text-slate-400">Dispatch Point:</span>
-                  <span className="font-semibold text-white flex items-center gap-1">
-                    <Warehouse size={13} className="text-emerald-400" />
+                <div className="flex items-center justify-between pb-2 border-b border-border">
+                  <span className="text-fg-muted">Dispatch Point:</span>
+                  <span className="font-semibold text-fg-emphasized flex items-center gap-1">
+                    <Warehouse size={13} className="text-success-fg" />
                     {createdCredentials.dispatchPointName}
                   </span>
                 </div>
               ) : null}
               {createdCredentials.beatName ? (
-                <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                  <span className="text-slate-400">Assigned Beat:</span>
-                  <span className="font-semibold text-amber-300 flex items-center gap-1">
-                    <MapPin size={13} className="text-amber-400" />
+                <div className="flex items-center justify-between pb-2 border-b border-border">
+                  <span className="text-fg-muted">Assigned Beat:</span>
+                  <span className="font-semibold text-warning-fg flex items-center gap-1">
+                    <MapPin size={13} />
                     {createdCredentials.beatName}
                   </span>
                 </div>
               ) : null}
               {createdCredentials.user.billing_executive_id ? (
-                <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-                  <span className="text-slate-400">Mapped BE:</span>
-                  <span className="font-semibold text-purple-300 flex items-center gap-1">
-                    <UserCheck size={13} className="text-purple-400" />
-                    {users.find((u) => u.id === createdCredentials.user.billing_executive_id)?.name || createdCredentials.user.billing_executive_id}
+                <div className="flex items-center justify-between">
+                  <span className="text-fg-muted">Mapped BE:</span>
+                  <span className="font-semibold text-brand-fg flex items-center gap-1">
+                    <UserCheck size={13} />
+                    {(() => {
+                      const mappedBe = users.find((u) => u.id === createdCredentials.user.billing_executive_id);
+                      return mappedBe
+                        ? `${mappedBe.name} (${resolveDisplayUserCode(mappedBe)})`
+                        : 'Assigned Billing Executive';
+                    })()}
                   </span>
                 </div>
               ) : null}
             </div>
 
-            {/* Generated Password Box */}
-            <div className="bg-purple-950/40 border border-purple-500/40 rounded-xl p-4 space-y-2">
+            <div className="bg-brand-subtle border border-brand-border rounded-xl p-4 space-y-2">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-purple-200">
-                  <Lock size={14} className="text-purple-400" />
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-brand-fg">
+                  <Lock size={14} />
                   <span>Auto-Generated Password:</span>
                 </div>
-                <span className="text-[10px] text-purple-300 font-mono bg-purple-900/60 px-2 py-0.5 rounded border border-purple-700/50">
-                  Current Security Standard (14-char)
-                </span>
+                <span className={`${THEME_CLASSES.badgeBrand} font-mono`}>Current Security Standard (14-char)</span>
               </div>
 
-              <div className="flex items-center justify-between bg-slate-950 border border-purple-900/60 rounded-lg p-3">
-                <span className="font-mono font-bold text-amber-300 text-sm tracking-wider select-all">
+              <div className="flex items-center justify-between bg-surface border border-border rounded-lg p-3">
+                <span className="font-mono font-bold text-fg-emphasized text-sm tracking-wider select-all">
                   {createdCredentials.rawPassword}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleCopyPassword}
-                  className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-600 text-white text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  {copiedPassword ? <Check size={13} className="text-emerald-300" /> : <Copy size={13} />}
+                <button type="button" onClick={handleCopyPassword} className={THEME_CLASSES.buttonPrimary}>
+                  {copiedPassword ? <Check size={13} /> : <Copy size={13} />}
                   <span>{copiedPassword ? 'Copied!' : 'Copy Password'}</span>
                 </button>
               </div>
             </div>
 
-            {/* Security Guidance */}
-            <div className="p-3 bg-amber-950/30 border border-amber-800/40 rounded-xl text-amber-300/90 text-xs flex items-start gap-2">
-              <Info size={15} className="shrink-0 text-amber-400 mt-0.5" />
+            <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl text-warning-fg text-xs flex items-start gap-2">
+              <Info size={15} className="shrink-0 mt-0.5" />
               <span>
                 <strong>Admin Security Notice:</strong> Please share this auto-generated password with the user now. For strict security reasons, this plain-text password is only shown once and cannot be retrieved again after closing.
               </span>
             </div>
 
-            {/* Modal Actions */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-              <button
-                type="button"
-                onClick={handleCopyAllCredentials}
-                className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
-              >
-                {copiedAll ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-border">
+              <button type="button" onClick={handleCopyAllCredentials} className={`${THEME_CLASSES.buttonSecondary} w-full sm:w-auto`}>
+                {copiedAll ? <Check size={14} className="text-success-fg" /> : <Copy size={14} />}
                 <span>{copiedAll ? 'Full Credentials Copied!' : 'Copy Full Details (SMS / WhatsApp)'}</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => setCreatedCredentials(null)}
-                className="w-full sm:w-auto px-6 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold transition-all shadow-md cursor-pointer"
-              >
+              <button type="button" onClick={() => setCreatedCredentials(null)} className={`${THEME_CLASSES.buttonPrimary} w-full sm:w-auto px-6 py-2`}>
                 Done & Close
               </button>
             </div>
@@ -2959,101 +3422,91 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
       {/* Commission Agent Beat Assignment Modal (1 Agent -> Many Beats) */}
       {editingAgentBeatsUser && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-amber-700/60 rounded-2xl p-6 max-w-2xl w-full space-y-4 shadow-2xl animate-fadeIn my-8">
-            {/* Modal Header */}
-            <div className="flex items-start justify-between pb-3 border-b border-slate-800">
+        <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
+          <div className={`${THEME_CLASSES.modalPanel} p-6 max-w-2xl w-full space-y-4 my-8`}>
+            <div className="flex items-start justify-between pb-3 border-b border-border">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-950/80 border border-amber-800/80 text-amber-400 flex items-center justify-center shrink-0">
+                <div className="w-10 h-10 rounded-xl bg-warning-subtle border border-warning-border text-warning-fg flex items-center justify-center shrink-0">
                   <MapPin size={20} />
                 </div>
                 <div>
                   <div className="flex items-center gap-2">
-                    <h3 className="font-bold text-white text-base">
-                      Assign & Manage Beats
-                    </h3>
-                    <span className="px-2 py-0.5 rounded font-semibold text-[10px] bg-amber-950 text-amber-300 border border-amber-800/60">
-                      1 Agent : Multi-Beat Coverage
-                    </span>
+                    <h3 className={THEME_CLASSES.heading2}>Assign & Manage Beats</h3>
+                    <span className={THEME_CLASSES.badgePending}>1 Agent : Multi-Beat Coverage</span>
                   </div>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Commission Agent: <strong className="text-white">{editingAgentBeatsUser.name}</strong> • +91 {editingAgentBeatsUser.mobile_number}
+                  <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
+                    Commission Agent: <strong className="text-fg-emphasized">{editingAgentBeatsUser.name}</strong> · <span className="tabular-nums">+91 {editingAgentBeatsUser.mobile_number}</span>
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setEditingAgentBeatsUser(null)}
-                className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                className="p-1.5 text-fg-muted hover:text-fg hover:bg-muted rounded-lg transition-colors cursor-pointer"
               >
                 <X size={18} />
               </button>
             </div>
 
-            {/* Explanatory banner on Multi-Beat & Absence Handling */}
-            <div className="p-3 bg-amber-950/30 border border-amber-800/50 rounded-xl text-xs text-amber-200/90 flex items-start gap-2.5">
-              <Info size={16} className="text-amber-400 shrink-0 mt-0.5" />
+            <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl text-xs text-warning-fg flex items-start gap-2.5">
+              <Info size={16} className="shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <p className="font-semibold text-amber-300">
-                  Multiple Beat Assignment & Absence Coverage:
-                </p>
-                <p className="text-amber-200/80 text-[11px] leading-relaxed">
+                <p className="font-semibold">Multiple Beat Assignment & Absence Coverage:</p>
+                <p className="text-[11px] leading-relaxed text-fg">
                   Admins can assign multiple beats to one commission agent as per business operational needs (such as covering for an absent agent or expanding route territory). Select beats to assign or deselect to remove.
                 </p>
               </div>
             </div>
 
-            {/* Search & Filter Toolbar */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="relative flex-1">
-                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle" />
                 <input
                   type="text"
                   placeholder="Search beat name or code..."
                   value={beatSearchQuery}
                   onChange={(e) => setBeatSearchQuery(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-lg pl-9 pr-3 py-1.5 text-xs text-white outline-none placeholder:text-slate-500"
+                  className={`w-full ${THEME_CLASSES.input} pl-9`}
                 />
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setBeatTabFilter('ALL')}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                     beatTabFilter === 'ALL'
-                      ? 'bg-amber-950 text-amber-300 border border-amber-800/80'
-                      : 'bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800'
+                      ? 'bg-brand-solid text-white'
+                      : 'bg-surface text-fg-muted hover:text-fg border border-border'
                   }`}
                 >
-                  All ({beats.length})
+                  All (<span className="tabular-nums">{beats.length}</span>)
                 </button>
                 <button
                   type="button"
                   onClick={() => setBeatTabFilter('ASSIGNED')}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                     beatTabFilter === 'ASSIGNED'
-                      ? 'bg-amber-950 text-amber-300 border border-amber-800/80'
-                      : 'bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800'
+                      ? 'bg-brand-solid text-white'
+                      : 'bg-surface text-fg-muted hover:text-fg border border-border'
                   }`}
                 >
-                  Selected ({selectedBeatIdsForAgent.length})
+                  Selected (<span className="tabular-nums">{selectedBeatIdsForAgent.length}</span>)
                 </button>
                 <button
                   type="button"
                   onClick={() => setBeatTabFilter('UNASSIGNED')}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                     beatTabFilter === 'UNASSIGNED'
-                      ? 'bg-amber-950 text-amber-300 border border-amber-800/80'
-                      : 'bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800'
+                      ? 'bg-brand-solid text-white'
+                      : 'bg-surface text-fg-muted hover:text-fg border border-border'
                   }`}
                 >
-                  Unassigned ({beats.filter((b) => !b.assigned_agent_id).length})
+                  Unassigned (<span className="tabular-nums">{beats.filter((b) => !b.assigned_agent_id).length}</span>)
                 </button>
               </div>
             </div>
 
-            {/* Beat List with Checkboxes */}
-            <div className="max-h-72 overflow-y-auto space-y-2 pr-1 divide-y divide-slate-800/50">
+            <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
               {beats
                 .filter((beat) => {
                   const matchesSearch =
@@ -3082,59 +3535,51 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     <div
                       key={beat.id}
                       onClick={() => handleToggleBeatForAgent(beat.id)}
-                      className={`pt-2 p-3 rounded-xl border transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                      className={`p-3 rounded-xl border transition-colors cursor-pointer flex items-center justify-between gap-3 ${
                         isChecked
-                          ? 'bg-amber-950/40 border-amber-600/70 shadow-sm'
-                          : 'bg-slate-950/60 border-slate-800/80 hover:bg-slate-950 hover:border-slate-700'
+                          ? 'bg-brand-subtle border-brand-border'
+                          : 'bg-surface border-border hover:bg-muted'
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <div
                           className={`w-5 h-5 rounded flex items-center justify-center transition-colors shrink-0 ${
                             isChecked
-                              ? 'bg-amber-500 text-slate-950'
-                              : 'border border-slate-700 bg-slate-900'
+                              ? 'bg-brand-solid text-white'
+                              : 'border border-border-strong bg-surface'
                           }`}
                         >
                           {isChecked && <Check size={14} className="stroke-[3]" />}
                         </div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
-                            <span
-                              className={`font-semibold text-xs truncate ${
-                                isChecked ? 'text-amber-200' : 'text-slate-200'
-                              }`}
-                            >
+                            <span className="font-semibold text-xs truncate text-fg-emphasized">
                               {beat.name}
                             </span>
-                            <span className="text-[10px] font-mono text-slate-400 bg-slate-900 px-1.5 py-0.5 rounded border border-slate-800">
-                              {beat.code}
-                            </span>
+                            <span className={`${THEME_CLASSES.badgeNeutral} font-mono`}>{beat.code}</span>
                           </div>
-                          <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-0.5">
+                          <div className="flex items-center gap-2 text-[11px] text-fg-muted mt-0.5 tabular-nums">
                             <span>{beat.retailer_ids?.length || 0} Outlets Mapped</span>
-                            {beat.description && <span>• {beat.description}</span>}
+                            {beat.description && <span>· {beat.description}</span>}
                           </div>
                         </div>
                       </div>
 
                       <div className="shrink-0 flex flex-col items-end gap-1">
                         {isChecked ? (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300 bg-amber-950 px-2 py-0.5 rounded border border-amber-800/80">
-                            <CheckCircle2 size={10} className="text-amber-400" />
+                          <span className={THEME_CLASSES.badgeBrand}>
+                            <CheckCircle2 size={10} />
                             Assigned to this Agent
                           </span>
                         ) : isAssignedToOther ? (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-sky-300 bg-sky-950/60 px-2 py-0.5 rounded border border-sky-800/60">
+                          <span className={THEME_CLASSES.badgeInfo}>
                             Currently: {beat.assigned_agent_name || otherAgent?.name || 'Other Agent'}
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/60">
-                            Available (Unassigned)
-                          </span>
+                          <span className={THEME_CLASSES.badgeSuccess}>Available (Unassigned)</span>
                         )}
                         {isAssignedToOther && isChecked && (
-                          <span className="text-[9px] text-amber-400 font-medium">
+                          <span className="text-[9px] text-warning-fg font-medium">
                             Will reassign coverage to this Agent
                           </span>
                         )}
@@ -3144,34 +3589,24 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 })}
             </div>
 
-            {/* Success Feedback Notification */}
             {beatSaveSuccess && (
-              <div className="p-3 bg-emerald-950/80 border border-emerald-800 rounded-xl text-emerald-300 text-xs font-semibold flex items-center gap-2 animate-fadeIn">
-                <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+              <div className="p-3 bg-success-subtle border border-success-border rounded-xl text-success-fg text-xs font-semibold flex items-center gap-2">
+                <CheckCircle2 size={15} className="shrink-0" />
                 <span>{beatSaveSuccess}</span>
               </div>
             )}
 
-            {/* Modal Actions */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-slate-800">
-              <div className="text-xs text-slate-400">
-                Selected: <strong className="text-amber-300 font-semibold">{selectedBeatIdsForAgent.length} Beats</strong> for {editingAgentBeatsUser.name}
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-border">
+              <div className="text-xs text-fg-muted">
+                Selected: <strong className="text-fg-emphasized font-semibold tabular-nums">{selectedBeatIdsForAgent.length} Beats</strong> for {editingAgentBeatsUser.name}
               </div>
 
               <div className="flex items-center gap-2 w-full sm:w-auto">
-                <button
-                  type="button"
-                  onClick={() => setEditingAgentBeatsUser(null)}
-                  className="flex-1 sm:flex-initial px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors cursor-pointer"
-                >
+                <button type="button" onClick={() => setEditingAgentBeatsUser(null)} className={`${THEME_CLASSES.buttonSecondary} flex-1 sm:flex-initial`}>
                   Cancel
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSaveAgentBeats}
-                  className="flex-1 sm:flex-initial px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-xs transition-all shadow-md flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Check size={14} className="stroke-[3]" />
+                <button type="button" onClick={handleSaveAgentBeats} className={`${THEME_CLASSES.buttonPrimary} flex-1 sm:flex-initial`}>
+                  <Check size={14} />
                   <span>Save Beat Assignments</span>
                 </button>
               </div>
@@ -3182,11 +3617,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
       {/* IN-APP USER DELETE CONFIRMATION MODAL */}
       {userToDelete && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="font-bold text-sm flex items-center gap-2 text-rose-400">
-                <AlertTriangle size={18} className="text-rose-400" />
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} border-destructive-border max-w-md w-full p-5 space-y-4`}>
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <h3 className={`${THEME_CLASSES.heading3} flex items-center gap-2 text-destructive-fg`}>
+                <AlertTriangle size={18} />
                 <span>Confirm User Removal</span>
               </h3>
               <button
@@ -3196,41 +3631,45 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   setUserToDelete(null);
                   setDeleteUserError(null);
                 }}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted transition-colors cursor-pointer"
               >
                 <X size={16} />
               </button>
             </div>
 
             <div className="space-y-3 text-xs">
-              <p className="text-slate-300 leading-relaxed">
+              <p className="text-fg leading-relaxed">
                 Are you sure you want to permanently remove this user account from both the backend directory and Cloud Firestore?
               </p>
 
-              <div className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
+              <div className={`${THEME_CLASSES.cardMuted} p-3.5 space-y-2`}>
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-400">User Name:</span>
-                  <span className="font-bold text-white">{userToDelete.name}</span>
+                  <span className="text-fg-muted">User Code:</span>
+                  <span className="font-mono font-bold text-brand-fg">{resolveDisplayUserCode(userToDelete)}</span>
                 </div>
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-400">Mobile (Login):</span>
-                  <span className="font-mono text-emerald-400">+91 {userToDelete.mobile_number || 'N/A'}</span>
+                  <span className="text-fg-muted">User Name:</span>
+                  <span className="font-bold text-fg-emphasized">{userToDelete.name}</span>
                 </div>
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-400">Role:</span>
-                  <span className="font-mono text-slate-200">{userToDelete.role}</span>
+                  <span className="text-fg-muted">Mobile (Login):</span>
+                  <span className="font-mono text-success-fg tabular-nums">+91 {userToDelete.mobile_number || 'N/A'}</span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-fg-muted">Role:</span>
+                  <span className="font-mono text-fg">{userToDelete.role}</span>
                 </div>
               </div>
 
               {deleteUserError && (
-                <div className="p-2.5 rounded-lg bg-rose-950/60 border border-rose-500/40 text-rose-300 flex items-start gap-2">
-                  <AlertCircle size={15} className="shrink-0 mt-0.5 text-rose-400" />
+                <div className="p-2.5 rounded-lg bg-destructive-subtle border border-destructive-border text-destructive-fg flex items-start gap-2">
+                  <AlertCircle size={15} className="shrink-0 mt-0.5" />
                   <span>{deleteUserError}</span>
                 </div>
               )}
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800">
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-border">
               <button
                 type="button"
                 disabled={isDeletingUser}
@@ -3238,7 +3677,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   setUserToDelete(null);
                   setDeleteUserError(null);
                 }}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 Cancel
               </button>
@@ -3263,12 +3702,236 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   });
                   setTimeout(() => setUserRosterBanner(null), 5000);
                 }}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-md shadow-rose-950/40"
+                className={THEME_CLASSES.buttonDestructiveSolid}
               >
                 <Trash2 size={14} />
                 <span>{isDeletingUser ? 'Removing...' : 'Yes, Remove User'}</span>
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sales Rep Monthly Target Edit Modal (Admin / Sub-Admin) */}
+      {editingTargetUser && (
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} w-full max-w-md p-6 text-fg space-y-4`}>
+            <div className="flex items-center justify-between pb-3 border-b border-border">
+              <div>
+                <span className="text-[10px] font-mono text-info-fg uppercase font-bold">
+                  Sales Executive Monthly Target • {resolveDisplayUserCode(editingTargetUser)}
+                </span>
+                <h3 className={`${THEME_CLASSES.heading2} flex items-center gap-2`}>
+                  <Target size={18} className="text-info-fg" />
+                  <span>{editingTargetUser.name}</span>
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingTargetUser(null)}
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!editingTargetUser) return;
+                const parsed = Math.max(0, Math.round((Number(editTargetAmountInput) || 0) * 100) / 100);
+                updateUser(editingTargetUser.id, {
+                  monthly_sales_target: parsed,
+                  target_month: editTargetMonthInput || getISTMonthStringSafe(),
+                });
+                setUserRosterBanner({
+                  type: 'success',
+                  text: `Monthly target for ${editingTargetUser.name} (${editTargetMonthInput || getISTMonthStringSafe()}) updated to ₹${parsed.toLocaleString('en-IN')}.`,
+                });
+                setEditingTargetUser(null);
+                setTimeout(() => setUserRosterBanner(null), 5000);
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="block text-[11px] font-semibold text-fg mb-1">
+                  Target Month (YYYY-MM)
+                </label>
+                <input
+                  type="month"
+                  value={editTargetMonthInput}
+                  onChange={(e) => setEditTargetMonthInput(e.target.value)}
+                  className={`w-full ${THEME_CLASSES.input} font-mono`}
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-fg mb-1">
+                  Monthly Sales Target (₹)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={500}
+                  value={editTargetAmountInput}
+                  onChange={(e) => setEditTargetAmountInput(e.target.value)}
+                  className={`w-full ${THEME_CLASSES.input} font-mono font-bold text-sm tabular-nums`}
+                  required
+                />
+                <p className="text-[10px] text-fg-muted mt-1">
+                  Only orders that have reached CONFIRMED, DISPATCHED, or DELIVERED count towards target achievement.
+                </p>
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2 border-t border-border">
+                <button type="button" onClick={() => setEditingTargetUser(null)} className={THEME_CLASSES.buttonSecondary}>
+                  Cancel
+                </button>
+                <button type="submit" className={THEME_CLASSES.buttonPrimary}>
+                  Save Target
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* CFS Margin Rate & Payout Cycle Edit Modal (Admin / Sub-Admin) */}
+      {editingCfsMarginUser && (
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} w-full max-w-lg p-6 text-fg space-y-4 max-h-[90vh] overflow-y-auto`}>
+            <div className="flex items-center justify-between pb-3 border-b border-border">
+              <div>
+                <span className="text-[10px] font-mono text-success-fg uppercase font-bold">
+                  CFS Margin Configuration • {resolveDisplayUserCode(editingCfsMarginUser)}
+                </span>
+                <h3 className={`${THEME_CLASSES.heading2} flex items-center gap-2`}>
+                  <Coins size={18} className="text-success-fg" />
+                  <span>{editingCfsMarginUser.name}</span>
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingCfsMarginUser(null)}
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!editingCfsMarginUser) return;
+                const parsedRate = Math.min(100, Math.max(0, Math.round((Number(editCfsMarginRateInput) || 0) * 100) / 100));
+                const nextCompanyRates: Record<string, number> = {};
+                Object.entries(editCfsCompanyRatesInput).forEach(([cid, valStr]) => {
+                  const trimmed = String(valStr || '').trim();
+                  if (!trimmed) return;
+                  const n = Number(trimmed);
+                  if (!Number.isNaN(n) && n >= 0 && n <= 100) {
+                    nextCompanyRates[cid] = Math.round(n * 100) / 100;
+                  }
+                });
+                updateUser(editingCfsMarginUser.id, {
+                  cfs_margin_rate_percent: parsedRate,
+                  cfs_payout_cycle: editCfsPayoutCycleInput,
+                  cfs_company_margin_rates: nextCompanyRates,
+                });
+                setUserRosterBanner({
+                  type: 'success',
+                  text: `CFS Margin for ${editingCfsMarginUser.name} updated to ${parsedRate}% (${editCfsPayoutCycleInput.replace('_', '-')} payout cycle).`,
+                });
+                setEditingCfsMarginUser(null);
+                setTimeout(() => setUserRosterBanner(null), 5000);
+              }}
+              className="space-y-4 text-xs"
+            >
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-fg mb-1">
+                    Master Margin Rate (%)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={0.1}
+                      value={editCfsMarginRateInput}
+                      onChange={(e) => setEditCfsMarginRateInput(e.target.value)}
+                      className={`w-full ${THEME_CLASSES.input} pr-7 font-mono font-bold text-sm tabular-nums`}
+                      required
+                    />
+                    <Percent size={13} className="absolute right-2.5 top-2.5 text-fg-muted" />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-fg mb-1">
+                    Payout Release Cycle
+                  </label>
+                  <div className="relative">
+                    <select
+                      value={editCfsPayoutCycleInput}
+                      onChange={(e) => setEditCfsPayoutCycleInput(e.target.value as CfsPayoutCycle)}
+                      className={`w-full ${THEME_CLASSES.select} font-medium`}
+                    >
+                      <option value="WEEKLY">Weekly</option>
+                      <option value="BI_WEEKLY">Bi-Weekly (15 Days)</option>
+                      <option value="MONTHLY">Monthly</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {companies.length > 0 && (
+                <div className="bg-muted border border-border rounded-xl p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-fg-emphasized">
+                      Optional Per-Company Margin Overrides (%)
+                    </span>
+                    <span className="text-[10px] text-fg-muted">Leave blank to use Master {editCfsMarginRateInput || 0}%</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
+                    {companies.map((c) => (
+                      <div key={c.id} className="flex items-center justify-between gap-2 bg-surface px-2.5 py-1.5 rounded-lg border border-border">
+                        <span className="text-[11px] text-fg truncate" title={c.name}>{c.name}</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={0.1}
+                          placeholder={editCfsMarginRateInput || '0'}
+                          value={editCfsCompanyRatesInput[c.id] ?? ''}
+                          onChange={(e) =>
+                            setEditCfsCompanyRatesInput((prev) => ({
+                              ...prev,
+                              [c.id]: e.target.value,
+                            }))
+                          }
+                          className={`w-20 ${THEME_CLASSES.input} py-1 text-right font-mono text-[11px] tabular-nums`}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[10px] text-fg-muted leading-relaxed">
+                Changes apply prospectively to newly generated invoices. Customer party ledger receivables remain at 100% gross billed value.
+              </p>
+
+              <div className="pt-2 flex justify-end gap-2 border-t border-border">
+                <button type="button" onClick={() => setEditingCfsMarginUser(null)} className={THEME_CLASSES.buttonSecondary}>
+                  Cancel
+                </button>
+                <button type="submit" className={THEME_CLASSES.buttonPrimary}>
+                  <Calendar size={13} /> Save Margin &amp; Cycle
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

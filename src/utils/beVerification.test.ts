@@ -4,6 +4,8 @@ import {
   isOrderUnassignedToAnyBE,
   applyCAMappingsToOrder,
   getOrderFinancialSummary,
+  recalculateOrderInclusiveTax,
+  calculateInclusiveLineTaxBreakdown,
   getAllowedCompaniesForUser,
   getAllowedSkusForUser,
   isFieldUserAccessLocked,
@@ -503,42 +505,54 @@ export async function runBEVerificationTestSuite() {
     'Order Puncher'
   );
   assert(
-    'TC-09: Partial Depot Stock Split calculates child CONFIRMED (-STK) & shortage VERIFIED totals & GST accurately',
+    'TC-09: Partial Depot Stock Split calculates child CONFIRMED (-STK) & shortage VERIFIED totals & inclusive GST accurately',
     splitConfirmed.status === 'CONFIRMED' &&
       splitConfirmed.fulfillment_source === 'DEPOT_STOCK' &&
       splitConfirmed.order_number === '#ORD-100-STK' &&
       splitConfirmed.parent_order_id === 'ord_split_src' &&
       splitConfirmed.total_amount === 540 &&
-      splitConfirmed.tax_amount === 27 &&
+      splitConfirmed.tax_amount === 25.71 &&
+      splitConfirmed.taxable_subtotal === 514.29 &&
+      splitConfirmed.is_tax_inclusive === true &&
       splitShortage.status === 'VERIFIED' &&
       splitShortage.fulfillment_source === 'PRINCIPAL_PO' &&
       splitShortage.total_amount === 2360 &&
-      splitShortage.tax_amount === 258,
+      splitShortage.tax_amount === 231.43 &&
+      splitShortage.taxable_subtotal === 2128.57 &&
+      splitShortage.is_tax_inclusive === true,
     `Confirmed: ${splitConfirmed.order_number} amt=${splitConfirmed.total_amount} tax=${splitConfirmed.tax_amount}; Shortage: amt=${splitShortage.total_amount} tax=${splitShortage.tax_amount}`
   );
 
-  // TC-10: Parallel Path — INVOICED before physical dispatch remains in Dispatch Queue & preserves stock reservation
-  const invoicedAwaitingDispatch: Order = {
+  // TC-10: INVOICED > DELIVERED precedence & exclusion from Pending Dispatch / Stock Reservation
+  const invoicedCompletedOrder: Order = {
     ...undispatchedReservedOrder,
     id: 'ord_invoiced_undisp',
     status: 'INVOICED',
     invoiced_at: '2026-11-13T12:30:00Z',
     dispatched_at: null,
   };
-  const stockMapDuringParallelInvoice = getDepotAvailableStockMap('dp_1', ledgerBeforeDispatch, [invoicedAwaitingDispatch]);
+  const dedupPrefersInvoicedOverDelivered = deduplicateOrders([
+    { ...sampleCFSOrder, id: 'ord_dup_inv', status: 'DELIVERED', delivered_at: '2026-11-13T10:00:00Z', firestore_doc_id: 'ord_dup_inv' },
+    { ...sampleCFSOrder, id: 'ord_dup_inv', status: 'INVOICED', invoiced_at: '2026-11-13T12:30:00Z', firestore_doc_id: '#DUP-INV' },
+  ]);
+  const stockMapForInvoicedOrder = getDepotAvailableStockMap('dp_1', ledgerBeforeDispatch, [invoicedCompletedOrder]);
   assert(
-    'TC-10: Parallel INVOICED order (pre-DISPATCHED) remains eligible for Dispatch & reserves depot stock',
-    isOrderAwaitingPhysicalDispatch(invoicedAwaitingDispatch, ledgerBeforeDispatch) &&
-      stockMapDuringParallelInvoice['sku_gst_5']?.reservedUndispatched === 20 &&
-      stockMapDuringParallelInvoice['sku_gst_5']?.availableForConfirmation === 55,
-    `Expected awaitingDispatch=true and reserved=20, got ${JSON.stringify(stockMapDuringParallelInvoice['sku_gst_5'])}`
+    'TC-10: INVOICED strictly outranks DELIVERED and is excluded from Pending Dispatch & Stock Reservation',
+    ORDER_STATUS_PRIORITY['INVOICED'] > ORDER_STATUS_PRIORITY['DELIVERED'] &&
+      ORDER_STATUS_PRIORITY['VERIFIED_AND_INVOICED'] > ORDER_STATUS_PRIORITY['DELIVERED'] &&
+      dedupPrefersInvoicedOverDelivered[0]?.status === 'INVOICED' &&
+      !isOrderAwaitingPhysicalDispatch(invoicedCompletedOrder, ledgerBeforeDispatch) &&
+      stockMapForInvoicedOrder['sku_gst_5']?.reservedUndispatched === 0 &&
+      stockMapForInvoicedOrder['sku_gst_5']?.availableForConfirmation === 75,
+    `Expected INVOICED priority > DELIVERED and reserved=0, got status=${dedupPrefersInvoicedOverDelivered[0]?.status}, stock=${JSON.stringify(stockMapForInvoicedOrder['sku_gst_5'])}`
   );
 
-  // 11. Dynamic SKU GST Tax Calculation (5% + 12% mixed lines)
+  // 11. Dynamic SKU GST Back-Calculation from GST-Inclusive PTR (5% + 12% mixed lines = ₹2000 PTR total)
   const gstSummary = getOrderFinancialSummary(
     {
       total_amount: 2000,
       tax_amount: 0,
+      is_tax_inclusive: true,
       lines: [
         { id: 'l1', tenant_id: 't1', order_id: 'o1', sku_id: 'sku_gst_5', sku_name: 'Tea 5%', quantity: 10, unit_price: 100, landing_price: 90, total: 1000, is_below_cost: false, expected_claim_total: 0 },
         { id: 'l2', tenant_id: 't1', order_id: 'o1', sku_id: 'sku_gst_12', sku_name: 'Juice 12%', quantity: 10, unit_price: 100, landing_price: 100, total: 1000, is_below_cost: false, expected_claim_total: 0 },
@@ -547,9 +561,9 @@ export async function runBEVerificationTestSuite() {
     testSkus
   );
   assert(
-    'Dynamic SKU GST Tax Calculation (5% + 12% = ₹170)',
-    gstSummary.productValue === 2000 && gstSummary.gstAmount === 170 && gstSummary.totalAmountWithGst === 2170,
-    `Expected product=2000, gst=170, total=2170; got product=${gstSummary.productValue}, gst=${gstSummary.gstAmount}, total=${gstSummary.totalAmountWithGst}`
+    'Dynamic SKU Inclusive GST Back-Calculation (5% + 12% embedded in ₹2000 PTR = ₹154.76 GST, ₹1845.24 taxable)',
+    gstSummary.totalAmountWithGst === 2000 && gstSummary.gstAmount === 154.76 && gstSummary.productValue === 1845.24,
+    `Expected product=1845.24, gst=154.76, total=2000; got product=${gstSummary.productValue}, gst=${gstSummary.gstAmount}, total=${gstSummary.totalAmountWithGst}`
   );
 
   // 12. BE Desk Selector Permission Check
@@ -732,6 +746,82 @@ export async function runBEVerificationTestSuite() {
       standaloneBreakdown.creditNoteDiscountsTotal === 1500 &&
       standaloneBreakdown.totalLiability === 6500,
     `Linked=${JSON.stringify(linkedBreakdown)}, Standalone=${JSON.stringify(standaloneBreakdown)}`
+  );
+
+  // 17. recalculateOrderInclusiveTax across 0%, 5%, 12%, 18% GST slabs & verify UNREGISTERED_CASH total parity
+  const multiSlabSkus: SKU[] = [
+    { ...exemptSku, id: 'sku_0', tax_rate: 0, selling_price: 500 },
+    { ...exemptSku, id: 'sku_5', tax_rate: 5, selling_price: 105 },
+    { ...exemptSku, id: 'sku_12', tax_rate: 12, selling_price: 112 },
+    { ...exemptSku, id: 'sku_18', tax_rate: 18, selling_price: 118 },
+  ];
+  const inclusiveMulti = recalculateOrderInclusiveTax(
+    [
+      { id: 'm0', sku_id: 'sku_0', quantity: 1, unit_price: 500 },
+      { id: 'm5', sku_id: 'sku_5', quantity: 1, unit_price: 105 },
+      { id: 'm12', sku_id: 'sku_12', quantity: 1, unit_price: 112 },
+      { id: 'm18', sku_id: 'sku_18', quantity: 1, unit_price: 118 },
+    ],
+    multiSlabSkus
+  );
+  const unregisteredSummary = getOrderFinancialSummary(
+    {
+      ...sampleCFSOrder,
+      order_invoicing_type: 'UNREGISTERED_CASH',
+      lines: inclusiveMulti.lines as any,
+      total_amount: inclusiveMulti.totalAmount,
+      tax_amount: inclusiveMulti.taxAmount,
+      is_tax_inclusive: true,
+    },
+    multiSlabSkus
+  );
+  assert(
+    '17. Inclusive PTR Back-Calculation across 0%/5%/12%/18% & UNREGISTERED_CASH parity preserves exact ₹835 total',
+    inclusiveMulti.totalAmount === 835 &&
+      inclusiveMulti.taxAmount === 35 &&
+      inclusiveMulti.taxableSubtotal === 800 &&
+      unregisteredSummary.totalAmountWithGst === 835 &&
+      inclusiveMulti.lines[0].tax_amount === 0 &&
+      inclusiveMulti.lines[1].tax_amount === 5 &&
+      inclusiveMulti.lines[2].tax_amount === 12 &&
+      inclusiveMulti.lines[3].tax_amount === 18,
+    `Got inclusive=${JSON.stringify({ total: inclusiveMulti.totalAmount, tax: inclusiveMulti.taxAmount, taxable: inclusiveMulti.taxableSubtotal })}`
+  );
+
+  // 18. normalizeFirestoreOrder honors mobile is_tax_inclusive: true & 0% tax items without overwriting PTR total
+  const mobileNormalized = normalizeFirestoreOrder('ord_SR-ORD-TEST', {
+    id: 'ord_SR-ORD-TEST',
+    order_number: '#SR-ORD-TEST',
+    tenant_id: 'tenant_ms_enterprises',
+    created_by_user_id: 'usr_sr_1',
+    order_source_role: 'SALES_EXECUTIVE',
+    is_tax_inclusive: true,
+    total_amount: 1600,
+    total_payable: 1600,
+    tax_amount: 50,
+    gst_amount: 50,
+    taxable_subtotal: 1550,
+    gross_subtotal: 1550,
+    order_invoicing_type: 'UNREGISTERED_CASH',
+    lines: [
+      { id: 'ml1', sku_id: 's1', sku_name: 'Milk 0%', quantity: 10, unit_price: 55, total: 550, tax_rate: 0, is_tax_inclusive: true },
+      { id: 'ml2', sku_id: 's2', sku_name: 'Ghee 5%', quantity: 10, unit_price: 105, total: 1050, tax_rate: 5, is_tax_inclusive: true },
+    ],
+  });
+  const breakdownZeroCheck = calculateInclusiveLineTaxBreakdown(550, 0);
+  assert(
+    '18. normalizeFirestoreOrder honors is_tax_inclusive: true, taxable_subtotal & UNREGISTERED_CASH without altering ₹1600 PTR',
+    mobileNormalized.is_tax_inclusive === true &&
+      mobileNormalized.total_amount === 1600 &&
+      mobileNormalized.total_payable === 1600 &&
+      mobileNormalized.taxable_subtotal === 1550 &&
+      mobileNormalized.tax_amount === 50 &&
+      mobileNormalized.lines[0].tax_rate === 0 &&
+      mobileNormalized.lines[0].tax_amount === 0 &&
+      mobileNormalized.lines[1].tax_rate === 5 &&
+      mobileNormalized.lines[1].tax_amount === 50 &&
+      breakdownZeroCheck.gstAmount === 0,
+    `Got mobileNormalized=${JSON.stringify({ total: mobileNormalized.total_amount, taxable: mobileNormalized.taxable_subtotal, tax: mobileNormalized.tax_amount, lines: mobileNormalized.lines.map((l) => ({ r: l.tax_rate, t: l.tax_amount })) })}`
   );
 
   const passedCount = results.filter((r) => r.passed).length;

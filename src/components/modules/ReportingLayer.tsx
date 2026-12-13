@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import { useAppStore } from '../../data/store';
 import { KPICard } from '../common/KPICard';
+import { CompanyLogo } from '../common/CompanyLogo';
+import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import {
   buildDispatchBatchHistorySummaries,
   getOrderEffectiveDispatchDate,
@@ -20,7 +22,6 @@ import {
   Building,
   DollarSign,
   AlertTriangle,
-  ArrowUpRight,
   Calendar,
   Truck,
   Download,
@@ -34,7 +35,6 @@ import {
 export const ReportingLayer: React.FC = () => {
   const {
     activeTenant,
-    activeTenantSettings,
     companies,
     dispatchPoints = [],
     skus,
@@ -65,7 +65,6 @@ export const ReportingLayer: React.FC = () => {
   // Sales vs Collection Stats
   const totalSalesValue = orders.reduce((sum, o) => sum + o.total_amount, 0);
   const totalCollectedValue = invoices.reduce((sum, i) => sum + i.paid_amount, 0);
-  const totalInvoicedValue = invoices.reduce((sum, i) => sum + i.total_amount, 0);
   const totalOutstandingValue = retailers.reduce((sum, r) => sum + (r.current_outstanding || 0), 0);
 
   // Channel breakdown
@@ -76,6 +75,36 @@ export const ReportingLayer: React.FC = () => {
     return { channel: ch, value, count };
   });
 
+  // Company-Wise Sales breakdown (aggregating line totals per Principal Company)
+  const companyWiseSales = companies.map((comp) => {
+    let salesValue = 0;
+    let units = 0;
+    let orderCount = 0;
+    orders.forEach((ord) => {
+      if (ord.status === 'CANCELLED') return;
+      const lines = (ord.lines || []).filter(
+        (l) => getEffectiveLineCompanyId(l, ord, skus) === comp.id
+      );
+      if (lines.length > 0) {
+        orderCount += 1;
+        lines.forEach((l) => {
+          const qty = l.verified_quantity ?? l.quantity ?? 0;
+          units += qty;
+          salesValue += Number(l.total) || qty * (Number(l.unit_price) || 0);
+        });
+      } else if (ord.company_id === comp.id && (!ord.lines || ord.lines.length === 0)) {
+        orderCount += 1;
+        salesValue += Number(ord.total_amount) || 0;
+      }
+    });
+    return {
+      company: comp,
+      salesValue: Math.round(salesValue * 100) / 100,
+      units,
+      orderCount,
+    };
+  });
+
   // Claims aging stats
   const totalClaimsVal = claims.reduce((s, c) => s + c.claim_amount, 0);
   const settledClaimsVal = claims.filter((c) => c.status === 'SETTLED').reduce((s, c) => s + c.claim_amount, 0);
@@ -84,73 +113,51 @@ export const ReportingLayer: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Module Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-900 border border-slate-800 p-4 rounded-2xl">
+      <div className={`flex flex-wrap items-center justify-between gap-4 ${THEME_CLASSES.card} p-4`}>
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-purple-400 uppercase tracking-wider mb-1">
+          <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
             <BarChart3 size={16} /> Module 5 — Executive Reporting Layer & Audit Analytics
           </div>
-          <h1 className="text-lg font-bold text-white">
+          <h1 className={THEME_CLASSES.heading1}>
             Tenant-Scoped Performance & Financial Audits
           </h1>
-          <p className="text-xs text-slate-400 mt-0.5">
+          <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
             Real-time analytics strictly isolated to tenant "{activeTenant.name}".
           </p>
         </div>
 
-        {/* Report Selector Pills */}
-        <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 flex-wrap">
-          <button
-            onClick={() => setActiveReportTab('SALES_VS_COLLECTION')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-              activeReportTab === 'SALES_VS_COLLECTION' ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            1. Sales vs Collection
-          </button>
-          <button
-            onClick={() => setActiveReportTab('INVENTORY_VARIANCE')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-              activeReportTab === 'INVENTORY_VARIANCE' ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            2. Inventory Variance
-          </button>
-          <button
-            onClick={() => setActiveReportTab('CLAIMS_AGING')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-              activeReportTab === 'CLAIMS_AGING' ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            3. Claims Aging
-          </button>
-          <button
-            onClick={() => setActiveReportTab('CHANNEL_PERFORMANCE')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-              activeReportTab === 'CHANNEL_PERFORMANCE' ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            4. Channel Performance
-          </button>
-          <button
-            onClick={() => setActiveReportTab('OUTSTANDING_CREDIT')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-              activeReportTab === 'OUTSTANDING_CREDIT' ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            5. Outstanding & Credit
-          </button>
-          <button
-            onClick={() => setActiveReportTab('DISPATCH_BATCH_HISTORY')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1 ${
-              activeReportTab === 'DISPATCH_BATCH_HISTORY' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <Truck size={12} /> 6. Dispatch Batch History
-          </button>
+        {/* Report Selector Tabs */}
+        <div className="flex items-center gap-1 bg-muted p-1 rounded-xl border border-border flex-wrap">
+          {[
+            { id: 'SALES_VS_COLLECTION', label: '1. Sales vs Collection' },
+            { id: 'INVENTORY_VARIANCE', label: '2. Inventory Variance' },
+            { id: 'CLAIMS_AGING', label: '3. Claims Aging' },
+            { id: 'CHANNEL_PERFORMANCE', label: '4. Channel Performance' },
+            { id: 'OUTSTANDING_CREDIT', label: '5. Outstanding & Credit' },
+            { id: 'DISPATCH_BATCH_HISTORY', label: '6. Dispatch Batch History', icon: Truck },
+          ].map((tab) => {
+            const IconComp = tab.icon;
+            const isActive = activeReportTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveReportTab(tab.id as any)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer ${
+                  isActive
+                    ? 'bg-brand-solid text-white'
+                    : 'text-fg-muted hover:text-fg hover:bg-surface'
+                }`}
+              >
+                {IconComp && <IconComp size={12} />}
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* KPI Section with Mandatory Delta Line */}
+      {/* KPI Section */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KPICard
           title="Gross Booked Sales"
@@ -158,7 +165,7 @@ export const ReportingLayer: React.FC = () => {
           delta={{ value: '+14.8%', isPositive: true, label: 'vs prior 30d' }}
           icon={TrendingUp}
           subtext="Total orders captured"
-          accentColor="#a855f7"
+          accentColor="#3b82f6"
         />
         <KPICard
           title="Cash & Bank Collection"
@@ -189,30 +196,85 @@ export const ReportingLayer: React.FC = () => {
       {/* Report 1: Sales vs Collection */}
       {activeReportTab === 'SALES_VS_COLLECTION' && (
         <div className="space-y-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-            <h2 className="text-sm font-bold text-white flex items-center gap-2">
-              <TrendingUp size={16} className="text-purple-400" />
+          <div className={`${THEME_CLASSES.card} p-5 space-y-4`}>
+            <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+              <TrendingUp size={16} className="text-brand-fg" />
               Sales Bookings vs Cash Collections Summary
             </h2>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs font-mono">
-              <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl">
-                <div className="text-slate-400 text-[11px] font-sans">Total Gross Sales</div>
-                <div className="text-xl font-bold text-white mt-1">₹{totalSalesValue.toLocaleString('en-IN')}</div>
-                <div className="text-[10px] text-emerald-400 font-sans mt-2">+14.8% vs last month</div>
+              <div className="p-4 bg-muted border border-border rounded-xl">
+                <div className="text-fg-muted text-[11px] font-sans">Total Gross Sales</div>
+                <div className="text-xl font-bold text-fg-emphasized tabular-nums mt-1">₹{totalSalesValue.toLocaleString('en-IN')}</div>
+                <div className="text-[10px] text-success-fg font-sans mt-2">+14.8% vs last month</div>
               </div>
 
-              <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl">
-                <div className="text-slate-400 text-[11px] font-sans">Total Collected Funds</div>
-                <div className="text-xl font-bold text-emerald-400 mt-1">₹{totalCollectedValue.toLocaleString('en-IN')}</div>
-                <div className="text-[10px] text-emerald-400 font-sans mt-2">82.4% collection efficiency</div>
+              <div className="p-4 bg-muted border border-border rounded-xl">
+                <div className="text-fg-muted text-[11px] font-sans">Total Collected Funds</div>
+                <div className="text-xl font-bold text-success-fg tabular-nums mt-1">₹{totalCollectedValue.toLocaleString('en-IN')}</div>
+                <div className="text-[10px] text-success-fg font-sans mt-2">82.4% collection efficiency</div>
               </div>
 
-              <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl">
-                <div className="text-slate-400 text-[11px] font-sans">Current Uncollected Receivables</div>
-                <div className="text-xl font-bold text-rose-400 mt-1">₹{totalOutstandingValue.toLocaleString('en-IN')}</div>
-                <div className="text-[10px] text-amber-400 font-sans mt-2">Within tenant credit terms</div>
+              <div className="p-4 bg-muted border border-border rounded-xl">
+                <div className="text-fg-muted text-[11px] font-sans">Current Uncollected Receivables</div>
+                <div className="text-xl font-bold text-destructive-fg tabular-nums mt-1">₹{totalOutstandingValue.toLocaleString('en-IN')}</div>
+                <div className="text-[10px] text-warning-fg font-sans mt-2">Within tenant credit terms</div>
               </div>
+            </div>
+          </div>
+
+          {/* Company-Wise Sales Cards */}
+          <div className={`${THEME_CLASSES.card} p-5 space-y-4`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <Building size={16} className="text-brand-fg" />
+                Company-Wise Sales Breakdown ({companyWiseSales.length} Principals)
+              </h2>
+              <span className="text-[11px] text-fg-muted">
+                Aggregated non-cancelled order value per Principal Company
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+              {companyWiseSales.map(({ company, salesValue, units, orderCount }) => {
+                const sharePct = totalSalesValue > 0 ? ((salesValue / totalSalesValue) * 100).toFixed(1) : '0.0';
+                return (
+                  <div key={company.id} className="p-4 bg-muted border border-border rounded-xl space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <CompanyLogo
+                          logoUrl={company.logo_url}
+                          name={company.name}
+                          code={company.code}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-bold text-fg-emphasized truncate">{company.name}</div>
+                          <div className="text-[10px] text-fg-muted font-mono">{company.code}</div>
+                        </div>
+                      </div>
+                      <span className={THEME_CLASSES.badgeInfo}>
+                        {orderCount} Orders
+                      </span>
+                    </div>
+
+                    <div className="pt-2 border-t border-border flex items-baseline justify-between">
+                      <div>
+                        <div className="text-[10px] text-fg-muted">Booked Sales Value</div>
+                        <div className="text-lg font-bold text-fg-emphasized font-mono tabular-nums">
+                          ₹{salesValue.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[10px] text-fg-muted">{units.toLocaleString()} units</div>
+                        <div className="text-[11px] text-success-fg font-semibold tabular-nums">
+                          {sharePct}% share
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -220,16 +282,16 @@ export const ReportingLayer: React.FC = () => {
 
       {/* Report 2: Inventory Variance */}
       {activeReportTab === 'INVENTORY_VARIANCE' && (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-          <h2 className="text-sm font-bold text-white flex items-center gap-2">
-            <FileSpreadsheet size={16} className="text-emerald-400" />
+        <div className={`${THEME_CLASSES.card} p-5 space-y-4`}>
+          <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+            <FileSpreadsheet size={16} className="text-success-fg" />
             Stock Ledger Movements & Physical Tally Reconciliation
           </h2>
 
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto border border-border rounded-xl">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase tracking-wider font-semibold">
+                <tr className={THEME_CLASSES.tableHeadRow}>
                   <th className="py-2.5 px-4">SKU Code & Name</th>
                   <th className="py-2.5 px-4">Landing Cost</th>
                   <th className="py-2.5 px-4 text-right">Inward Inflow</th>
@@ -238,7 +300,7 @@ export const ReportingLayer: React.FC = () => {
                   <th className="py-2.5 px-4 text-right">Stock Valuation (₹)</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800 text-slate-200">
+              <tbody className="text-fg">
                 {skus.map((sku) => {
                   const skuLedger = stockLedger.filter((st) => st.sku_id === sku.id);
                   const inward = skuLedger
@@ -251,16 +313,16 @@ export const ReportingLayer: React.FC = () => {
                   const val = balance * sku.landing_price;
 
                   return (
-                    <tr key={sku.id} className="hover:bg-slate-800/40">
-                      <td className="py-2.5 px-4 font-semibold text-white">
+                    <tr key={sku.id} className={THEME_CLASSES.tableRow}>
+                      <td className="py-2.5 px-4 font-semibold text-fg-emphasized">
                         {sku.name}
-                        <div className="text-[10px] text-slate-500 font-mono">{sku.code}</div>
+                        <div className="text-[10px] text-fg-subtle font-mono font-normal">{sku.code}</div>
                       </td>
-                      <td className="py-2.5 px-4 font-mono text-slate-300">₹{sku.landing_price}</td>
-                      <td className="py-2.5 px-4 text-right font-mono text-emerald-400">+{inward}</td>
-                      <td className="py-2.5 px-4 text-right font-mono text-rose-400">-{outward}</td>
-                      <td className="py-2.5 px-4 text-right font-mono font-bold text-white">{balance} units</td>
-                      <td className="py-2.5 px-4 text-right font-mono text-emerald-400 font-bold">₹{val.toLocaleString('en-IN')}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-fg-muted">₹{sku.landing_price}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-success-fg">+{inward}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-destructive-fg">-{outward}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-fg-emphasized">{balance} units</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-success-fg font-bold">₹{val.toLocaleString('en-IN')}</td>
                     </tr>
                   );
                 })}
@@ -272,29 +334,29 @@ export const ReportingLayer: React.FC = () => {
 
       {/* Report 3: Claims Aging */}
       {activeReportTab === 'CLAIMS_AGING' && (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-          <h2 className="text-sm font-bold text-white flex items-center gap-2">
-            <ShieldAlert size={16} className="text-amber-400" />
+        <div className={`${THEME_CLASSES.card} p-5 space-y-4`}>
+          <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+            <ShieldAlert size={16} className="text-warning-fg" />
             Claims Portfolio Aging & Principal Settlement Breakdown
           </h2>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs font-mono">
-            <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl">
-              <div className="text-slate-400 font-sans">Settled Claims</div>
-              <div className="text-xl font-bold text-emerald-400 mt-1">₹{settledClaimsVal.toLocaleString('en-IN')}</div>
-              <div className="text-[10px] text-slate-500 font-sans mt-2">Credit notes received</div>
+            <div className="p-4 bg-muted border border-border rounded-xl">
+              <div className="text-fg-muted font-sans">Settled Claims</div>
+              <div className="text-xl font-bold text-success-fg tabular-nums mt-1">₹{settledClaimsVal.toLocaleString('en-IN')}</div>
+              <div className="text-[10px] text-fg-subtle font-sans mt-2">Credit notes received</div>
             </div>
 
-            <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl">
-              <div className="text-slate-400 font-sans">Pending Submission / Review</div>
-              <div className="text-xl font-bold text-amber-400 mt-1">₹{pendingClaimsVal.toLocaleString('en-IN')}</div>
-              <div className="text-[10px] text-slate-500 font-sans mt-2">Under principal verification</div>
+            <div className="p-4 bg-muted border border-border rounded-xl">
+              <div className="text-fg-muted font-sans">Pending Submission / Review</div>
+              <div className="text-xl font-bold text-warning-fg tabular-nums mt-1">₹{pendingClaimsVal.toLocaleString('en-IN')}</div>
+              <div className="text-[10px] text-fg-subtle font-sans mt-2">Under principal verification</div>
             </div>
 
-            <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl">
-              <div className="text-slate-400 font-sans">Auto-Leakage Audit Flags</div>
-              <div className="text-xl font-bold text-rose-400 mt-1">{claims.filter((c) => c.is_leakage_flagged).length} Items</div>
-              <div className="text-[10px] text-rose-400 font-sans mt-2">Below-cost unmatched</div>
+            <div className="p-4 bg-muted border border-border rounded-xl">
+              <div className="text-fg-muted font-sans">Auto-Leakage Audit Flags</div>
+              <div className="text-xl font-bold text-destructive-fg tabular-nums mt-1">{claims.filter((c) => c.is_leakage_flagged).length} Items</div>
+              <div className="text-[10px] text-destructive-fg font-sans mt-2">Below-cost unmatched</div>
             </div>
           </div>
         </div>
@@ -302,25 +364,25 @@ export const ReportingLayer: React.FC = () => {
 
       {/* Report 4: Channel Performance */}
       {activeReportTab === 'CHANNEL_PERFORMANCE' && (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-          <h2 className="text-sm font-bold text-white flex items-center gap-2">
-            <PieChart size={16} className="text-purple-400" />
+        <div className={`${THEME_CLASSES.card} p-5 space-y-4`}>
+          <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+            <PieChart size={16} className="text-brand-fg" />
             Omnichannel Volume & Order Contribution Breakdown
           </h2>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
             {channelBreakdown.map((ch) => (
-              <div key={ch.channel} className="p-4 bg-slate-950 border border-slate-800 rounded-xl">
-                <div className="flex items-center justify-between text-slate-400 font-semibold mb-2">
+              <div key={ch.channel} className="p-4 bg-muted border border-border rounded-xl">
+                <div className="flex items-center justify-between text-fg-muted font-semibold mb-2">
                   <span>{ch.channel} Channel</span>
-                  <span className="text-[10px] bg-slate-800 text-blue-300 px-2 py-0.5 rounded font-mono">
+                  <span className={THEME_CLASSES.badgeInfo}>
                     {ch.count} Orders
                   </span>
                 </div>
-                <div className="text-lg font-bold text-white font-mono">
+                <div className="text-lg font-bold text-fg-emphasized font-mono tabular-nums">
                   ₹{ch.value.toLocaleString('en-IN')}
                 </div>
-                <div className="text-[10px] text-emerald-400 font-sans mt-2">
+                <div className="text-[10px] text-success-fg font-sans mt-2">
                   {totalSalesValue > 0 ? ((ch.value / totalSalesValue) * 100).toFixed(1) : 0}% of total volume
                 </div>
               </div>
@@ -331,31 +393,31 @@ export const ReportingLayer: React.FC = () => {
 
       {/* Report 5: Outstanding & Credit */}
       {activeReportTab === 'OUTSTANDING_CREDIT' && (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <div className={`${THEME_CLASSES.card} p-5 space-y-4`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <AlertTriangle size={16} className="text-rose-400" />
+              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <AlertTriangle size={16} className="text-destructive-fg" />
                 Retailer Credit Limit & Outstanding Audit
               </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
+              <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
                 Real-time synchronized trade receivables across delivered orders, tax invoices, and verified receipts.
               </p>
             </div>
             <div className="flex items-center gap-2">
-              <span className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-300">
-                Total Outlets: <strong className="text-white">{retailers.length}</strong>
+              <span className={THEME_CLASSES.badgeNeutral}>
+                Total Outlets: <strong className="text-fg-emphasized font-mono">{retailers.length}</strong>
               </span>
-              <span className="px-2.5 py-1 bg-rose-500/10 border border-rose-500/30 rounded-lg text-xs font-mono text-rose-300">
-                Over-Limit: <strong className="text-rose-400">{retailers.filter((r) => r.current_outstanding > r.credit_limit).length}</strong>
+              <span className={THEME_CLASSES.badgeAlert}>
+                Over-Limit: <strong className="font-mono">{retailers.filter((r) => r.current_outstanding > r.credit_limit).length}</strong>
               </span>
             </div>
           </div>
 
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto border border-border rounded-xl">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase tracking-wider font-semibold">
+                <tr className={THEME_CLASSES.tableHeadRow}>
                   <th className="py-2.5 px-4">Retailer / GT Store</th>
                   <th className="py-2.5 px-4">Beat Route</th>
                   <th className="py-2.5 px-4 text-right">Tenant Credit Limit (₹)</th>
@@ -363,30 +425,30 @@ export const ReportingLayer: React.FC = () => {
                   <th className="py-2.5 px-4 text-center">Credit Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800 text-slate-200">
+              <tbody className="text-fg">
                 {retailers.map((r) => {
                   const isExceeded = r.current_outstanding > r.credit_limit;
 
                   return (
-                    <tr key={r.id} className="hover:bg-slate-800/40">
-                      <td className="py-2.5 px-4 font-semibold text-white">
+                    <tr key={r.id} className={THEME_CLASSES.tableRow}>
+                      <td className="py-2.5 px-4 font-semibold text-fg-emphasized">
                         {r.name}
-                        <div className="text-[10px] text-slate-500 font-mono">{r.code}</div>
+                        <div className="text-[10px] text-fg-subtle font-mono font-normal">{r.code}</div>
                       </td>
-                      <td className="py-2.5 px-4 text-slate-300">{r.beat_name}</td>
-                      <td className="py-2.5 px-4 text-right font-mono text-slate-300">
+                      <td className="py-2.5 px-4 text-fg-muted">{r.beat_name}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-fg-muted">
                         ₹{r.credit_limit.toLocaleString('en-IN')}
                       </td>
-                      <td className={`py-2.5 px-4 text-right font-mono font-bold ${isExceeded ? 'text-rose-400' : 'text-emerald-400'}`}>
+                      <td className={`py-2.5 px-4 text-right font-mono tabular-nums font-bold ${isExceeded ? 'text-destructive-fg' : 'text-success-fg'}`}>
                         ₹{r.current_outstanding.toLocaleString('en-IN')}
                       </td>
                       <td className="py-2.5 px-4 text-center">
                         {isExceeded ? (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 inline-flex items-center gap-1">
+                          <span className={THEME_CLASSES.badgeAlert}>
                             <AlertTriangle size={10} /> Credit Limit Exceeded
                           </span>
                         ) : (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                          <span className={THEME_CLASSES.badgeSuccess}>
                             Normal Credit
                           </span>
                         )}
@@ -396,17 +458,17 @@ export const ReportingLayer: React.FC = () => {
                 })}
               </tbody>
               <tfoot>
-                <tr className="bg-slate-950 border-t-2 border-slate-800 font-bold text-xs">
-                  <td colSpan={2} className="py-3 px-4 text-white">
+                <tr className="bg-muted border-t-2 border-border font-bold text-xs">
+                  <td colSpan={2} className="py-3 px-4 text-fg-emphasized">
                     Total Enterprise Retail Receivables ({retailers.length} Outlets)
                   </td>
-                  <td className="py-3 px-4 text-right font-mono text-slate-300">
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-fg">
                     ₹{retailers.reduce((s, r) => s + (r.credit_limit || 0), 0).toLocaleString('en-IN')}
                   </td>
-                  <td className="py-3 px-4 text-right font-mono text-rose-400 text-sm">
+                  <td className="py-3 px-4 text-right font-mono tabular-nums text-destructive-fg text-sm">
                     ₹{totalOutstandingValue.toLocaleString('en-IN')}
                   </td>
-                  <td className="py-3 px-4 text-center text-slate-400 font-normal">
+                  <td className="py-3 px-4 text-center text-fg-muted font-normal">
                     Synced with Ledger
                   </td>
                 </tr>
@@ -495,14 +557,14 @@ export const ReportingLayer: React.FC = () => {
         };
 
         return (
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className={`${THEME_CLASSES.card} p-5 space-y-4`}>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Truck size={16} className="text-indigo-400" />
+                <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                  <Truck size={16} className="text-info-fg" />
                   Daily Dispatch Batch History &amp; Fulfillment Audit
                 </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
+                <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
                   Chronological audit of D+1 daily dispatch batches across Dispatch Points, Principal Companies, and Dispatched vs Queued states.
                 </p>
               </div>
@@ -510,39 +572,39 @@ export const ReportingLayer: React.FC = () => {
                 type="button"
                 onClick={handleExportBatchHistoryCsv}
                 disabled={filteredBatches.length === 0}
-                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-xs flex items-center gap-1.5"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 <Download size={14} /> Export Batch History CSV
               </button>
             </div>
 
             {/* Filters Bar */}
-            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl flex flex-wrap items-center gap-3 text-xs">
+            <div className="p-3 bg-muted border border-border rounded-xl flex flex-wrap items-center gap-3 text-xs">
               <div className="flex items-center gap-1.5">
-                <Calendar size={13} className="text-indigo-400" />
-                <span className="text-slate-400">From:</span>
+                <Calendar size={13} className="text-info-fg" />
+                <span className="text-fg-muted">From:</span>
                 <input
                   type="date"
                   value={batchFromDate}
                   onChange={(e) => setBatchFromDate(e.target.value)}
-                  className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono"
+                  className={`${THEME_CLASSES.input} font-mono`}
                 />
               </div>
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-400">To:</span>
+                <span className="text-fg-muted">To:</span>
                 <input
                   type="date"
                   value={batchToDate}
                   onChange={(e) => setBatchToDate(e.target.value)}
-                  className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono"
+                  className={`${THEME_CLASSES.input} font-mono`}
                 />
               </div>
               <div className="flex items-center gap-1.5">
-                <Warehouse size={13} className="text-cyan-400" />
+                <Warehouse size={13} className="text-brand-fg" />
                 <select
                   value={batchDpFilter}
                   onChange={(e) => setBatchDpFilter(e.target.value)}
-                  className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white"
+                  className={THEME_CLASSES.select}
                 >
                   <option value="ALL">All Dispatch Points</option>
                   {dispatchPoints.map((dp) => (
@@ -550,15 +612,15 @@ export const ReportingLayer: React.FC = () => {
                       {dp.name} ({dp.code})
                     </option>
                   ))}
-                  <option value={UNMAPPED_DISPATCH_POINT_ID}>⚠ Unmapped Dispatch Point</option>
+                  <option value={UNMAPPED_DISPATCH_POINT_ID}>Unmapped Dispatch Point</option>
                 </select>
               </div>
               <div className="flex items-center gap-1.5">
-                <Building size={13} className="text-purple-400" />
+                <Building size={13} className="text-info-fg" />
                 <select
                   value={batchCompanyFilter}
                   onChange={(e) => setBatchCompanyFilter(e.target.value)}
-                  className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white"
+                  className={THEME_CLASSES.select}
                 >
                   <option value="ALL">All Principal Companies</option>
                   {companies.map((c) => (
@@ -571,7 +633,7 @@ export const ReportingLayer: React.FC = () => {
               <select
                 value={batchStatusFilter}
                 onChange={(e) => setBatchStatusFilter(e.target.value as any)}
-                className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white"
+                className={THEME_CLASSES.select}
               >
                 <option value="ALL">All Batch Statuses</option>
                 <option value="QUEUED">Queued (Un-dispatched)</option>
@@ -588,7 +650,7 @@ export const ReportingLayer: React.FC = () => {
                     setBatchCompanyFilter('ALL');
                     setBatchStatusFilter('ALL');
                   }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold"
+                  className={THEME_CLASSES.buttonSecondary}
                 >
                   Reset Filters
                 </button>
@@ -597,160 +659,154 @@ export const ReportingLayer: React.FC = () => {
 
             {/* Summary Metrics */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
-              <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
-                <div className="text-[10px] text-slate-400 font-sans">Filtered Batches</div>
-                <div className="text-lg font-bold text-white mt-0.5">{filteredBatches.length}</div>
+              <div className="p-3 bg-muted border border-border rounded-xl">
+                <div className="text-[10px] text-fg-muted font-sans">Filtered Batches</div>
+                <div className="text-lg font-bold text-fg-emphasized tabular-nums mt-0.5">{filteredBatches.length}</div>
               </div>
-              <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
-                <div className="text-[10px] text-slate-400 font-sans">Dispatched / Total Orders</div>
-                <div className="text-lg font-bold text-emerald-400 mt-0.5">
+              <div className="p-3 bg-muted border border-border rounded-xl">
+                <div className="text-[10px] text-fg-muted font-sans">Dispatched / Total Orders</div>
+                <div className="text-lg font-bold text-success-fg tabular-nums mt-0.5">
                   {totalDispatched} / {totalBatchOrders}
                 </div>
               </div>
-              <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
-                <div className="text-[10px] text-slate-400 font-sans">Pending Un-dispatched</div>
-                <div className="text-lg font-bold text-amber-300 mt-0.5">{totalPending}</div>
+              <div className="p-3 bg-muted border border-border rounded-xl">
+                <div className="text-[10px] text-fg-muted font-sans">Pending Un-dispatched</div>
+                <div className="text-lg font-bold text-warning-fg tabular-nums mt-0.5">{totalPending}</div>
               </div>
-              <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
-                <div className="text-[10px] text-slate-400 font-sans">Total Batch Value</div>
-                <div className="text-lg font-bold text-indigo-300 mt-0.5">
+              <div className="p-3 bg-muted border border-border rounded-xl">
+                <div className="text-[10px] text-fg-muted font-sans">Total Batch Value</div>
+                <div className="text-lg font-bold text-info-fg tabular-nums mt-0.5">
                   ₹{totalBatchValue.toLocaleString('en-IN')}
                 </div>
               </div>
             </div>
 
             {/* Batch Table */}
-            <div className="overflow-x-auto border border-slate-800 rounded-xl">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase text-[10px] font-semibold">
-                    <th className="py-2.5 px-3">Dispatch Date</th>
-                    <th className="py-2.5 px-3">Dispatch Point</th>
-                    <th className="py-2.5 px-3">Companies</th>
-                    <th className="py-2.5 px-3 text-right">Orders</th>
-                    <th className="py-2.5 px-3 text-right">Dispatched</th>
-                    <th className="py-2.5 px-3 text-right">Units</th>
-                    <th className="py-2.5 px-3 text-right">Value (₹)</th>
-                    <th className="py-2.5 px-3 text-center">Status</th>
-                    <th className="py-2.5 px-3 text-right">Details</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70 text-slate-200">
-                  {filteredBatches.length === 0 ? (
-                    <tr>
-                      <td colSpan={9} className="py-8 text-center text-slate-500">
-                        No dispatch batches match the current filters.
-                      </td>
+            <div className={THEME_CLASSES.tableWrapper}>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className={THEME_CLASSES.tableHeadRow}>
+                      <th className="py-2.5 px-3">Dispatch Date</th>
+                      <th className="py-2.5 px-3">Dispatch Point</th>
+                      <th className="py-2.5 px-3">Companies</th>
+                      <th className="py-2.5 px-3 text-right">Orders</th>
+                      <th className="py-2.5 px-3 text-right">Dispatched</th>
+                      <th className="py-2.5 px-3 text-right">Units</th>
+                      <th className="py-2.5 px-3 text-right">Value (₹)</th>
+                      <th className="py-2.5 px-3 text-center">Status</th>
+                      <th className="py-2.5 px-3 text-right">Details</th>
                     </tr>
-                  ) : (
-                    filteredBatches.map((batch) => {
-                      const rowKey = `${batch.dispatchDate}__${batch.dispatchPointId}`;
-                      const isExpanded = expandedBatchKey === rowKey;
-                      return (
-                        <React.Fragment key={rowKey}>
-                          <tr className="hover:bg-slate-800/40">
-                            <td className="py-2.5 px-3 font-mono font-bold text-indigo-300">
-                              {batch.dispatchDate}
-                              <div className="text-[10px] text-slate-500 font-normal">{batch.batchId}</div>
-                            </td>
-                            <td className="py-2.5 px-3 font-semibold text-white">
-                              {batch.dispatchPointId === UNMAPPED_DISPATCH_POINT_ID ? (
-                                <span className="px-2 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-500/40 text-[11px] font-bold">
-                                  {batch.dispatchPointName}
+                  </thead>
+                  <tbody className="text-fg">
+                    {filteredBatches.length === 0 ? (
+                      <tr>
+                        <td colSpan={9} className="py-8 text-center text-fg-subtle">
+                          No dispatch batches match the current filters.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredBatches.map((batch) => {
+                        const rowKey = `${batch.dispatchDate}__${batch.dispatchPointId}`;
+                        const isExpanded = expandedBatchKey === rowKey;
+                        return (
+                          <React.Fragment key={rowKey}>
+                            <tr className={THEME_CLASSES.tableRow}>
+                              <td className="py-2.5 px-3 font-mono font-bold text-info-fg">
+                                {batch.dispatchDate}
+                                <div className="text-[10px] text-fg-subtle font-normal">{batch.batchId}</div>
+                              </td>
+                              <td className="py-2.5 px-3 font-semibold text-fg-emphasized">
+                                {batch.dispatchPointId === UNMAPPED_DISPATCH_POINT_ID ? (
+                                  <span className={THEME_CLASSES.badgePending}>
+                                    {batch.dispatchPointName}
+                                  </span>
+                                ) : (
+                                  <>
+                                    {batch.dispatchPointName}{' '}
+                                    <span className="font-mono text-[10px] text-brand-fg">({batch.dispatchPointCode})</span>
+                                  </>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-fg-muted max-w-xs truncate">
+                                {batch.companyNames.length > 0 ? batch.companyNames.join(', ') : '—'}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold">{batch.totalOrders}</td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                                <span className="text-success-fg font-bold">{batch.dispatchedCount}</span>
+                                {batch.pendingCount > 0 && (
+                                  <span className="text-warning-fg"> ({batch.pendingCount} pend)</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums">{batch.totalUnits.toLocaleString()}</td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-success-fg">
+                                ₹{batch.totalValue.toLocaleString('en-IN')}
+                              </td>
+                              <td className="py-2.5 px-3 text-center">
+                                <span className={getStatusBadgeClasses(batch.status)}>
+                                  {batch.status === 'FINALIZED' && <CheckCircle2 size={10} />}
+                                  {batch.status === 'QUEUED' && <Clock size={10} />}
+                                  {batch.status}
                                 </span>
-                              ) : (
-                                <>
-                                  {batch.dispatchPointName}{' '}
-                                  <span className="font-mono text-[10px] text-cyan-400">({batch.dispatchPointCode})</span>
-                                </>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 text-slate-300 max-w-xs truncate">
-                              {batch.companyNames.length > 0 ? batch.companyNames.join(', ') : '—'}
-                            </td>
-                            <td className="py-2.5 px-3 text-right font-mono font-bold">{batch.totalOrders}</td>
-                            <td className="py-2.5 px-3 text-right font-mono">
-                              <span className="text-emerald-400 font-bold">{batch.dispatchedCount}</span>
-                              {batch.pendingCount > 0 && (
-                                <span className="text-amber-300"> ({batch.pendingCount} pend)</span>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 text-right font-mono">{batch.totalUnits.toLocaleString()}</td>
-                            <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-400">
-                              ₹{batch.totalValue.toLocaleString('en-IN')}
-                            </td>
-                            <td className="py-2.5 px-3 text-center">
-                              {batch.status === 'FINALIZED' ? (
-                                <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold inline-flex items-center gap-1">
-                                  <CheckCircle2 size={10} /> FINALIZED
-                                </span>
-                              ) : batch.status === 'PARTIAL' ? (
-                                <span className="px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold">
-                                  PARTIAL
-                                </span>
-                              ) : (
-                                <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold inline-flex items-center gap-1">
-                                  <Clock size={10} /> QUEUED
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => setExpandedBatchKey(isExpanded ? null : rowKey)}
-                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-[11px] inline-flex items-center gap-1"
-                              >
-                                {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                                {isExpanded ? 'Hide' : 'Orders'}
-                              </button>
-                            </td>
-                          </tr>
-                          {isExpanded && (
-                            <tr className="bg-slate-950/80">
-                              <td colSpan={9} className="p-3">
-                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-                                  {batch.orders.map((ord) => (
-                                    <div
-                                      key={ord.id}
-                                      className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
-                                    >
-                                      <div>
-                                        <div className="font-mono font-bold text-indigo-300 flex items-center gap-1.5">
-                                          {ord.order_number}
-                                          <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 text-[9px]">
-                                            {ord.fulfillment_source === 'DEPOT_STOCK' ? 'DEPOT' : 'PO'}
-                                          </span>
-                                        </div>
-                                        <div className="text-slate-200 font-semibold">{ord.retailer_name_raw}</div>
-                                        <div className="text-[10px] text-slate-400 font-mono">
-                                          Batch Date: {getOrderEffectiveDispatchDate(ord)}
-                                          {ord.dispatched_at ? ` • Dispatched: ${ord.dispatched_at.split('T')[0]}` : ''}
-                                        </div>
-                                      </div>
-                                      <div className="text-right font-mono">
-                                        <div className="font-bold text-emerald-400">
-                                          ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
-                                        </div>
-                                        <span
-                                          className={`text-[9px] font-bold ${
-                                            isOrderAlreadyDispatched(ord) ? 'text-emerald-400' : 'text-amber-300'
-                                          }`}
-                                        >
-                                          {ord.status}
-                                        </span>
-                                      </div>
-                                    </div>
-                                  ))}
-                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedBatchKey(isExpanded ? null : rowKey)}
+                                  className={THEME_CLASSES.buttonSecondary}
+                                >
+                                  {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                                  {isExpanded ? 'Hide' : 'Orders'}
+                                </button>
                               </td>
                             </tr>
-                          )}
-                        </React.Fragment>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
+                            {isExpanded && (
+                              <tr className="bg-muted/70">
+                                <td colSpan={9} className="p-3">
+                                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                                    {batch.orders.map((ord) => (
+                                      <div
+                                        key={ord.id}
+                                        className="p-2.5 rounded-lg bg-surface border border-border flex items-center justify-between gap-2 text-[11px]"
+                                      >
+                                        <div>
+                                          <div className="font-mono font-bold text-info-fg flex items-center gap-1.5">
+                                            {ord.order_number}
+                                            <span className={THEME_CLASSES.badgeNeutral}>
+                                              {ord.fulfillment_source === 'DEPOT_STOCK' ? 'DEPOT' : 'PO'}
+                                            </span>
+                                          </div>
+                                          <div className="text-fg-emphasized font-semibold">{ord.retailer_name_raw}</div>
+                                          <div className="text-[10px] text-fg-muted font-mono">
+                                            Batch Date: {getOrderEffectiveDispatchDate(ord)}
+                                            {ord.dispatched_at ? ` • Dispatched: ${ord.dispatched_at.split('T')[0]}` : ''}
+                                          </div>
+                                        </div>
+                                        <div className="text-right font-mono tabular-nums">
+                                          <div className="font-bold text-success-fg">
+                                            ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
+                                          </div>
+                                          <span
+                                            className={`text-[10px] font-bold ${
+                                              isOrderAlreadyDispatched(ord) ? 'text-success-fg' : 'text-warning-fg'
+                                            }`}
+                                          >
+                                            {ord.status}
+                                          </span>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         );

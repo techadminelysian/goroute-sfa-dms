@@ -95,12 +95,70 @@ export function computeNextDayDispatchAssignment(
  * or un-dispatched INVOICED orders) can enter a Dispatch Sheet.
  * Never returns true for PENDING_VERIFICATION or unconfirmed VERIFIED orders.
  */
+export const ORDER_FORWARD_STATUS_RANK: Record<string, number> = {
+  FLAGGED: 0,
+  PENDING_VERIFICATION: 1,
+  PUNCHED: 1,
+  CLEARED: 1,
+  VERIFIED: 5,
+  VERIFIED_BY_BILLING: 5,
+  APPROVED: 6,
+  PO_GENERATED: 7,
+  CONFIRMED: 10,
+  PUNCHED_TO_PRINCIPAL: 10,
+  PRINCIPAL_DISPATCHED: 10,
+  DISPATCHED: 11,
+  DELIVERED: 12,
+  INVOICED: 13,
+  VERIFIED_AND_INVOICED: 13,
+  CANCELLED: 99,
+};
+
+export function getOrderForwardStatusRank(status?: string | null): number {
+  const key = String(status || '').trim().toUpperCase();
+  return ORDER_FORWARD_STATUS_RANK[key] ?? 0;
+}
+
+export function formatAlreadyDeliveredConflictMessage(
+  liveOrder?: Partial<Pick<Order, 'status' | 'delivery_proof_ref' | 'delivery_notes' | 'delivered_by'>> | null
+): string {
+  if (!liveOrder) {
+    return 'Order has already moved past this stage.';
+  }
+  const proof = String(liveOrder.delivery_proof_ref || '').toUpperCase();
+  const notes = String(liveOrder.delivery_notes || '');
+  const actor = String(liveOrder.delivered_by || '');
+  if (
+    liveOrder.status === 'DELIVERED' &&
+    (proof.startsWith('MOB-') ||
+      notes.toLowerCase().includes('dispatcher mobile app') ||
+      actor.toLowerCase().includes('dispatcher'))
+  ) {
+    return 'Order already marked Delivered via Dispatcher App';
+  }
+  if (
+    liveOrder.status === 'DELIVERED' &&
+    (proof.startsWith('SHEET-') || notes.toLowerCase().includes('offline dispatch sheet'))
+  ) {
+    return 'Order already marked Delivered via Offline Dispatch Sheet';
+  }
+  if (liveOrder.status === 'INVOICED' || liveOrder.status === 'VERIFIED_AND_INVOICED') {
+    return 'Order is already Invoiced and closed.';
+  }
+  if (liveOrder.status === 'DELIVERED') {
+    return 'Order already marked Delivered.';
+  }
+  return `Order is already in ${liveOrder.status} status.`;
+}
+
 export function isOrderStageEligibleForDispatchQueue(order: Order): boolean {
   if (!order) return false;
   if (
     order.status === 'CANCELLED' ||
     order.status === 'DISPATCHED' ||
     order.status === 'DELIVERED' ||
+    order.status === 'INVOICED' ||
+    order.status === 'VERIFIED_AND_INVOICED' ||
     Boolean(order.dispatched_at)
   ) {
     return false;
@@ -109,19 +167,20 @@ export function isOrderStageEligibleForDispatchQueue(order: Order): boolean {
   return (
     order.status === 'CONFIRMED' ||
     order.status === 'PUNCHED_TO_PRINCIPAL' ||
-    order.status === 'APPROVED' ||
-    order.status === 'INVOICED'
+    order.status === 'APPROVED'
   );
 }
 
 /**
- * Checks whether an order has already been dispatched or delivered.
+ * Checks whether an order has already been dispatched, delivered, or invoiced.
  */
 export function isOrderAlreadyDispatched(order: Order): boolean {
   if (!order) return false;
   return (
     order.status === 'DISPATCHED' ||
     order.status === 'DELIVERED' ||
+    order.status === 'INVOICED' ||
+    order.status === 'VERIFIED_AND_INVOICED' ||
     Boolean(order.dispatched_at)
   );
 }

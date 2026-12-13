@@ -13,12 +13,19 @@ import {
   serializeDispatchMatrixToCsv,
   resolveDispatchPointSupervisor
 } from '../../utils/dispatchRouting';
+import { resolveEffectiveOrderSourceRole } from '../../utils/caRoutingLogic';
+import { resolveDisplayUserCode } from '../../utils/userCode';
 import {
   getTodayISTDateString,
   getTomorrowISTDateString,
   partitionDispatchOrdersForDate,
   getOrderEffectiveDispatchDate
 } from '../../utils/dispatchBatching';
+import {
+  getStockLedgerEntrySignedDelta,
+  isStockAdditionEntry,
+  isStockSubtractionEntry,
+} from '../../utils/dispatcherSync';
 import {
   Warehouse,
   Truck,
@@ -72,7 +79,7 @@ export interface DemandSKUItem {
 
 export interface DemandGroup {
   groupId: string;
-  recipientType: 'COMMISSION_AGENT' | 'SUB_DISTRIBUTOR' | 'DELIVERY_EXECUTIVE' | 'INSTITUTION';
+  recipientType: 'COMMISSION_AGENT' | 'FIELD_SALES_REP' | 'SUB_DISTRIBUTOR' | 'DELIVERY_EXECUTIVE' | 'INSTITUTION';
   recipientName: string;
   recipientCode: string;
   beatRoute: string;
@@ -96,6 +103,7 @@ export const MobileDispatcherApp: React.FC = () => {
     users,
     addStockLedgerEntry,
     updateStockLedgerAck,
+    setOrderIssuedQuantities,
     updateOrderStatus,
     inwardPOStock,
     markOrdersDelivered,
@@ -151,9 +159,8 @@ export const MobileDispatcherApp: React.FC = () => {
 
   // Acknowledgment / Gate Pass Proof Modal State
   const [ackEntry, setAckEntry] = useState<StockLedgerEntry | null>(null);
-  const [ackMode, setAckMode] = useState<'SIGNATURE' | 'OTP' | 'PHOTO'>('SIGNATURE');
+  const [ackMode, setAckMode] = useState<'SIGNATURE' | 'PHOTO'>('SIGNATURE');
   const [signerName, setSignerName] = useState('');
-  const [otpValue, setOtpValue] = useState('');
   const [photoRef, setPhotoRef] = useState('');
   const [sigSvg, setSigSvg] = useState('');
 
@@ -176,11 +183,7 @@ export const MobileDispatcherApp: React.FC = () => {
 
   depotLedger.forEach((st) => {
     const curr = stockBalanceMap[st.sku_id] || 0;
-    if (st.entry_type === 'INWARD' || st.entry_type === 'RETURN') {
-      stockBalanceMap[st.sku_id] = curr + st.quantity;
-    } else if (st.entry_type === 'DISPATCH_OUT' || st.entry_type === 'ADJUSTMENT_DAMAGE') {
-      stockBalanceMap[st.sku_id] = Math.max(0, curr - st.quantity);
-    }
+    stockBalanceMap[st.sku_id] = Math.max(0, curr + getStockLedgerEntrySignedDelta(st));
   });
 
   // Pending Receiver Proofs for Outward Movements at this Depot
@@ -218,27 +221,42 @@ export const MobileDispatcherApp: React.FC = () => {
 
   beatDemandOrders.forEach((ord) => {
     let groupKey = 'GRP_GENERAL';
-    let recipientType: 'COMMISSION_AGENT' | 'SUB_DISTRIBUTOR' | 'DELIVERY_EXECUTIVE' | 'INSTITUTION' = 'DELIVERY_EXECUTIVE';
+    let recipientType: DemandGroup['recipientType'] = 'DELIVERY_EXECUTIVE';
     let recipientName = 'Delivery Executive - Route 01';
     let recipientCode = 'DEL-EXEC-01';
     let outletCount = 45;
 
-    if (ord.commission_agent_id) {
-      groupKey = `AGT_${ord.commission_agent_id}`;
+    const effectiveRole = resolveEffectiveOrderSourceRole(ord, users, []);
+    const raiserUserId = ord.created_by_user_id || ord.commission_agent_id || '';
+    const raiserUser = (users || []).find(
+      (u) => u.id === raiserUserId || u.firestore_doc_id === raiserUserId
+    );
+
+    if (effectiveRole === 'SALES_EXECUTIVE') {
+      const seId = raiserUser?.id || raiserUserId || (ord.order_raiser_name || 'SE').replace(/\s+/g, '_');
+      groupKey = `SR_${seId}`;
+      recipientType = 'FIELD_SALES_REP';
+      const seName = ord.order_raiser_name || raiserUser?.name || 'Sales Rep';
+      recipientName = `Sales Rep ${seName}`;
+      recipientCode = resolveDisplayUserCode(raiserUser, `SR-${String(seId).slice(-4).toUpperCase()}`);
+      outletCount = 36;
+    } else if (effectiveRole === 'COMMISSION_AGENT' && (ord.commission_agent_id || raiserUser)) {
+      const caId = ord.commission_agent_id || raiserUser?.id || 'CA';
+      groupKey = `AGT_${caId}`;
       recipientType = 'COMMISSION_AGENT';
-      const agentUser = (users || []).find((u) => u.id === ord.commission_agent_id);
-      const agentDisplayName = ord.commission_agent_name || agentUser?.name || 'Commission Agent Hub';
+      const agentDisplayName = ord.commission_agent_name || ord.order_raiser_name || raiserUser?.name || 'Commission Agent Hub';
       recipientName = `Agent ${agentDisplayName}`;
-      recipientCode = `AGT-${ord.commission_agent_id.slice(-4).toUpperCase()}`;
+      recipientCode = resolveDisplayUserCode(raiserUser, `CFS-${String(caId).slice(-4).toUpperCase()}`);
       outletCount = 58;
     } else if (
+      effectiveRole === 'DISTRIBUTOR' ||
       ord.retailer_name_raw.toLowerCase().includes('agency') ||
       ord.retailer_name_raw.toLowerCase().includes('distributor') ||
       ord.retailer_name_raw.toLowerCase().includes('traders')
     ) {
       groupKey = `SUBD_${ord.retailer_name_raw.replace(/\s+/g, '_')}`;
       recipientType = 'SUB_DISTRIBUTOR';
-      recipientName = `${ord.retailer_name_raw} (Sub-Distributor)`;
+      recipientName = `${ord.retailer_name_raw} (Distributor)`;
       recipientCode = 'SUB-DIST-04';
       outletCount = 64;
     } else {
@@ -332,7 +350,8 @@ export const MobileDispatcherApp: React.FC = () => {
     }
     const res = finalizeDispatchBatch(
       ids,
-      resolveDispatchPointSupervisor(currentDepot, users).supervisorName || 'Depot Dispatcher'
+      resolveDispatchPointSupervisor(currentDepot, users).supervisorName || 'Depot Dispatcher',
+      (conflictMsg) => setDispatchActionNotice(conflictMsg)
     );
     setConfirmMobileFinalize(false);
     setDispatchActionNotice(res.message);
@@ -352,7 +371,8 @@ export const MobileDispatcherApp: React.FC = () => {
     if (orderIds.length === 0) return;
     const res = finalizeDispatchBatch(
       orderIds,
-      resolveDispatchPointSupervisor(currentDepot, users).supervisorName || 'Depot Dispatcher'
+      resolveDispatchPointSupervisor(currentDepot, users).supervisorName || 'Depot Dispatcher',
+      (conflictMsg) => setDispatchActionNotice(conflictMsg)
     );
     setDispatchActionNotice(res.message);
   };
@@ -402,54 +422,101 @@ export const MobileDispatcherApp: React.FC = () => {
     if (!adjustingGroup) return;
 
     const outpassNo = `OUTPASS-2026-${Math.floor(10000 + Math.random() * 90000)}`;
+    const dispatcherName = resolveDispatchPointSupervisor(currentDepot, users).supervisorName;
+    const nowIso = new Date().toISOString();
 
-    // Create stock ledger entries for each SKU
-    Object.entries(adjustingGroup.skuSummary).forEach(([skuId, item]: [string, DemandSKUItem]) => {
-      const pushedQty = adjustedQtyMap[skuId] !== undefined ? adjustedQtyMap[skuId] : item.demandedQty;
-      const variance = pushedQty - item.demandedQty; // Negative = Shortage, Positive = Excess
-      const vReason = varianceReasonMap[skuId] || (variance < 0 ? 'Shortage Allocation' : 'Normal');
+    // Distribute group-level pushed quantities deterministically per-order so every order
+    // receives its own stk_out_ord_${order.id}_${skuId} ledger entry (preventing double deduction)
+    // and persists order.lines[i].issued_qty + final_billable_amount.
+    const perOrderIssuedBySku: Record<string, Record<string, number>> = {};
+    const perOrderOrderedBySku: Record<string, Record<string, number>> = {};
 
-      const sku = skus.find((s) => s.id === skuId);
-
-      const newEntry: StockLedgerEntry = {
-        id: `stk_out_${Date.now()}_${skuId}`,
-        tenant_id: activeTenant.id,
-        dispatch_point_id: selectedDpId,
-        company_id: sku?.company_id,
-        sku_id: skuId,
-        entry_type: 'DISPATCH_OUT',
-        quantity: pushedQty,
-        expected_quantity: item.demandedQty,
-        variance_quantity: variance,
-        variance_reason: vReason,
-        reference_doc_type: 'GATE_PASS',
-        reference_doc_id: outpassNo,
-        vehicle_number: allocationVehicleNo,
-        recipient_type: adjustingGroup.recipientType,
-        recipient_id: adjustingGroup.groupId,
-        recipient_name: adjustingGroup.recipientName,
-        linked_order_id: adjustingGroup.orders.length === 1 ? adjustingGroup.orders[0].id : undefined,
-        timestamp: new Date().toISOString(),
-        performed_by_user_id: 'usr_dispatcher',
-        dispatcher_name: resolveDispatchPointSupervisor(currentDepot, users).supervisorName,
-        notes: `${allocationNotes} | Gate Pass: ${outpassNo}`,
-        ack_status: 'PENDING',
-        ack_type: 'DIGITAL_SIGNATURE'
-      };
-
-      addStockLedgerEntry(newEntry);
+    adjustingGroup.orders.forEach((ord) => {
+      perOrderIssuedBySku[ord.id] = {};
+      perOrderOrderedBySku[ord.id] = {};
+      (ord.lines || [])
+        .filter((line) => doesOrderLineBelongToDispatchPoint(line, ord, selectedDpId, companies, skus))
+        .forEach((line) => {
+          const lineQty = line.verified_quantity != null ? Number(line.verified_quantity) : Number(line.quantity) || 0;
+          perOrderOrderedBySku[ord.id][line.sku_id] =
+            (perOrderOrderedBySku[ord.id][line.sku_id] || 0) + lineQty;
+        });
     });
 
-    // Update status of all linked orders in this group to DISPATCHED (stockLedger already adjusted above)
-    adjustingGroup.orders.forEach((ord) => {
-      updateOrderStatus(ord.id, 'DISPATCHED', {
-        skipAutoStockDeduction: true,
-        preserveInvoicedStatus: true,
+    Object.entries(adjustingGroup.skuSummary).forEach(([skuId, item]: [string, DemandSKUItem]) => {
+      const pushedQty = adjustedQtyMap[skuId] !== undefined ? Math.max(0, Number(adjustedQtyMap[skuId]) || 0) : item.demandedQty;
+      const matchingOrders = adjustingGroup.orders.filter(
+        (ord) => (perOrderOrderedBySku[ord.id]?.[skuId] || 0) > 0
+      );
+      let remaining = pushedQty;
+      matchingOrders.forEach((ord, idx) => {
+        const ordDemanded = perOrderOrderedBySku[ord.id][skuId] || 0;
+        const isLast = idx === matchingOrders.length - 1;
+        const allocated = isLast ? remaining : Math.min(ordDemanded, remaining);
+        remaining = Math.max(0, remaining - allocated);
+        perOrderIssuedBySku[ord.id][skuId] = allocated;
       });
     });
 
+    const conflictMessages: string[] = [];
+
+    adjustingGroup.orders.forEach((ord) => {
+      const issuedMap = perOrderIssuedBySku[ord.id] || {};
+      const orderedMap = perOrderOrderedBySku[ord.id] || {};
+
+      Object.entries(orderedMap).forEach(([skuId, ordDemanded]) => {
+        const ordIssued = issuedMap[skuId] !== undefined ? issuedMap[skuId] : ordDemanded;
+        const variance = ordIssued - ordDemanded;
+        const vReason = varianceReasonMap[skuId] || (variance < 0 ? 'Shortage Allocation' : 'Normal');
+        const sku = skus.find((s) => s.id === skuId);
+
+        const newEntry: StockLedgerEntry = {
+          id: `stk_out_ord_${ord.id}_${skuId}`,
+          tenant_id: activeTenant.id,
+          dispatch_point_id: selectedDpId,
+          company_id: sku?.company_id,
+          sku_id: skuId,
+          entry_type: 'DISPATCH_OUT',
+          quantity: ordIssued,
+          expected_quantity: ordDemanded,
+          variance_quantity: variance,
+          variance_reason: vReason,
+          reference_doc_type: 'GATE_PASS',
+          reference_doc_id: outpassNo,
+          vehicle_number: allocationVehicleNo,
+          recipient_type: adjustingGroup.recipientType,
+          recipient_id: adjustingGroup.groupId,
+          recipient_name: adjustingGroup.recipientName,
+          linked_order_id: ord.id,
+          timestamp: nowIso,
+          performed_by_user_id: 'usr_dispatcher',
+          dispatcher_name: dispatcherName,
+          notes: `${allocationNotes} | Order #${ord.order_number} | Gate Pass: ${outpassNo}`,
+          ack_status: 'PENDING',
+          ack_type: 'DIGITAL_SIGNATURE',
+        };
+
+        addStockLedgerEntry(newEntry);
+      });
+
+      if (Object.keys(issuedMap).length > 0) {
+        setOrderIssuedQuantities(ord.id, issuedMap);
+      }
+
+      const statusRes = updateOrderStatus(ord.id, 'DISPATCHED', {
+        skipAutoStockDeduction: true,
+        preserveInvoicedStatus: true,
+        onConflict: (msg) => setDispatchActionNotice(msg),
+      });
+      if (statusRes?.conflict && statusRes.message) {
+        conflictMessages.push(statusRes.message);
+      }
+    });
+
     setDispatchActionNotice(
-      `Outward Stock Gate Pass ${outpassNo} issued for ${adjustingGroup.recipientName} (Vehicle ${allocationVehicleNo}). Handover proof queued.`
+      conflictMessages.length > 0
+        ? conflictMessages[0]
+        : `Outward Stock Gate Pass ${outpassNo} issued for ${adjustingGroup.recipientName} (Vehicle ${allocationVehicleNo}). Handover proof queued.`
     );
 
     setAdjustingGroup(null);
@@ -459,20 +526,23 @@ export const MobileDispatcherApp: React.FC = () => {
   // Direct Institutional Order Dispatch Handler
   const handleDispatchInstitutionalOrder = (order: Order) => {
     const outpassNo = `OUTPASS-INST-${Math.floor(1000 + Math.random() * 9000)}`;
+    const issuedBySku: Record<string, number> = {};
 
     (order.lines || [])
       .filter((line) => doesOrderLineBelongToDispatchPoint(line, order, selectedDpId, companies, skus))
       .forEach((line) => {
       const sku = skus.find((s) => s.id === line.sku_id);
+      const qty = line.verified_quantity != null ? Number(line.verified_quantity) : Number(line.quantity) || 0;
+      issuedBySku[line.sku_id] = (issuedBySku[line.sku_id] || 0) + qty;
       const newEntry: StockLedgerEntry = {
-        id: `stk_out_inst_${Date.now()}_${line.id}`,
+        id: `stk_out_ord_${order.id}_${line.sku_id}`,
         tenant_id: activeTenant.id,
         dispatch_point_id: selectedDpId,
         company_id: sku?.company_id || line.company_id || order.company_id,
         sku_id: line.sku_id,
         entry_type: 'DISPATCH_OUT',
-        quantity: line.quantity,
-        expected_quantity: line.quantity,
+        quantity: qty,
+        expected_quantity: qty,
         variance_quantity: 0,
         reference_doc_type: 'GATE_PASS',
         reference_doc_id: outpassNo,
@@ -492,11 +562,20 @@ export const MobileDispatcherApp: React.FC = () => {
       addStockLedgerEntry(newEntry);
     });
 
-    updateOrderStatus(order.id, 'DISPATCHED', {
+    if (Object.keys(issuedBySku).length > 0) {
+      setOrderIssuedQuantities(order.id, issuedBySku);
+    }
+
+    const statusRes = updateOrderStatus(order.id, 'DISPATCHED', {
       skipAutoStockDeduction: true,
       preserveInvoicedStatus: true,
+      onConflict: (msg) => setDispatchActionNotice(msg),
     });
-    setDispatchActionNotice(`Direct Institutional Order #${order.order_number} dispatched (${outpassNo}).`);
+    setDispatchActionNotice(
+      statusRes?.conflict && statusRes.message
+        ? statusRes.message
+        : `Direct Institutional Order #${order.order_number} dispatched (${outpassNo}).`
+    );
     setActiveTab('PENDING_PROOFS');
   };
 
@@ -548,7 +627,7 @@ export const MobileDispatcherApp: React.FC = () => {
     updateStockLedgerAck(
       ackEntry.id,
       'RECEIVED',
-      ackMode === 'SIGNATURE' ? 'DIGITAL_SIGNATURE' : ackMode === 'OTP' ? 'OTP_PIN' : 'PAPER_PHOTO',
+      ackMode === 'SIGNATURE' ? 'DIGITAL_SIGNATURE' : 'PAPER_PHOTO',
       signerName || 'Receiver Staff',
       photoRef || 'Signed_Outpass_Gate_Slip.jpg',
       sigSvg || 'SVG_SIG_DATA'
@@ -557,7 +636,6 @@ export const MobileDispatcherApp: React.FC = () => {
     alert(`Gate Pass Handover Proof Captured!\nOutward entry ${ackEntry.reference_doc_id} confirmed RECEIVED.`);
     setAckEntry(null);
     setSignerName('');
-    setOtpValue('');
     setPhotoRef('');
     setSigSvg('');
   };
@@ -613,10 +691,17 @@ export const MobileDispatcherApp: React.FC = () => {
         </div>
 
         {/* Warehouse Location Switcher */}
-        <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-xs">
-          <span className="text-slate-400 font-medium flex items-center gap-1 text-[11px]">
-            <MapPin size={13} className="text-amber-400" /> Active Warehouse:
-          </span>
+        <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-xs gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-slate-400 font-medium flex items-center gap-1 text-[11px] shrink-0">
+              <MapPin size={13} className="text-amber-400" /> Warehouse:
+            </span>
+            {currentDepot?.is_central_warehouse && (
+              <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 shrink-0">
+                Hub
+              </span>
+            )}
+          </div>
           <select
             value={selectedDpId}
             onChange={(e) => setSelectedDpId(e.target.value)}
@@ -808,7 +893,7 @@ export const MobileDispatcherApp: React.FC = () => {
             </p>
 
             {/* Recipient Category Filter Buttons */}
-            <div className="grid grid-cols-4 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[9px] font-bold">
+            <div className="grid grid-cols-5 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[9px] font-bold">
               <button
                 type="button"
                 onClick={() => setRecipientFilter('ALL')}
@@ -825,7 +910,16 @@ export const MobileDispatcherApp: React.FC = () => {
                   recipientFilter === 'COMMISSION_AGENT' ? 'bg-blue-600 text-white' : 'text-slate-400'
                 }`}
               >
-                Agents
+                CFS
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecipientFilter('FIELD_SALES_REP')}
+                className={`py-1 rounded-lg ${
+                  recipientFilter === 'FIELD_SALES_REP' ? 'bg-blue-600 text-white' : 'text-slate-400'
+                }`}
+              >
+                Sales Rep
               </button>
               <button
                 type="button"
@@ -834,7 +928,7 @@ export const MobileDispatcherApp: React.FC = () => {
                   recipientFilter === 'SUB_DISTRIBUTOR' ? 'bg-blue-600 text-white' : 'text-slate-400'
                 }`}
               >
-                Sub-Dists
+                Dist
               </button>
               <button
                 type="button"
@@ -843,7 +937,7 @@ export const MobileDispatcherApp: React.FC = () => {
                   recipientFilter === 'DELIVERY_EXECUTIVE' ? 'bg-blue-600 text-white' : 'text-slate-400'
                 }`}
               >
-                Van Execs
+                Vans
               </button>
             </div>
 
@@ -880,6 +974,7 @@ export const MobileDispatcherApp: React.FC = () => {
                       <div>
                         <div className="font-bold text-white text-xs flex items-center gap-1.5">
                           {group.recipientType === 'COMMISSION_AGENT' && <Users size={14} className="text-amber-400" />}
+                          {group.recipientType === 'FIELD_SALES_REP' && <Users size={14} className="text-sky-400" />}
                           {group.recipientType === 'SUB_DISTRIBUTOR' && <Store size={14} className="text-blue-400" />}
                           {group.recipientType === 'DELIVERY_EXECUTIVE' && <Truck size={14} className="text-emerald-400" />}
                           {group.recipientName}
@@ -1001,6 +1096,7 @@ export const MobileDispatcherApp: React.FC = () => {
                             deliveredByName: currentUser?.name || 'Depot Dispatcher',
                             proofRef: `MOB-DEL-${selectedDispatchDate.slice(5)}`,
                             notes: `Delivered online to ${group.recipientName}`,
+                            onRemoteConflict: (msg) => setDispatchActionNotice(msg),
                           });
                           setDispatchActionNotice(res.message);
                         }}
@@ -1466,6 +1562,7 @@ export const MobileDispatcherApp: React.FC = () => {
                               deliveredByName: currentUser?.name || 'Mobile Dispatcher',
                               proofRef: `MOB-${ord.order_number.replace('#', '')}`,
                               notes: 'Confirmed delivered online via Dispatcher Mobile App',
+                              onRemoteConflict: (msg) => setDispatchActionNotice(msg),
                             });
                             setDispatchActionNotice(res.message);
                           }}
@@ -1756,7 +1853,7 @@ export const MobileDispatcherApp: React.FC = () => {
             </div>
 
             {/* Proof Mode Switcher */}
-            <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[10px] font-bold">
+            <div className="grid grid-cols-2 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[10px] font-bold">
               <button
                 type="button"
                 onClick={() => setAckMode('SIGNATURE')}
@@ -1765,15 +1862,6 @@ export const MobileDispatcherApp: React.FC = () => {
                 }`}
               >
                 Signature
-              </button>
-              <button
-                type="button"
-                onClick={() => setAckMode('OTP')}
-                className={`py-1.5 rounded-lg ${
-                  ackMode === 'OTP' ? 'bg-amber-600 text-white' : 'text-slate-400'
-                }`}
-              >
-                Secret OTP
               </button>
               <button
                 type="button"
@@ -1818,23 +1906,6 @@ export const MobileDispatcherApp: React.FC = () => {
                       'Tap to Sign Screen'
                     )}
                   </div>
-                </div>
-              )}
-
-              {ackMode === 'OTP' && (
-                <div>
-                  <label className="block text-[10px] text-slate-400 mb-1 font-semibold">
-                    Enter 4-Digit Receiver OTP
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={4}
-                    placeholder="e.g. 8812"
-                    value={otpValue}
-                    onChange={(e) => setOtpValue(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-center text-sm font-mono font-bold tracking-widest text-emerald-400"
-                    required
-                  />
                 </div>
               )}
 

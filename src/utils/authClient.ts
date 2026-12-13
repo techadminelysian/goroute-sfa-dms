@@ -5,7 +5,6 @@ const FAILED_LOGINS_KEY = 'decode_fmcg_failed_logins';
 const PASSWORD_RESETS_KEY = 'decode_fmcg_active_resets';
 
 export const MOBILE_ONLY_ROLES: ReadonlyArray<UserRole> = [
-  'DISPATCHER',
   'DISTRIBUTOR',
   'SALES_EXECUTIVE',
   'COMMISSION_AGENT',
@@ -17,6 +16,7 @@ export const WEB_PORTAL_ALLOWED_ROLES: ReadonlyArray<UserRole> = [
   'SUB_ADMIN',
   'BILLING',
   'ORDER_PUNCHER',
+  'DISPATCHER',
   'ACCOUNTANT',
 ];
 
@@ -30,7 +30,8 @@ export function isWebPortalAllowedRole(role?: UserRole | string | null): boolean
   return WEB_PORTAL_ALLOWED_ROLES.includes(role as UserRole);
 }
 
-export function getPlatformForRole(role?: UserRole | string | null): 'MOBILE' | 'WEB' {
+export function getPlatformForRole(role?: UserRole | string | null): 'MOBILE' | 'WEB' | 'BOTH' {
+  if (role === 'DISPATCHER') return 'BOTH';
   return isMobileOnlyRole(role) ? 'MOBILE' : 'WEB';
 }
 

@@ -6,6 +6,7 @@ import {
   setDoc,
   deleteDoc,
   writeBatch,
+  runTransaction,
   onSnapshot,
   Unsubscribe
 } from 'firebase/firestore';
@@ -23,14 +24,58 @@ import {
   OrderLine,
   OrderStatus,
   StockLedgerEntry,
+  ReturnableAssetLedgerEntry,
+  StockCorrectionRequest,
   Invoice,
   Claim,
   Payment,
   PartyLedgerEntry,
+  CreditNoteRequest,
+  SalesRepRemittanceEntry,
+  WorkflowNotification,
+  InwardReceipt,
+  DispatchAllocation,
+  StockTransfer,
+  CfsMarginLedgerEntry,
+  MarginPayoutRequest,
   User
 } from '../types';
 import { getPlatformForRole } from '../utils/authClient';
-import { computeUserLiveCreditProfile, PartyCreditProfile } from '../utils/creditLedger';
+import {
+  computeUserLiveCreditProfile,
+  extractPaymentNumberFromText,
+  isCreditTrackedUserRole,
+  normalizePaymentStatusValue,
+  normalizeUserCreditGate,
+  PartyCreditProfile,
+  reconcileAndDeduplicatePartyLedgerEntries,
+  resolveCanonicalPartyIdentityForLedger,
+} from '../utils/creditLedger';
+import {
+  computeCfsMarginSummary,
+  deduplicateCfsMarginLedger,
+  normalizeCfsMarginLedgerEntry,
+  normalizeCfsPayoutCycle,
+  normalizeMarginPayoutRequest,
+} from '../utils/cfsMarginLedger';
+import {
+  calculateInclusiveLineTaxBreakdown,
+  reconcileOrderAttribution,
+  resolveLineTaxRate,
+} from '../utils/caRoutingLogic';
+import { deduplicateSalesRepRemittanceLedger } from '../utils/salesRepMetrics';
+import {
+  formatAlreadyDeliveredConflictMessage,
+  getOrderForwardStatusRank,
+} from '../utils/dispatchBatching';
+import { backfillMissingUserCodes, normalizeUserCode } from '../utils/userCode';
+import { normalizeDispatchPoint } from '../utils/dispatchRouting';
+import {
+  normalizeDispatchAllocation,
+  normalizeInwardReceipt,
+  normalizeStockCorrectionRequest,
+  normalizeStockTransfer,
+} from '../utils/dispatcherSync';
 
 
 export enum OperationType {
@@ -93,10 +138,20 @@ export interface FirestoreStoreData {
   distributors: DistributorInstitution[];
   orders: Order[];
   stockLedger: StockLedgerEntry[];
+  returnableAssetLedger?: ReturnableAssetLedgerEntry[];
+  stockCorrectionRequests: StockCorrectionRequest[];
   invoices: Invoice[];
   claims: Claim[];
   payments: Payment[];
   partyLedger: PartyLedgerEntry[];
+  cfsMarginLedger: CfsMarginLedgerEntry[];
+  marginPayoutRequests: MarginPayoutRequest[];
+  creditNoteRequests: CreditNoteRequest[];
+  salesRepRemittanceLedger: SalesRepRemittanceEntry[];
+  workflowNotifications: WorkflowNotification[];
+  inwardReceipts: InwardReceipt[];
+  dispatchAllocations: DispatchAllocation[];
+  stockTransfers: StockTransfer[];
   users: User[];
 }
 
@@ -110,14 +165,239 @@ export const COLLECTIONS = {
   RETAILERS: 'retailers',
   DISTRIBUTORS: 'distributors',
   ORDERS: 'orders',
+  INWARD_RECEIPTS: 'inward_receipts',
+  DISPATCH_ALLOCATIONS: 'dispatch_allocations',
+  STOCK_TRANSFERS: 'stock_transfers',
   STOCK_LEDGER: 'stock_ledger',
+  RETURNABLE_ASSET_LEDGER: 'returnable_asset_ledger',
+  STOCK_CORRECTION_REQUESTS: 'stock_correction_requests',
   INVOICES: 'invoices',
   CLAIMS: 'claims',
   PAYMENTS: 'payments',
   PARTY_LEDGER: 'party_ledger',
+  CFS_MARGIN_LEDGER: 'cfs_margin_ledger',
+  MARGIN_PAYOUT_REQUESTS: 'margin_payout_requests',
+  CREDIT_NOTE_REQUESTS: 'credit_note_requests',
+  SALES_REP_REMITTANCE_LEDGER: 'sales_rep_remittance_ledger',
+  WORKFLOW_NOTIFICATIONS: 'workflow_notifications',
+  PAYMENT_AUDIT_LOGS: 'payment_audit_logs',
   USERS: 'users',
   METADATA: '_metadata'
 } as const;
+
+let cachedLookupUsers: User[] = [];
+let cachedLookupDistributors: DistributorInstitution[] = [];
+let cachedLookupRetailers: Retailer[] = [];
+let cachedLookupPayments: Payment[] = [];
+
+export const resolvePartyDisplayName = (
+  partyId?: string | null,
+  existingName?: string | null,
+  users: User[] = cachedLookupUsers,
+  distributors: DistributorInstitution[] = cachedLookupDistributors,
+  retailers: Retailer[] = cachedLookupRetailers
+): string => {
+  const trimmed = typeof existingName === 'string' ? existingName.trim() : '';
+  if (trimmed) return trimmed;
+  if (!partyId) return '';
+  const u = (users || []).find((x) => x.id === partyId || x.firestore_doc_id === partyId);
+  if (u?.name?.trim()) return u.name.trim();
+  const d = (distributors || []).find((x) => x.id === partyId);
+  if (d?.name?.trim()) return d.name.trim();
+  const r = (retailers || []).find((x) => x.id === partyId);
+  if (r?.name?.trim()) return r.name.trim();
+  return '';
+};
+
+export const normalizePaymentModeValue = (rawMode?: string | null): Payment['payment_mode'] => {
+  const m = String(rawMode || '').trim().toUpperCase();
+  if (m === 'NEFT' || m === 'RTGS' || m === 'NEFT_RTGS') return 'NEFT_RTGS';
+  if (m === 'CASH') return 'CASH';
+  if (m === 'CHEQUE') return 'CHEQUE';
+  return 'UPI';
+};
+
+export const normalizeFirestorePayment = (
+  docId: string,
+  raw: any,
+  users: User[] = cachedLookupUsers,
+  distributors: DistributorInstitution[] = cachedLookupDistributors,
+  retailers: Retailer[] = cachedLookupRetailers
+): Payment => {
+  const data = (raw || {}) as Payment;
+  const isRemit = data.payment_purpose === 'SALES_REP_REMITTANCE';
+  const resolvedRetailerId =
+    data.retailer_id ??
+    (isRemit
+      ? data.remitted_by_user_id || data.collector_id || data.party_id || null
+      : data.party_id ?? null);
+  const resolvedName = resolvePartyDisplayName(
+    resolvedRetailerId,
+    data.retailer_name || data.remitted_by_name,
+    users,
+    distributors,
+    retailers
+  );
+  const normalizedMode = normalizePaymentModeValue((data as any).payment_mode);
+  const amountVal = Number(data.amount) || 0;
+  const submittedAmount = Number(data.submitted_amount ?? amountVal) || 0;
+  const verifiedAmount =
+    data.verified_amount !== undefined && data.verified_amount !== null
+      ? Number(data.verified_amount)
+      : null;
+  const variance =
+    data.amount_variance !== undefined && data.amount_variance !== null
+      ? Number(data.amount_variance)
+      : verifiedAmount !== null
+        ? Math.round((verifiedAmount - submittedAmount) * 100) / 100
+        : null;
+  return {
+    ...data,
+    id: data.id || docId,
+    tenant_id: data.tenant_id || 'tenant_ms_enterprises',
+    retailer_id: resolvedRetailerId,
+    retailer_name: resolvedName,
+    collector_id: data.collector_id ?? (isRemit ? data.remitted_by_user_id || data.retailer_id || null : null),
+    matched_invoice_id: data.matched_invoice_id ?? null,
+    payment_mode: normalizedMode,
+    bank_name: normalizedMode === 'CASH' ? null : (data.bank_name ?? null),
+    reference_number: data.reference_number || data.utr_number || '',
+    linked_order_ids: Array.isArray(data.linked_order_ids) ? data.linked_order_ids : undefined,
+    amount: amountVal,
+    submitted_amount: submittedAmount,
+    verified_amount: verifiedAmount,
+    amount_variance: variance,
+    mismatch_reason: data.mismatch_reason ?? null,
+    verification_note: data.verification_note ?? null,
+    discrepancy_status: data.discrepancy_status ?? null,
+    submitted_by_user_id: data.submitted_by_user_id ?? null,
+    short_receipt_requested_by_user_id: data.short_receipt_requested_by_user_id ?? null,
+    short_receipt_requested_by_name: data.short_receipt_requested_by_name ?? null,
+    short_receipt_requested_at: data.short_receipt_requested_at ?? null,
+    verification_audit_log: Array.isArray(data.verification_audit_log) ? data.verification_audit_log : [],
+    status: normalizePaymentStatusValue((data as any).status),
+  };
+};
+
+export const normalizeFirestoreInvoice = (
+  docId: string,
+  raw: any,
+  users: User[] = cachedLookupUsers,
+  distributors: DistributorInstitution[] = cachedLookupDistributors,
+  retailers: Retailer[] = cachedLookupRetailers
+): Invoice => {
+  const data = (raw || {}) as Invoice;
+  const resolvedName = resolvePartyDisplayName(
+    data.retailer_id,
+    data.retailer_name,
+    users,
+    distributors,
+    retailers
+  );
+  return {
+    ...data,
+    id: data.id || docId,
+    tenant_id: data.tenant_id || 'tenant_ms_enterprises',
+    retailer_name: resolvedName,
+    paid_amount: Number(data.paid_amount) || 0,
+    total_amount: Number(data.total_amount) || 0,
+  };
+};
+
+export const normalizeFirestorePartyLedgerEntry = (
+  docId: string,
+  raw: any,
+  users: User[] = cachedLookupUsers,
+  distributors: DistributorInstitution[] = cachedLookupDistributors,
+  retailers: Retailer[] = cachedLookupRetailers,
+  payments: Payment[] = cachedLookupPayments
+): PartyLedgerEntry => {
+  const data = (raw || {}) as PartyLedgerEntry;
+  const resolvedId = data.id || docId;
+  const identity = resolveCanonicalPartyIdentityForLedger({
+    rawPartyId: data.party_id,
+    users,
+    distributors,
+    retailers,
+    fallbackName: data.party_name,
+    fallbackKind: data.party_kind,
+    existingUserCode: data.user_code,
+    tenantId: data.tenant_id || 'tenant_ms_enterprises',
+  });
+  const idDerivedPayId = resolvedId.startsWith('pl_pay_')
+    ? resolvedId.slice('pl_pay_'.length)
+    : docId.startsWith('pl_pay_')
+      ? docId.slice('pl_pay_'.length)
+      : null;
+  const matchedPayment =
+    (data.payment_id ? payments.find((p) => p.id === data.payment_id) : undefined) ||
+    (idDerivedPayId ? payments.find((p) => p.id === idDerivedPayId) : undefined);
+  const paymentNumber =
+    data.payment_number ||
+    matchedPayment?.payment_number ||
+    extractPaymentNumberFromText(data.notes) ||
+    null;
+
+  return {
+    ...data,
+    id: resolvedId,
+    tenant_id: data.tenant_id || 'tenant_ms_enterprises',
+    party_id: identity.partyId || data.party_id,
+    user_code: data.user_code ?? identity.userCode ?? null,
+    party_name:
+      identity.partyName ||
+      resolvePartyDisplayName(
+        data.party_id,
+        data.party_name,
+        users,
+        distributors,
+        retailers
+      ),
+    payment_id: data.payment_id ?? matchedPayment?.id ?? idDerivedPayId ?? null,
+    payment_number: paymentNumber,
+  };
+};
+
+export const normalizeFirestoreCreditNoteRequest = (
+  docId: string,
+  raw: any,
+  users: User[] = cachedLookupUsers,
+  distributors: DistributorInstitution[] = cachedLookupDistributors,
+  retailers: Retailer[] = cachedLookupRetailers
+): CreditNoteRequest => {
+  const data = (raw || {}) as CreditNoteRequest;
+  return {
+    ...data,
+    id: data.id || docId,
+    tenant_id: data.tenant_id || 'tenant_ms_enterprises',
+    party_name: resolvePartyDisplayName(
+      data.party_id,
+      data.party_name,
+      users,
+      distributors,
+      retailers
+    ),
+  };
+};
+
+export const normalizeFirestoreCompany = (docId: string, raw: any): Company => {
+  const data = (raw || {}) as Partial<Company>;
+  const rawLogo = typeof data.logo_url === 'string' ? data.logo_url.trim() : '';
+  return {
+    ...(data as Company),
+    id: data.id || docId,
+    tenant_id: data.tenant_id || 'tenant_ms_enterprises',
+    name: data.name || '',
+    code: data.code || '',
+    relationship_type: data.relationship_type || 'CF',
+    gstin: data.gstin || '',
+    contact_person: data.contact_person || '',
+    email: data.email || '',
+    phone: data.phone || '',
+    dispatch_point_id: data.dispatch_point_id || '',
+    logo_url: rawLogo ? rawLogo : null,
+  };
+};
 
 /**
  * Checks if the Firestore database is empty or has not been seeded yet.
@@ -196,7 +476,11 @@ export const seedInitialFirestoreData = async (
         label: 'Tenant Settings' 
       },
       { name: COLLECTIONS.COMPANIES, data: seedSource.companies || [], label: 'Principal Companies' },
-      { name: COLLECTIONS.DISPATCH_POINTS, data: seedSource.dispatchPoints || [], label: 'Warehouses / Depots' },
+      {
+        name: COLLECTIONS.DISPATCH_POINTS,
+        data: (seedSource.dispatchPoints || []).map((dp: any) => normalizeDispatchPoint(dp, dp?.id)),
+        label: 'Warehouses / Depots',
+      },
       { name: COLLECTIONS.SKUS, data: seedSource.skus || [], label: 'SKU Catalog' },
       { name: COLLECTIONS.BEATS, data: seedSource.beats || [], label: 'Beats & Field Routes' },
       { name: COLLECTIONS.RETAILERS, data: seedSource.retailers || [], label: 'Retail Outlets' },
@@ -310,8 +594,13 @@ export function stripUndefined<T>(value: T): T {
  * Resolves missing tenant_id, maps lines from items, and ensures consistent keys,
  * while strictly preserving the status from Firestore as-is (no CLEARED to VERIFIED conversion).
  */
-export const normalizeFirestoreOrder = (docId: string, raw: any): Order => {
-  if (!raw) {
+export const normalizeFirestoreOrder = (
+  docId: string,
+  raw: any,
+  users: User[] = [],
+  distributors: DistributorInstitution[] = []
+): Order => {
+  if (!raw || typeof raw !== 'object') {
     return {
       id: docId,
       tenant_id: 'tenant_ms_enterprises',
@@ -327,7 +616,12 @@ export const normalizeFirestoreOrder = (docId: string, raw: any): Order => {
       delivery_date: '',
       status: 'PENDING_VERIFICATION',
       total_amount: 0,
+      total_payable: 0,
       tax_amount: 0,
+      gst_amount: 0,
+      taxable_subtotal: 0,
+      gross_subtotal: 0,
+      is_tax_inclusive: true,
       lines: [],
       has_below_cost_lines: false,
     };
@@ -337,22 +631,54 @@ export const normalizeFirestoreOrder = (docId: string, raw: any): Order => {
   const orderId = raw.id || docId;
   const orderNumber = raw.order_number || docId;
 
-  let lines: OrderLine[] = [];
-  if (Array.isArray(raw.lines) && raw.lines.length > 0) {
-    lines = raw.lines;
-  } else if (Array.isArray(raw.items) && raw.items.length > 0) {
-    lines = raw.items.map((it: any, idx: number) => ({
+  const rawLines =
+    Array.isArray(raw.lines) && raw.lines.length > 0
+      ? raw.lines
+      : Array.isArray(raw.items) && raw.items.length > 0
+        ? raw.items
+        : [];
+
+  const lines: OrderLine[] = rawLines.map((it: any, idx: number) => {
+    const qty = Number(it.quantity) || 0;
+    const unitPrice = Number(it.unit_price) || 0;
+    const verifiedQty = it.verified_quantity != null ? Number(it.verified_quantity) : qty;
+    const lineTotal =
+      it.total != null && !Number.isNaN(Number(it.total))
+        ? Math.round(Math.max(0, Number(it.total)) * 100) / 100
+        : Math.round(Math.max(0, qty * unitPrice) * 100) / 100;
+    const resolvedRate = resolveLineTaxRate(it);
+    const breakdown = resolvedRate !== null ? calculateInclusiveLineTaxBreakdown(lineTotal, resolvedRate) : null;
+    const lineTax =
+      it.gst_amount != null || it.tax_amount != null
+        ? Math.round(Math.max(0, Number(it.gst_amount ?? it.tax_amount) || 0) * 100) / 100
+        : breakdown?.gstAmount;
+    const lineTaxable =
+      it.taxable_subtotal != null && !Number.isNaN(Number(it.taxable_subtotal))
+        ? Math.round(Math.max(0, Number(it.taxable_subtotal)) * 100) / 100
+        : lineTax !== undefined
+          ? Math.round(Math.max(0, lineTotal - lineTax) * 100) / 100
+          : breakdown?.taxableSubtotal;
+
+    const orderedQty = it.ordered_qty != null ? Number(it.ordered_qty) : qty;
+    const rawIssued = it.issued_qty ?? it.issued_quantity;
+    const issuedQty = rawIssued != null && !Number.isNaN(Number(rawIssued)) ? Math.max(0, Number(rawIssued)) : null;
+
+    return stripUndefined({
+      ...it,
       id: it.id || `line_${orderId}_${it.sku_id || idx}`,
       tenant_id: it.tenant_id || tenantId,
       order_id: it.order_id || orderId,
       sku_id: it.sku_id || '',
       sku_name: it.sku_name || '',
-      quantity: Number(it.quantity) || 0,
-      verified_quantity: it.verified_quantity != null ? Number(it.verified_quantity) : Number(it.quantity) || 0,
+      quantity: qty,
+      ordered_qty: orderedQty,
+      verified_quantity: verifiedQty,
+      issued_qty: issuedQty,
+      issued_quantity: issuedQty,
       is_amended: Boolean(it.is_amended),
-      unit_price: Number(it.unit_price) || 0,
+      unit_price: unitPrice,
       landing_price: Number(it.landing_price) || 0,
-      total: Number(it.total) != null ? Number(it.total) : (Number(it.quantity) || 0) * (Number(it.unit_price) || 0),
+      total: lineTotal,
       discount_percentage: Number(it.discount_percentage) || 0,
       discount_amount: Number(it.discount_amount) || 0,
       principal_discount_slab: it.principal_discount_slab || undefined,
@@ -360,8 +686,14 @@ export const normalizeFirestoreOrder = (docId: string, raw: any): Order => {
       expected_claim_total: Number(it.expected_claim_total) || 0,
       company_id: it.company_id || raw.company_id || undefined,
       company_name: it.company_name || undefined,
-    }));
-  }
+      tax_rate: resolvedRate ?? undefined,
+      gst_percent: it.gst_percent != null && !Number.isNaN(Number(it.gst_percent)) ? Number(it.gst_percent) : (resolvedRate ?? undefined),
+      tax_amount: lineTax,
+      gst_amount: it.gst_amount != null && !Number.isNaN(Number(it.gst_amount)) ? Number(it.gst_amount) : lineTax,
+      taxable_subtotal: lineTaxable,
+      is_tax_inclusive: it.is_tax_inclusive !== undefined ? Boolean(it.is_tax_inclusive) : true,
+    });
+  });
 
   // Status normalization: Every incoming order that has not been explicitly verified by a BE must enter PENDING_VERIFICATION
   const postVerificationStatuses: OrderStatus[] = [
@@ -375,6 +707,7 @@ export const normalizeFirestoreOrder = (docId: string, raw: any): Order => {
     'DISPATCHED',
     'DELIVERED',
     'INVOICED',
+    'VERIFIED_AND_INVOICED',
   ];
   const rawStatus = String(raw.status || '') as OrderStatus;
   let resolvedStatus: OrderStatus = 'PENDING_VERIFICATION';
@@ -391,7 +724,31 @@ export const normalizeFirestoreOrder = (docId: string, raw: any): Order => {
     resolvedStatus = 'PENDING_VERIFICATION';
   }
 
-  return stripUndefined({
+  const linesSum = Math.round(lines.reduce((s, l) => s + (Number(l.total) || 0), 0) * 100) / 100;
+  const rawTotal =
+    raw.total_amount != null && !Number.isNaN(Number(raw.total_amount))
+      ? Number(raw.total_amount)
+      : raw.total_payable != null && !Number.isNaN(Number(raw.total_payable))
+        ? Number(raw.total_payable)
+        : linesSum;
+  const resolvedTotal = Math.round(Math.max(0, rawTotal || linesSum) * 100) / 100;
+  const linesTaxSum = lines.reduce((s, l) => s + (Number(l.gst_amount ?? l.tax_amount) || 0), 0);
+  const rawTaxVal =
+    raw.gst_amount != null && !Number.isNaN(Number(raw.gst_amount))
+      ? Number(raw.gst_amount)
+      : raw.tax_amount != null && !Number.isNaN(Number(raw.tax_amount))
+        ? Number(raw.tax_amount)
+        : linesTaxSum;
+  const resolvedTaxAmount = Math.round(Math.min(resolvedTotal, Math.max(0, rawTaxVal)) * 100) / 100;
+  const rawTaxableVal =
+    raw.taxable_subtotal != null && !Number.isNaN(Number(raw.taxable_subtotal))
+      ? Number(raw.taxable_subtotal)
+      : raw.gross_subtotal != null && !Number.isNaN(Number(raw.gross_subtotal))
+        ? Number(raw.gross_subtotal)
+        : resolvedTotal - resolvedTaxAmount;
+  const resolvedTaxableSubtotal = Math.round(Math.max(0, rawTaxableVal) * 100) / 100;
+
+  const baseOrder = stripUndefined({
     ...raw,
     id: orderId,
     tenant_id: tenantId,
@@ -404,17 +761,39 @@ export const normalizeFirestoreOrder = (docId: string, raw: any): Order => {
     beat_id: raw.beat_id || undefined,
     beat_name: raw.beat_name || '',
     dispatch_point_id: raw.dispatch_point_id || '',
+    dispatch_point_name: raw.dispatch_point_name || null,
     billing_executive_id: raw.billing_executive_id || null,
-    created_by_user_id: raw.created_by_user_id || '',
+    created_by_user_id: raw.created_by_user_id || raw.user_id || '',
     commission_agent_id: raw.commission_agent_id || null,
     commission_agent_name: raw.commission_agent_name || undefined,
     order_date: raw.order_date || new Date().toISOString(),
     delivery_date: raw.delivery_date || '',
     status: resolvedStatus,
-    total_amount: Number(raw.total_amount) || lines.reduce((s, l) => s + (Number(l.total) || 0), 0),
-    original_total_amount: Number(raw.original_total_amount) || Number(raw.total_amount) || 0,
-    tax_amount: Number(raw.tax_amount) || 0,
+    total_amount: resolvedTotal,
+    total_payable:
+      raw.total_payable != null && !Number.isNaN(Number(raw.total_payable))
+        ? Math.round(Math.max(0, Number(raw.total_payable)) * 100) / 100
+        : resolvedTotal,
+    original_total_amount: Number(raw.original_total_amount) || resolvedTotal,
+    final_billable_amount:
+      raw.final_billable_amount != null && !Number.isNaN(Number(raw.final_billable_amount))
+        ? Math.round(Math.max(0, Number(raw.final_billable_amount)) * 100) / 100
+        : undefined,
+    tax_amount: resolvedTaxAmount,
+    gst_amount:
+      raw.gst_amount != null && !Number.isNaN(Number(raw.gst_amount))
+        ? Math.round(Math.max(0, Number(raw.gst_amount)) * 100) / 100
+        : resolvedTaxAmount,
+    taxable_subtotal: resolvedTaxableSubtotal,
+    gross_subtotal:
+      raw.gross_subtotal != null && !Number.isNaN(Number(raw.gross_subtotal))
+        ? Math.round(Math.max(0, Number(raw.gross_subtotal)) * 100) / 100
+        : resolvedTaxableSubtotal,
+    is_tax_inclusive: raw.is_tax_inclusive !== undefined ? Boolean(raw.is_tax_inclusive) : true,
     lines,
+    original_items: Array.isArray(raw.original_items) ? raw.original_items : undefined,
+    be_amended_items: Array.isArray(raw.be_amended_items) ? raw.be_amended_items : undefined,
+    invoice_id: raw.invoice_id || null,
     has_below_cost_lines: Boolean(raw.has_below_cost_lines),
     credit_limit_exceeded: Boolean(raw.credit_limit_exceeded),
     exposure_variance: Number(raw.exposure_variance) || 0,
@@ -431,12 +810,20 @@ export const normalizeFirestoreOrder = (docId: string, raw: any): Order => {
     parent_order_id: raw.parent_order_id || null,
     split_sequence: raw.split_sequence != null ? Number(raw.split_sequence) : undefined,
     dispatched_at: raw.dispatched_at || null,
+    picked_up_at: raw.picked_up_at || null,
+    picked_up_by_user_id: raw.picked_up_by_user_id || null,
+    delivered_at: raw.delivered_at || null,
+    delivered_by: raw.delivered_by || null,
+    delivery_proof_ref: raw.delivery_proof_ref || null,
+    delivery_notes: raw.delivery_notes || null,
     invoiced_at: raw.invoiced_at || null,
     confirmed_at: raw.confirmed_at || null,
     dispatch_date: raw.dispatch_date || null,
     dispatch_batch_id: raw.dispatch_batch_id || null,
     firestore_doc_id: docId,
   });
+
+  return stripUndefined(reconcileOrderAttribution(baseOrder, users, distributors));
 };
 
 export const ORDER_STATUS_PRIORITY: Record<string, number> = {
@@ -452,8 +839,9 @@ export const ORDER_STATUS_PRIORITY: Record<string, number> = {
   PUNCHED_TO_PRINCIPAL: 8,
   PRINCIPAL_DISPATCHED: 9,
   DISPATCHED: 10,
-  INVOICED: 11,
-  DELIVERED: 12,
+  DELIVERED: 11,
+  INVOICED: 12,
+  VERIFIED_AND_INVOICED: 12,
   CANCELLED: 99,
 };
 
@@ -506,11 +894,21 @@ export const fetchAllFromFirestore = async (): Promise<FetchFirestoreResult> => 
       retailersSnap,
       distributorsSnap,
       ordersSnap,
+      inwardReceiptsSnap,
+      dispatchAllocationsSnap,
+      stockTransfersSnap,
       stockLedgerSnap,
+      returnableAssetLedgerSnap,
+      stockCorrectionReqSnap,
       invoicesSnap,
       claimsSnap,
       paymentsSnap,
       partyLedgerSnap,
+      cfsMarginLedgerSnap,
+      marginPayoutReqSnap,
+      creditNoteReqSnap,
+      salesRepRemittanceSnap,
+      workflowNotifSnap,
       usersSnap,
     ] = await Promise.all([
       getDocs(collection(db, COLLECTIONS.TENANTS)),
@@ -522,11 +920,21 @@ export const fetchAllFromFirestore = async (): Promise<FetchFirestoreResult> => 
       getDocs(collection(db, COLLECTIONS.RETAILERS)),
       getDocs(collection(db, COLLECTIONS.DISTRIBUTORS)),
       getDocs(collection(db, COLLECTIONS.ORDERS)),
+      getDocs(collection(db, COLLECTIONS.INWARD_RECEIPTS)),
+      getDocs(collection(db, COLLECTIONS.DISPATCH_ALLOCATIONS)),
+      getDocs(collection(db, COLLECTIONS.STOCK_TRANSFERS)),
       getDocs(collection(db, COLLECTIONS.STOCK_LEDGER)),
+      getDocs(collection(db, COLLECTIONS.RETURNABLE_ASSET_LEDGER)),
+      getDocs(collection(db, COLLECTIONS.STOCK_CORRECTION_REQUESTS)),
       getDocs(collection(db, COLLECTIONS.INVOICES)),
       getDocs(collection(db, COLLECTIONS.CLAIMS)),
       getDocs(collection(db, COLLECTIONS.PAYMENTS)),
       getDocs(collection(db, COLLECTIONS.PARTY_LEDGER)),
+      getDocs(collection(db, COLLECTIONS.CFS_MARGIN_LEDGER)),
+      getDocs(collection(db, COLLECTIONS.MARGIN_PAYOUT_REQUESTS)),
+      getDocs(collection(db, COLLECTIONS.CREDIT_NOTE_REQUESTS)),
+      getDocs(collection(db, COLLECTIONS.SALES_REP_REMITTANCE_LEDGER)),
+      getDocs(collection(db, COLLECTIONS.WORKFLOW_NOTIFICATIONS)),
       getDocs(collection(db, COLLECTIONS.USERS)),
     ]);
 
@@ -536,22 +944,106 @@ export const fetchAllFromFirestore = async (): Promise<FetchFirestoreResult> => 
       tenantSettings[d.id] = data;
     });
 
+    const { users: normalizedUsers } = backfillMissingUserCodes(
+      usersSnap.docs.map((d) => normalizeFirestoreUser(d.id, d.data()))
+    );
+    const normalizedDistributors = distributorsSnap.docs.map((d) => d.data() as DistributorInstitution);
+    const normalizedRetailers = retailersSnap.docs.map((d) => d.data() as Retailer);
+    cachedLookupUsers = normalizedUsers;
+    cachedLookupDistributors = normalizedDistributors;
+    cachedLookupRetailers = normalizedRetailers;
+    const normalizedPayments = paymentsSnap.docs.map((d) =>
+      normalizeFirestorePayment(d.id, d.data(), normalizedUsers, normalizedDistributors, normalizedRetailers)
+    );
+    cachedLookupPayments = normalizedPayments;
+
+    const normalizedOrders = deduplicateOrders(
+      ordersSnap.docs.map((d) =>
+        normalizeFirestoreOrder(d.id, d.data(), normalizedUsers, normalizedDistributors)
+      )
+    );
+    const normalizedInvoices = invoicesSnap.docs.map((d) =>
+      normalizeFirestoreInvoice(d.id, d.data(), normalizedUsers, normalizedDistributors, normalizedRetailers)
+    );
+
+    const reconciledLedger = reconcileAndDeduplicatePartyLedgerEntries({
+      entries: partyLedgerSnap.docs.map((d) => ({
+        docId: d.id,
+        entry: normalizeFirestorePartyLedgerEntry(
+          d.id,
+          d.data(),
+          normalizedUsers,
+          normalizedDistributors,
+          normalizedRetailers,
+          normalizedPayments
+        ),
+      })),
+      payments: normalizedPayments,
+      users: normalizedUsers,
+      distributors: normalizedDistributors,
+      retailers: normalizedRetailers,
+      orders: normalizedOrders,
+      invoices: normalizedInvoices,
+      backfillMissingVerifiedPayments: false,
+    });
+
     const data: FirestoreStoreData = {
       tenants: tenantsSnap.docs.map((d) => d.data() as Tenant),
       tenantSettings,
-      companies: companiesSnap.docs.map((d) => d.data() as Company),
-      dispatchPoints: dispatchPointsSnap.docs.map((d) => d.data() as DispatchPoint),
+      companies: companiesSnap.docs.map((d) => normalizeFirestoreCompany(d.id, d.data())),
+      dispatchPoints: dispatchPointsSnap.docs.map((d) => {
+        const rawDp = d.data();
+        const normalizedDp = normalizeDispatchPoint(rawDp, d.id);
+        if (typeof rawDp?.is_central_warehouse !== 'boolean') {
+          setDoc(
+            doc(db, COLLECTIONS.DISPATCH_POINTS, d.id),
+            { is_central_warehouse: normalizedDp.is_central_warehouse },
+            { merge: true }
+          ).catch(() => {});
+        }
+        return normalizedDp;
+      }),
       skus: skusSnap.docs.map((d) => d.data() as SKU),
       beats: beatsSnap.docs.map((d) => d.data() as Beat),
-      retailers: retailersSnap.docs.map((d) => d.data() as Retailer),
-      distributors: distributorsSnap.docs.map((d) => d.data() as DistributorInstitution),
-      orders: deduplicateOrders(ordersSnap.docs.map((d) => normalizeFirestoreOrder(d.id, d.data()))),
-      stockLedger: stockLedgerSnap.docs.map((d) => d.data() as StockLedgerEntry),
-      invoices: invoicesSnap.docs.map((d) => d.data() as Invoice),
+      retailers: normalizedRetailers,
+      distributors: normalizedDistributors,
+      orders: normalizedOrders,
+      inwardReceipts: inwardReceiptsSnap.docs.map((d) => normalizeInwardReceipt(d.id, d.data())),
+      dispatchAllocations: dispatchAllocationsSnap.docs.map((d) => normalizeDispatchAllocation(d.id, d.data())),
+      stockTransfers: stockTransfersSnap.docs.map((d) => normalizeStockTransfer(d.id, d.data())),
+      stockLedger: stockLedgerSnap.docs.map((d) => ({
+        ...(d.data() as StockLedgerEntry),
+        id: (d.data() as any).id || d.id,
+      })),
+      returnableAssetLedger: returnableAssetLedgerSnap.docs.map((d) => ({
+        ...(d.data() as ReturnableAssetLedgerEntry),
+        id: (d.data() as any).id || d.id,
+      })),
+      stockCorrectionRequests: stockCorrectionReqSnap.docs.map((d) =>
+        normalizeStockCorrectionRequest(d.id, d.data())
+      ),
+      invoices: normalizedInvoices,
       claims: claimsSnap.docs.map((d) => d.data() as Claim),
-      payments: paymentsSnap.docs.map((d) => d.data() as Payment),
-      partyLedger: partyLedgerSnap.docs.map((d) => ({ ...(d.data() as PartyLedgerEntry), id: (d.data() as any).id || d.id })),
-      users: usersSnap.docs.map((d) => normalizeFirestoreUser(d.id, d.data())),
+      payments: normalizedPayments,
+      partyLedger: reconciledLedger.deduplicatedEntries,
+      cfsMarginLedger: deduplicateCfsMarginLedger(
+        cfsMarginLedgerSnap.docs.map((d) => normalizeCfsMarginLedgerEntry(d.id, d.data()))
+      ),
+      marginPayoutRequests: marginPayoutReqSnap.docs.map((d) => normalizeMarginPayoutRequest(d.id, d.data())),
+      creditNoteRequests: creditNoteReqSnap.docs.map((d) =>
+        normalizeFirestoreCreditNoteRequest(d.id, d.data(), normalizedUsers, normalizedDistributors, normalizedRetailers)
+      ),
+      salesRepRemittanceLedger: deduplicateSalesRepRemittanceLedger(
+        salesRepRemittanceSnap.docs.map((d) => ({
+          ...(d.data() as SalesRepRemittanceEntry),
+          id: (d.data() as any).id || d.id,
+        }))
+      ),
+      workflowNotifications: workflowNotifSnap.docs.map((d) => ({
+        ...(d.data() as WorkflowNotification),
+        id: (d.data() as any).id || d.id,
+      })),
+      users: normalizedUsers,
     };
 
     return {
@@ -595,6 +1087,69 @@ export const saveRecordToFirestore = async (collectionName: string, docId: strin
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${collectionName}/${targetDocId}`);
     return false;
+  }
+};
+
+export interface OrderForwardTransitionResult {
+  committed: boolean;
+  conflict: boolean;
+  reason?: string;
+  liveOrder?: Partial<Order> | null;
+}
+
+/**
+ * Atomically applies a forward-only order status transition inside a Firestore transaction.
+ * Rejects any stale write whose target status rank is <= the live Firestore order status rank
+ * (e.g. prevents Path A DISPATCHED from downgrading Path B DELIVERED, or Path B overwriting Path A DELIVERED).
+ */
+export const commitOrderForwardTransitionInFirestore = async (
+  orderId: string,
+  updates: Partial<Order>,
+  options?: { firestoreDocId?: string | null; allowSameRankWhenNotDelivered?: boolean }
+): Promise<OrderForwardTransitionResult> => {
+  const db = getDb();
+  if (!db) {
+    return { committed: false, conflict: false, reason: 'Firebase not configured' };
+  }
+
+  const targetDocId = options?.firestoreDocId || updates.firestore_doc_id || orderId;
+  const docRef = doc(db, COLLECTIONS.ORDERS, targetDocId);
+
+  try {
+    const result = await runTransaction(db, async (tx): Promise<OrderForwardTransitionResult> => {
+      const snap = await tx.get(docRef);
+      if (snap.exists()) {
+        const liveData = snap.data() as Partial<Order>;
+        const liveStatus = String(liveData.status || 'PENDING_VERIFICATION');
+        const targetStatus = updates.status ? String(updates.status) : null;
+
+        if (targetStatus) {
+          const liveRank = getOrderForwardStatusRank(liveStatus);
+          const targetRank = getOrderForwardStatusRank(targetStatus);
+          const isStaleOrEqual = options?.allowSameRankWhenNotDelivered
+            ? targetRank < liveRank || (targetRank === liveRank && liveRank >= 12)
+            : targetRank <= liveRank;
+
+          if (isStaleOrEqual) {
+            return {
+              committed: false,
+              conflict: true,
+              reason: formatAlreadyDeliveredConflictMessage(liveData),
+              liveOrder: { ...liveData, id: liveData.id || orderId, firestore_doc_id: targetDocId },
+            };
+          }
+        }
+      }
+
+      const sanitized = stripUndefined({ ...updates, firestore_doc_id: targetDocId });
+      tx.set(docRef, sanitized, { merge: true });
+      return { committed: true, conflict: false };
+    });
+
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.ORDERS}/${targetDocId}`);
+    return { committed: false, conflict: false, reason: 'Transaction failed' };
   }
 };
 
@@ -681,7 +1236,7 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
         collection(db, COLLECTIONS.COMPANIES),
         (snapshot) => {
           if (!snapshot.empty) {
-            onDataUpdate({ companies: snapshot.docs.map((d) => d.data() as Company) });
+            onDataUpdate({ companies: snapshot.docs.map((d) => normalizeFirestoreCompany(d.id, d.data())) });
           }
         },
         (error) => {
@@ -696,7 +1251,9 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
         collection(db, COLLECTIONS.DISPATCH_POINTS),
         (snapshot) => {
           if (!snapshot.empty) {
-            onDataUpdate({ dispatchPoints: snapshot.docs.map((d) => d.data() as DispatchPoint) });
+            onDataUpdate({
+              dispatchPoints: snapshot.docs.map((d) => normalizeDispatchPoint(d.data(), d.id)),
+            });
           }
         },
         (error) => {
@@ -741,7 +1298,9 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
         collection(db, COLLECTIONS.RETAILERS),
         (snapshot) => {
           if (!snapshot.empty) {
-            onDataUpdate({ retailers: snapshot.docs.map((d) => d.data() as Retailer) });
+            const nextRetailers = snapshot.docs.map((d) => d.data() as Retailer);
+            cachedLookupRetailers = nextRetailers;
+            onDataUpdate({ retailers: nextRetailers });
           }
         },
         (error) => {
@@ -756,7 +1315,9 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
         collection(db, COLLECTIONS.DISTRIBUTORS),
         (snapshot) => {
           if (!snapshot.empty) {
-            onDataUpdate({ distributors: snapshot.docs.map((d) => d.data() as DistributorInstitution) });
+            const nextDistributors = snapshot.docs.map((d) => d.data() as DistributorInstitution);
+            cachedLookupDistributors = nextDistributors;
+            onDataUpdate({ distributors: nextDistributors });
           }
         },
         (error) => {
@@ -771,11 +1332,62 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
         collection(db, COLLECTIONS.ORDERS),
         (snapshot) => {
           if (!snapshot.empty) {
-            onDataUpdate({ orders: deduplicateOrders(snapshot.docs.map((d) => normalizeFirestoreOrder(d.id, d.data()))) });
+            onDataUpdate({
+              orders: deduplicateOrders(
+                snapshot.docs.map((d) =>
+                  normalizeFirestoreOrder(d.id, d.data(), cachedLookupUsers, cachedLookupDistributors)
+                )
+              ),
+            });
           }
         },
         (error) => {
           handleFirestoreError(error, OperationType.GET, COLLECTIONS.ORDERS);
+        }
+      )
+    );
+
+    // Inward Receipts (PO Inward Manifests)
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.INWARD_RECEIPTS),
+        (snapshot) => {
+          onDataUpdate({
+            inwardReceipts: snapshot.docs.map((d) => normalizeInwardReceipt(d.id, d.data())),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.INWARD_RECEIPTS);
+        }
+      )
+    );
+
+    // Dispatch Allocations (D+1 Dispatch Batches)
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.DISPATCH_ALLOCATIONS),
+        (snapshot) => {
+          onDataUpdate({
+            dispatchAllocations: snapshot.docs.map((d) => normalizeDispatchAllocation(d.id, d.data())),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.DISPATCH_ALLOCATIONS);
+        }
+      )
+    );
+
+    // Closing Stock Transfers (Spoke -> Central Warehouse)
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.STOCK_TRANSFERS),
+        (snapshot) => {
+          onDataUpdate({
+            stockTransfers: snapshot.docs.map((d) => normalizeStockTransfer(d.id, d.data())),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.STOCK_TRANSFERS);
         }
       )
     );
@@ -785,12 +1397,50 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
       onSnapshot(
         collection(db, COLLECTIONS.STOCK_LEDGER),
         (snapshot) => {
-          if (!snapshot.empty) {
-            onDataUpdate({ stockLedger: snapshot.docs.map((d) => d.data() as StockLedgerEntry) });
-          }
+          onDataUpdate({
+            stockLedger: snapshot.docs.map((d) => ({
+              ...(d.data() as StockLedgerEntry),
+              id: (d.data() as any).id || d.id,
+            })),
+          });
         },
         (error) => {
           handleFirestoreError(error, OperationType.GET, COLLECTIONS.STOCK_LEDGER);
+        }
+      )
+    );
+
+    // Returnable Asset Ledger (Crates)
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.RETURNABLE_ASSET_LEDGER),
+        (snapshot) => {
+          onDataUpdate({
+            returnableAssetLedger: snapshot.docs.map((d) => ({
+              ...(d.data() as ReturnableAssetLedgerEntry),
+              id: (d.data() as any).id || d.id,
+            })),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.RETURNABLE_ASSET_LEDGER);
+        }
+      )
+    );
+
+    // Dispatcher Typo Correction Requests
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.STOCK_CORRECTION_REQUESTS),
+        (snapshot) => {
+          onDataUpdate({
+            stockCorrectionRequests: snapshot.docs.map((d) =>
+              normalizeStockCorrectionRequest(d.id, d.data())
+            ),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.STOCK_CORRECTION_REQUESTS);
         }
       )
     );
@@ -801,7 +1451,9 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
         collection(db, COLLECTIONS.INVOICES),
         (snapshot) => {
           if (!snapshot.empty) {
-            onDataUpdate({ invoices: snapshot.docs.map((d) => d.data() as Invoice) });
+            onDataUpdate({
+              invoices: snapshot.docs.map((d) => normalizeFirestoreInvoice(d.id, d.data())),
+            });
           }
         },
         (error) => {
@@ -830,9 +1482,9 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
       onSnapshot(
         collection(db, COLLECTIONS.PAYMENTS),
         (snapshot) => {
-          if (!snapshot.empty) {
-            onDataUpdate({ payments: snapshot.docs.map((d) => d.data() as Payment) });
-          }
+          const nextPayments = snapshot.docs.map((d) => normalizeFirestorePayment(d.id, d.data()));
+          cachedLookupPayments = nextPayments;
+          onDataUpdate({ payments: nextPayments });
         },
         (error) => {
           handleFirestoreError(error, OperationType.GET, COLLECTIONS.PAYMENTS);
@@ -845,17 +1497,112 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
       onSnapshot(
         collection(db, COLLECTIONS.PARTY_LEDGER),
         (snapshot) => {
+          const reconciled = reconcileAndDeduplicatePartyLedgerEntries({
+            entries: snapshot.docs.map((d) => ({
+              docId: d.id,
+              entry: normalizeFirestorePartyLedgerEntry(d.id, d.data()),
+            })),
+            payments: cachedLookupPayments,
+            users: cachedLookupUsers,
+            distributors: cachedLookupDistributors,
+            retailers: cachedLookupRetailers,
+            backfillMissingVerifiedPayments: false,
+          });
+          onDataUpdate({
+            partyLedger: reconciled.deduplicatedEntries,
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.PARTY_LEDGER);
+        }
+      )
+    );
+
+    // CFS Margin Ledger
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.CFS_MARGIN_LEDGER),
+        (snapshot) => {
+          onDataUpdate({
+            cfsMarginLedger: deduplicateCfsMarginLedger(
+              snapshot.docs.map((d) => normalizeCfsMarginLedgerEntry(d.id, d.data()))
+            ),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.CFS_MARGIN_LEDGER);
+        }
+      )
+    );
+
+    // CFS Margin Payout Requests
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.MARGIN_PAYOUT_REQUESTS),
+        (snapshot) => {
+          onDataUpdate({
+            marginPayoutRequests: snapshot.docs.map((d) => normalizeMarginPayoutRequest(d.id, d.data())),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.MARGIN_PAYOUT_REQUESTS);
+        }
+      )
+    );
+
+    // Credit Note & Discount Approval Requests
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.CREDIT_NOTE_REQUESTS),
+        (snapshot) => {
+          onDataUpdate({
+            creditNoteRequests: snapshot.docs.map((d) =>
+              normalizeFirestoreCreditNoteRequest(d.id, d.data())
+            ),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.CREDIT_NOTE_REQUESTS);
+        }
+      )
+    );
+
+    // Sales Rep Remittance Ledger
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.SALES_REP_REMITTANCE_LEDGER),
+        (snapshot) => {
+          onDataUpdate({
+            salesRepRemittanceLedger: deduplicateSalesRepRemittanceLedger(
+              snapshot.docs.map((d) => ({
+                ...(d.data() as SalesRepRemittanceEntry),
+                id: (d.data() as any).id || d.id,
+              }))
+            ),
+          });
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.SALES_REP_REMITTANCE_LEDGER);
+        }
+      )
+    );
+
+    // Workflow Notifications
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, COLLECTIONS.WORKFLOW_NOTIFICATIONS),
+        (snapshot) => {
           if (!snapshot.empty) {
             onDataUpdate({
-              partyLedger: snapshot.docs.map((d) => ({
-                ...(d.data() as PartyLedgerEntry),
+              workflowNotifications: snapshot.docs.map((d) => ({
+                ...(d.data() as WorkflowNotification),
                 id: (d.data() as any).id || d.id,
               })),
             });
           }
         },
         (error) => {
-          handleFirestoreError(error, OperationType.GET, COLLECTIONS.PARTY_LEDGER);
+          handleFirestoreError(error, OperationType.GET, COLLECTIONS.WORKFLOW_NOTIFICATIONS);
         }
       )
     );
@@ -865,7 +1612,11 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
       onSnapshot(
         collection(db, COLLECTIONS.USERS),
         (snapshot) => {
-          onDataUpdate({ users: snapshot.docs.map((d) => normalizeFirestoreUser(d.id, d.data())) });
+          const { users: nextUsers } = backfillMissingUserCodes(
+            snapshot.docs.map((d) => normalizeFirestoreUser(d.id, d.data()))
+          );
+          cachedLookupUsers = nextUsers;
+          onDataUpdate({ users: nextUsers });
         },
         (error) => {
           handleFirestoreError(error, OperationType.GET, COLLECTIONS.USERS);
@@ -1008,19 +1759,62 @@ export const findFirestoreUserByMobile = async (sanitizedMobile: string): Promis
 
 export const normalizeFirestoreUser = (docId: string, rawData: any): User => {
   const data = (rawData || {}) as User;
+  const creditTracked = isCreditTrackedUserRole(data.role);
+  const normalizedCode = normalizeUserCode(data.user_code, data.role);
   return {
     ...data,
     id: data.id || docId,
+    user_code: normalizedCode || undefined,
     firestore_doc_id: docId,
     platform: getPlatformForRole(data.role),
     company_scope: Array.isArray(data.company_scope) ? data.company_scope : [],
-    credit_limit: data.credit_limit !== undefined && data.credit_limit !== null ? Number(data.credit_limit) : undefined,
+    credit_limit:
+      creditTracked && data.credit_limit !== undefined && data.credit_limit !== null
+        ? Number(data.credit_limit)
+        : undefined,
     current_outstanding:
-      data.current_outstanding !== undefined && data.current_outstanding !== null
+      creditTracked && data.current_outstanding !== undefined && data.current_outstanding !== null
         ? Number(data.current_outstanding)
         : undefined,
-    credit_gate_enabled: data.credit_gate_enabled === false ? false : true,
+    utilized_credit:
+      creditTracked && data.utilized_credit !== undefined && data.utilized_credit !== null
+        ? Number(data.utilized_credit)
+        : undefined,
+    available_credit:
+      creditTracked && data.available_credit !== undefined && data.available_credit !== null
+        ? Number(data.available_credit)
+        : undefined,
+    remaining_credit:
+      creditTracked && data.remaining_credit !== undefined && data.remaining_credit !== null
+        ? Number(data.remaining_credit)
+        : undefined,
+    fund_shortage:
+      creditTracked && data.fund_shortage !== undefined && data.fund_shortage !== null
+        ? Number(data.fund_shortage)
+        : undefined,
+    credit_gate_enabled: normalizeUserCreditGate(data.role, data.credit_gate_enabled),
     distributor_id: data.distributor_id ?? null,
+    monthly_sales_target:
+      data.monthly_sales_target !== undefined && data.monthly_sales_target !== null
+        ? Number(data.monthly_sales_target)
+        : undefined,
+    target_month: data.target_month ?? null,
+    pending_remittance:
+      data.pending_remittance !== undefined && data.pending_remittance !== null
+        ? Number(data.pending_remittance)
+        : undefined,
+    cfs_margin_rate_percent:
+      data.role === 'COMMISSION_AGENT' && data.cfs_margin_rate_percent !== undefined && data.cfs_margin_rate_percent !== null
+        ? Number(data.cfs_margin_rate_percent)
+        : undefined,
+    cfs_company_margin_rates:
+      data.role === 'COMMISSION_AGENT' && data.cfs_company_margin_rates && typeof data.cfs_company_margin_rates === 'object'
+        ? data.cfs_company_margin_rates
+        : undefined,
+    cfs_payout_cycle:
+      data.role === 'COMMISSION_AGENT'
+        ? normalizeCfsPayoutCycle(data.cfs_payout_cycle)
+        : undefined,
   };
 };
 
@@ -1036,12 +1830,16 @@ export const fetchCreditGateCollectionsFromFirestore = async (): Promise<{
   invoices?: Invoice[];
   payments?: Payment[];
   partyLedger?: PartyLedgerEntry[];
+  cfsMarginLedger?: CfsMarginLedgerEntry[];
+  marginPayoutRequests?: MarginPayoutRequest[];
+  creditNoteRequests?: CreditNoteRequest[];
+  salesRepRemittanceLedger?: SalesRepRemittanceEntry[];
 }> => {
   const db = getDb();
   if (!db) return { success: false };
 
   try {
-    const [usersSnap, distSnap, retSnap, ordersSnap, invSnap, paySnap, ledgerSnap] = await Promise.all([
+    const [usersSnap, distSnap, retSnap, ordersSnap, invSnap, paySnap, ledgerSnap, cfsMarginSnap, marginReqSnap, creditReqSnap, remittanceSnap] = await Promise.all([
       getDocs(collection(db, COLLECTIONS.USERS)),
       getDocs(collection(db, COLLECTIONS.DISTRIBUTORS)),
       getDocs(collection(db, COLLECTIONS.RETAILERS)),
@@ -1049,25 +1847,206 @@ export const fetchCreditGateCollectionsFromFirestore = async (): Promise<{
       getDocs(collection(db, COLLECTIONS.INVOICES)),
       getDocs(collection(db, COLLECTIONS.PAYMENTS)),
       getDocs(collection(db, COLLECTIONS.PARTY_LEDGER)),
+      getDocs(collection(db, COLLECTIONS.CFS_MARGIN_LEDGER)),
+      getDocs(collection(db, COLLECTIONS.MARGIN_PAYOUT_REQUESTS)),
+      getDocs(collection(db, COLLECTIONS.CREDIT_NOTE_REQUESTS)),
+      getDocs(collection(db, COLLECTIONS.SALES_REP_REMITTANCE_LEDGER)),
     ]);
+
+    const normalizedUsers = usersSnap.docs.map((d) => normalizeFirestoreUser(d.id, d.data()));
+    const normalizedDistributors = distSnap.docs.map((d) => d.data() as DistributorInstitution);
+    const normalizedRetailers = retSnap.docs.map((d) => d.data() as Retailer);
+    cachedLookupUsers = normalizedUsers;
+    cachedLookupDistributors = normalizedDistributors;
+    cachedLookupRetailers = normalizedRetailers;
+    const normalizedPayments = paySnap.docs.map((d) =>
+      normalizeFirestorePayment(d.id, d.data(), normalizedUsers, normalizedDistributors, normalizedRetailers)
+    );
+    cachedLookupPayments = normalizedPayments;
+    const normalizedOrders = deduplicateOrders(
+      ordersSnap.docs.map((d) =>
+        normalizeFirestoreOrder(d.id, d.data(), normalizedUsers, normalizedDistributors)
+      )
+    );
+    const normalizedInvoices = invSnap.docs.map((d) =>
+      normalizeFirestoreInvoice(d.id, d.data(), normalizedUsers, normalizedDistributors, normalizedRetailers)
+    );
+    const reconciledLedger = reconcileAndDeduplicatePartyLedgerEntries({
+      entries: ledgerSnap.docs.map((d) => ({
+        docId: d.id,
+        entry: normalizeFirestorePartyLedgerEntry(
+          d.id,
+          d.data(),
+          normalizedUsers,
+          normalizedDistributors,
+          normalizedRetailers,
+          normalizedPayments
+        ),
+      })),
+      payments: normalizedPayments,
+      users: normalizedUsers,
+      distributors: normalizedDistributors,
+      retailers: normalizedRetailers,
+      orders: normalizedOrders,
+      invoices: normalizedInvoices,
+      backfillMissingVerifiedPayments: false,
+    });
 
     return {
       success: true,
-      users: usersSnap.docs.map((d) => normalizeFirestoreUser(d.id, d.data())),
-      distributors: distSnap.docs.map((d) => d.data() as DistributorInstitution),
-      retailers: retSnap.docs.map((d) => d.data() as Retailer),
-      orders: deduplicateOrders(ordersSnap.docs.map((d) => normalizeFirestoreOrder(d.id, d.data()))),
-      invoices: invSnap.docs.map((d) => d.data() as Invoice),
-      payments: paySnap.docs.map((d) => d.data() as Payment),
-      partyLedger: ledgerSnap.docs.map((d) => ({
-        ...(d.data() as PartyLedgerEntry),
-        id: (d.data() as any).id || d.id,
-      })),
+      users: normalizedUsers,
+      distributors: normalizedDistributors,
+      retailers: normalizedRetailers,
+      orders: normalizedOrders,
+      invoices: normalizedInvoices,
+      payments: normalizedPayments,
+      partyLedger: reconciledLedger.deduplicatedEntries,
+      cfsMarginLedger: deduplicateCfsMarginLedger(
+        cfsMarginSnap.docs.map((d) => normalizeCfsMarginLedgerEntry(d.id, d.data()))
+      ),
+      marginPayoutRequests: marginReqSnap.docs.map((d) => normalizeMarginPayoutRequest(d.id, d.data())),
+      creditNoteRequests: creditReqSnap.docs.map((d) =>
+        normalizeFirestoreCreditNoteRequest(d.id, d.data(), normalizedUsers, normalizedDistributors, normalizedRetailers)
+      ),
+      salesRepRemittanceLedger: deduplicateSalesRepRemittanceLedger(
+        remittanceSnap.docs.map((d) => ({
+          ...(d.data() as SalesRepRemittanceEntry),
+          id: (d.data() as any).id || d.id,
+        }))
+      ),
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, COLLECTIONS.USERS);
     return { success: false };
   }
+};
+
+let activePartyLedgerCleanupPromise: Promise<{
+  success: boolean;
+  deletedDocIds: string[];
+  upsertedCount: number;
+  deduplicatedEntries?: PartyLedgerEntry[];
+}> | null = null;
+
+/**
+ * Idempotent cleanup helper invoked on sync/bootstrap:
+ * Scans Firestore `party_ledger` for duplicate payment rows pointing to the same payment_id
+ * or payment_number (e.g., an old random `pl_1796...` doc alongside a `pl_pay_...` doc),
+ * deletes duplicate random `pl_*` documents, ensures canonical `pl_pay_${payment.id}` docs
+ * carry `payment_number` (PAY-2026-...), `party_id` (user.id), and `user_code` (CFS-0001 / DIST-001),
+ * and backfills any missing VERIFIED B2B payment ledger entries.
+ */
+export const cleanupDuplicatePartyLedgerInFirestore = async (params?: {
+  users?: User[];
+  distributors?: DistributorInstitution[];
+  retailers?: Retailer[];
+  payments?: Payment[];
+  orders?: Order[];
+  invoices?: Invoice[];
+  defaultCreditLimit?: number;
+}): Promise<{
+  success: boolean;
+  deletedDocIds: string[];
+  upsertedCount: number;
+  deduplicatedEntries?: PartyLedgerEntry[];
+}> => {
+  if (activePartyLedgerCleanupPromise) {
+    return activePartyLedgerCleanupPromise;
+  }
+
+  activePartyLedgerCleanupPromise = (async () => {
+    const db = getDb();
+    if (!db) return { success: false, deletedDocIds: [], upsertedCount: 0 };
+
+    try {
+      const [ledgerSnap, paySnap, usersSnap, distSnap, retSnap] = await Promise.all([
+        getDocs(collection(db, COLLECTIONS.PARTY_LEDGER)),
+        params?.payments ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.PAYMENTS)),
+        params?.users ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.USERS)),
+        params?.distributors ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.DISTRIBUTORS)),
+        params?.retailers ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.RETAILERS)),
+      ]);
+
+      const users =
+        params?.users ||
+        (usersSnap
+          ? backfillMissingUserCodes(usersSnap.docs.map((d) => normalizeFirestoreUser(d.id, d.data()))).users
+          : cachedLookupUsers);
+      const distributors =
+        params?.distributors ||
+        (distSnap ? distSnap.docs.map((d) => d.data() as DistributorInstitution) : cachedLookupDistributors);
+      const retailers =
+        params?.retailers ||
+        (retSnap ? retSnap.docs.map((d) => d.data() as Retailer) : cachedLookupRetailers);
+      const payments =
+        params?.payments ||
+        (paySnap
+          ? paySnap.docs.map((d) => normalizeFirestorePayment(d.id, d.data(), users, distributors, retailers))
+          : cachedLookupPayments);
+
+      cachedLookupUsers = users;
+      cachedLookupDistributors = distributors;
+      cachedLookupRetailers = retailers;
+      cachedLookupPayments = payments;
+
+      const reconciled = reconcileAndDeduplicatePartyLedgerEntries({
+        entries: ledgerSnap.docs.map((d) => ({
+          docId: d.id,
+          entry: normalizeFirestorePartyLedgerEntry(d.id, d.data(), users, distributors, retailers, payments),
+        })),
+        payments,
+        users,
+        distributors,
+        retailers,
+        orders: params?.orders,
+        invoices: params?.invoices,
+        defaultCreditLimit: params?.defaultCreditLimit,
+        backfillMissingVerifiedPayments: true,
+      });
+
+      const ops: Array<{ type: 'upsert' | 'delete'; docId: string; payload?: PartyLedgerEntry }> = [];
+      reconciled.docsToUpsert.forEach((entry) => {
+        ops.push({ type: 'upsert', docId: entry.id, payload: stripUndefined(entry) });
+      });
+      reconciled.docIdsToDelete.forEach((docId) => {
+        ops.push({ type: 'delete', docId });
+      });
+
+      for (let i = 0; i < ops.length; i += 400) {
+        const batch = writeBatch(db);
+        const chunk = ops.slice(i, i + 400);
+        chunk.forEach((op) => {
+          const ref = doc(db, COLLECTIONS.PARTY_LEDGER, op.docId);
+          if (op.type === 'upsert' && op.payload) {
+            batch.set(ref, op.payload, { merge: true });
+          } else if (op.type === 'delete') {
+            batch.delete(ref);
+          }
+        });
+        await batch.commit();
+      }
+
+      if (reconciled.docIdsToDelete.length > 0 || reconciled.docsToUpsert.length > 0) {
+        console.log(
+          `[PARTY_LEDGER CLEANUP] Upserted ${reconciled.docsToUpsert.length} canonical pl_pay_* docs, deleted ${reconciled.docIdsToDelete.length} duplicate random docs.`
+        );
+      }
+
+      return {
+        success: true,
+        deletedDocIds: reconciled.docIdsToDelete,
+        upsertedCount: reconciled.docsToUpsert.length,
+        deduplicatedEntries: reconciled.deduplicatedEntries,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, COLLECTIONS.PARTY_LEDGER);
+      return { success: false, deletedDocIds: [], upsertedCount: 0 };
+    } finally {
+      activePartyLedgerCleanupPromise = null;
+    }
+  })();
+
+  return activePartyLedgerCleanupPromise;
 };
 
 /**
@@ -1083,12 +2062,15 @@ export const fetchLivePartyCreditFromFirestore = async (
   if (!db || !userId) return null;
 
   try {
-    const [usersSnap, distSnap, ordersSnap, invSnap, paySnap] = await Promise.all([
+    const [usersSnap, distSnap, ordersSnap, invSnap, paySnap, tenantSettingsSnap, cfsMarginSnap, marginReqSnap] = await Promise.all([
       getDocs(collection(db, COLLECTIONS.USERS)),
       getDocs(collection(db, COLLECTIONS.DISTRIBUTORS)),
       getDocs(collection(db, COLLECTIONS.ORDERS)),
       getDocs(collection(db, COLLECTIONS.INVOICES)),
       getDocs(collection(db, COLLECTIONS.PAYMENTS)),
+      getDocs(collection(db, COLLECTIONS.TENANT_SETTINGS)),
+      getDocs(collection(db, COLLECTIONS.CFS_MARGIN_LEDGER)),
+      getDocs(collection(db, COLLECTIONS.MARGIN_PAYOUT_REQUESTS)),
     ]);
 
     const sanitize = (m?: string) => (m ? m.replace(/[\s\-\(\)\+]/g, '').slice(-10) : '');
@@ -1118,22 +2100,45 @@ export const fetchLivePartyCreditFromFirestore = async (
       .map((d) => d.data() as DistributorInstitution)
       .filter((d) => !tenantId || d.tenant_id === tenantId);
     const orders = deduplicateOrders(
-      ordersSnap.docs.map((d) => normalizeFirestoreOrder(d.id, d.data()))
+      ordersSnap.docs.map((d) => normalizeFirestoreOrder(d.id, d.data(), allUsers, distributors))
     ).filter((o) => !tenantId || o.tenant_id === tenantId);
     const invoices = invSnap.docs
       .map((d) => d.data() as Invoice)
       .filter((i) => !tenantId || i.tenant_id === tenantId);
     const payments = paySnap.docs
-      .map((d) => d.data() as Payment)
+      .map((d) => normalizeFirestorePayment(d.id, d.data()))
       .filter((p) => !tenantId || p.tenant_id === tenantId);
 
-    return computeUserLiveCreditProfile(liveUser, {
+    const profile = computeUserLiveCreditProfile(liveUser, {
       distributors,
       orders,
       invoices,
       payments,
       defaultCreditLimit,
     });
+
+    if (liveUser.role === 'COMMISSION_AGENT') {
+      const tenantSettingsDoc = tenantSettingsSnap.docs.find((d) => d.id === tenantId)?.data() as TenantSettings | undefined;
+      const cfsEntries = deduplicateCfsMarginLedger(
+        cfsMarginSnap.docs
+          .map((d) => normalizeCfsMarginLedgerEntry(d.id, d.data()))
+          .filter((e) => (!tenantId || e.tenant_id === tenantId) && e.cfs_user_id === liveUser.id)
+      );
+      const cfsRequests = marginReqSnap.docs
+        .map((d) => normalizeMarginPayoutRequest(d.id, d.data()))
+        .filter((r) => (!tenantId || r.tenant_id === tenantId) && r.cfs_user_id === liveUser.id)
+        .sort((a, b) => new Date(b.requested_at || 0).getTime() - new Date(a.requested_at || 0).getTime());
+
+      profile.cfs_margin_summary = computeCfsMarginSummary({
+        cfsUser: liveUser,
+        ledgerEntries: cfsEntries,
+        tenantSettings: tenantSettingsDoc,
+      });
+      profile.cfs_margin_ledger = cfsEntries;
+      profile.margin_payout_requests = cfsRequests;
+    }
+
+    return profile;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, `${COLLECTIONS.USERS}/${userId}`);
     return null;

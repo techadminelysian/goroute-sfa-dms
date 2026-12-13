@@ -14,6 +14,7 @@ export interface Tenant {
 }
 
 export type AccountingSystem = 'ZOHO' | 'TALLY' | 'SAP' | 'CUSTOM' | 'NONE';
+export type CfsPayoutCycle = 'WEEKLY' | 'BI_WEEKLY' | 'MONTHLY';
 
 export interface TenantSettings {
   tenant_id: string;
@@ -25,6 +26,7 @@ export interface TenantSettings {
   accounting_sync_status: 'SYNCED' | 'PENDING' | 'DISCONNECTED';
   enabled_channels: OrderChannel[];
   require_stock_gate: boolean;
+  default_cfs_payout_cycle?: CfsPayoutCycle;
 }
 
 export type CompanyRelationship = 'CF' | 'SS' | 'TCD';
@@ -41,6 +43,7 @@ export interface Company {
   phone: string;
   dispatch_point_id: string; // Mandatory foreign key referencing DispatchPoint
   dispatch_point_name?: string;
+  logo_url?: string | null;
 }
 
 export interface DispatchPoint {
@@ -52,6 +55,7 @@ export interface DispatchPoint {
   supervisor_name: string;
   phone: string;
   dispatcher_user_id?: string;
+  is_central_warehouse?: boolean;
 }
 
 export type SKUType = 'SELLABLE' | 'RETURNABLE_ASSET';
@@ -73,6 +77,7 @@ export interface SKU {
   expected_claim_per_unit: number;
   pack_size: string;
   tax_rate: number; // 0, 5, 12, 18
+  is_tax_inclusive?: boolean; // PTR / selling_price is GST-inclusive by default (true)
   is_claim_eligible?: boolean;
   claim_scheme_id?: string | null;
   effective_from?: string;
@@ -364,6 +369,7 @@ export type OrderStatus =
   | 'DISPATCHED'
   | 'DELIVERED'
   | 'INVOICED'
+  | 'VERIFIED_AND_INVOICED'
   | 'CANCELLED';
 
 export interface PrinciplePOItem {
@@ -417,12 +423,29 @@ export type NotificationType =
   | 'PO_SUBMITTED'
   | 'ORDER_CONFIRMED_PO_SUBMITTED'
   | 'ORDER_CONFIRMED_DEPOT_STOCK'
+  | 'READY_FOR_PICKUP'
   | 'PRINCIPLE_DISPATCH'
   | 'INWARD_COMPLETED'
   | 'OUTWARD_ALLOCATED'
   | 'ORDER_CANCELLED_CREDIT_LIMIT'
   | 'ORDER_AMENDED_PARTIAL_APPROVAL'
-  | 'ORDER_VERIFIED_LOCKED';
+  | 'ORDER_VERIFIED_LOCKED'
+  | 'REMITTANCE_VERIFIED'
+  | 'CREDIT_NOTE_PENDING_APPROVAL'
+  | 'CREDIT_NOTE_APPROVED'
+  | 'CREDIT_NOTE_REJECTED'
+  | 'PAYMENT_VERIFIED'
+  | 'PAYMENT_SHORT_RECEIPT_PENDING'
+  | 'PAYMENT_SHORT_RECEIPT_APPROVED'
+  | 'PAYMENT_SHORT_RECEIPT_REJECTED'
+  | 'STOCK_CORRECTION_PENDING'
+  | 'STOCK_CORRECTION_APPROVED'
+  | 'STOCK_CORRECTION_REJECTED'
+  | 'ORDER_ISSUED_QTY_UPDATED'
+  | 'MARGIN_PAYOUT_REQUESTED'
+  | 'MARGIN_PAYOUT_APPROVED'
+  | 'MARGIN_PAYOUT_REJECTED'
+  | 'MARGIN_PAYOUT_PAID';
 
 export interface WorkflowNotification {
   id: string;
@@ -433,15 +456,41 @@ export interface WorkflowNotification {
   message: string;
   type: NotificationType;
   target_roles: (UserRole | 'ALL')[];
-  target_user_id?: string; // Target specific CA / user for push alerts
+  target_user_id?: string; // Target specific CA / Sales Rep / user for push alerts
   related_entity_id?: string;
-  related_entity_type?: 'ORDER' | 'PURCHASE_ORDER' | 'STOCK_LEDGER';
+  related_entity_type?: 'ORDER' | 'PURCHASE_ORDER' | 'STOCK_LEDGER' | 'REMITTANCE' | 'CREDIT_NOTE_REQUEST' | 'PAYMENT' | 'STOCK_CORRECTION_REQUEST' | 'MARGIN_PAYOUT_REQUEST';
   order_id?: string;
   order_number?: string;
   retailer_name?: string;
   company_name?: string;
+  dispatch_point_id?: string | null;
+  dispatch_point_name?: string | null;
+  dispatch_point_address?: string | null;
+  dispatch_point_phone?: string | null;
   is_read?: boolean;
   metadata?: Record<string, any>;
+}
+
+export interface OrderItemSnapshot {
+  line_id: string;
+  sku_id: string;
+  sku_name: string;
+  quantity: number;
+  unit_price: number;
+  total: number;
+  company_id?: string;
+}
+
+export interface OrderAmendmentItem {
+  sku_id: string;
+  sku_name: string;
+  action: 'ADDED' | 'REMOVED' | 'MODIFIED';
+  original_qty: number;
+  verified_qty: number;
+  unit_price: number;
+  amended_by: string;
+  amended_at: string;
+  amendment_reason: string;
 }
 
 export interface OrderLine {
@@ -450,9 +499,12 @@ export interface OrderLine {
   order_id: string;
   sku_id: string;
   sku_name: string;
-  quantity: number; // Ordered quantity by CA
-  verified_quantity?: number; // Quantity verified / amended by Billing Executive
-  is_amended?: boolean; // Flag set if verified_quantity < quantity
+  quantity: number; // Ordered quantity by CA / CFS / Distributor
+  ordered_qty?: number; // Explicit preserved original ordered quantity before dispatcher supply variance
+  verified_quantity?: number; // Quantity verified / amended by Billing Executive (pre-PO only)
+  issued_qty?: number | null; // Actual physical quantity issued by Dispatcher (locks post-delivery billing)
+  issued_quantity?: number | null; // Android mirror alias for issued_qty
+  is_amended?: boolean; // Flag set if verified_quantity != quantity
   unit_price: number;
   landing_price: number;
   total: number;
@@ -461,6 +513,12 @@ export interface OrderLine {
   principal_discount_slab?: string;
   is_below_cost: boolean;
   expected_claim_total: number;
+  tax_rate?: number;
+  gst_percent?: number;
+  tax_amount?: number;
+  gst_amount?: number;
+  taxable_subtotal?: number;
+  is_tax_inclusive?: boolean;
   company_id?: string;
   company_name?: string;
 }
@@ -479,6 +537,7 @@ export interface Order {
   beat_id?: string;
   beat_name: string;
   dispatch_point_id: string; // Mapped DP ID (Fixed assignment from Principal Company)
+  dispatch_point_name?: string | null; // Denormalized DP name for instant Sales Rep pickup display
   billing_executive_id?: string | null; // Mapped BE ID (Fixed assignment from CFS, Sales Executive, or Distributor)
   order_source_role?: 'COMMISSION_AGENT' | 'SALES_EXECUTIVE' | 'DISTRIBUTOR' | 'BE_DIRECT' | string;
   order_raiser_name?: string;
@@ -490,8 +549,17 @@ export interface Order {
   status: OrderStatus;
   total_amount: number;
   original_total_amount?: number; // Pre-amendment total amount
+  final_billable_amount?: number; // Locked issued_qty x Admin Master PTR post-dispatch billable amount
+  total_payable?: number;
   tax_amount: number;
+  gst_amount?: number;
+  taxable_subtotal?: number;
+  gross_subtotal?: number;
+  is_tax_inclusive?: boolean;
   lines: OrderLine[];
+  original_items?: OrderItemSnapshot[];
+  be_amended_items?: OrderAmendmentItem[];
+  invoice_id?: string | null;
   has_below_cost_lines: boolean;
   
   // Credit limit validation & BE verification
@@ -520,6 +588,8 @@ export interface Order {
   parent_order_id?: string | null;
   split_sequence?: number;
   dispatched_at?: string | null;
+  picked_up_at?: string | null;
+  picked_up_by_user_id?: string | null;
   delivered_at?: string | null;
   delivered_by?: string | null;
   delivery_proof_ref?: string | null;
@@ -535,10 +605,18 @@ export interface Order {
   firestore_doc_id?: string;
 }
 
-export type StockEntryType = 'INWARD' | 'DISPATCH_OUT' | 'ADJUSTMENT_DAMAGE' | 'RETURN';
+export type StockEntryType =
+  | 'INWARD'
+  | 'DISPATCH_OUT'
+  | 'CLOSING_TRANSFER_OUT'
+  | 'CLOSING_TRANSFER_IN'
+  | 'INWARD_CORRECTION'
+  | 'DISPATCH_CORRECTION'
+  | 'ADJUSTMENT_DAMAGE'
+  | 'RETURN';
 export type RecipientType = 'SUB_DISTRIBUTOR' | 'INSTITUTION' | 'COMMISSION_AGENT' | 'FIELD_SALES_REP' | 'DELIVERY_VAN' | 'DELIVERY_EXECUTIVE' | 'PRINCIPAL_SUPPLIER';
 export type AckStatus = 'PENDING' | 'RECEIVED' | 'DISPUTED';
-export type AckType = 'DIGITAL_SIGNATURE' | 'OTP_PIN' | 'PAPER_PHOTO' | 'APP_CONFIRM';
+export type AckType = 'DIGITAL_SIGNATURE' | 'PAPER_PHOTO' | 'APP_CONFIRM';
 
 export interface StockLedgerEntry {
   id: string;
@@ -548,16 +626,22 @@ export interface StockLedgerEntry {
   sku_id: string;
   entry_type: StockEntryType;
   quantity: number;
+  delta_quantity?: number | null; // Signed stock delta for immutable INWARD_CORRECTION / DISPATCH_CORRECTION entries
+  correction_request_id?: string | null;
+  original_entry_id?: string | null;
   expected_quantity?: number;
   variance_quantity?: number;
   variance_reason?: string;
-  reference_doc_type: 'ORDER' | 'INWARD_CHALLAN' | 'AUDIT' | 'TRANSFER_NOTE' | 'GATE_PASS';
+  reference_doc_type: 'ORDER' | 'INWARD_CHALLAN' | 'AUDIT' | 'TRANSFER_NOTE' | 'GATE_PASS' | 'STOCK_CORRECTION';
   reference_doc_id: string;
   vehicle_number?: string;
   recipient_type?: RecipientType;
   recipient_id?: string;
   recipient_name?: string;
   linked_order_id?: string;
+  source_dispatch_point_id?: string | null;
+  target_dispatch_point_id?: string | null;
+  transfer_id?: string | null;
   timestamp: string;
   performed_by_user_id: string;
   dispatcher_name?: string;
@@ -571,8 +655,166 @@ export interface StockLedgerEntry {
   dispute_reason?: string;
 }
 
+export type InwardReceiptStatus = 'PENDING' | 'IN_TRANSIT' | 'INWARDED' | 'CANCELLED';
+
+export interface InwardReceiptItem {
+  sku_id: string;
+  sku_code: string;
+  sku_name: string;
+  pack_size: string;
+  expected_quantity: number;
+  received_quantity: number;
+  purchase_price: number;
+  total_amount: number;
+  variance_reason?: string | null;
+}
+
+export interface InwardReceipt {
+  id: string;
+  tenant_id: string;
+  dispatch_point_id: string;
+  dispatch_point_name?: string | null;
+  po_id: string;
+  po_number: string;
+  company_id: string;
+  company_name: string;
+  company_code?: string;
+  status: InwardReceiptStatus;
+  items: InwardReceiptItem[];
+  total_quantity: number;
+  total_received_quantity?: number | null;
+  total_amount: number;
+  linked_order_ids: string[];
+  transporter_lr_no?: string | null;
+  vehicle_no?: string | null;
+  challan_photo_url?: string | null;
+  proof_image_url?: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export type DispatchAllocationStatus = 'QUEUED' | 'DISPATCHED' | 'DELIVERED' | 'CANCELLED';
+
+export interface DispatchAllocationLine {
+  line_id: string;
+  sku_id: string;
+  sku_code?: string;
+  sku_name: string;
+  quantity: number;
+  ordered_qty?: number;
+  issued_qty?: number | null;
+  issued_quantity?: number | null;
+  unit_price: number;
+  total: number;
+  company_id?: string;
+}
+
+export interface DispatchAllocation {
+  id: string;
+  tenant_id: string;
+  dispatch_point_id: string;
+  dispatch_point_name?: string | null;
+  dispatch_batch_id: string;
+  dispatch_date: string;
+  order_id: string;
+  order_number: string;
+  status: DispatchAllocationStatus;
+  fulfillment_source?: 'PRINCIPAL_PO' | 'DEPOT_STOCK' | null;
+  retailer_id: string | null;
+  retailer_name: string;
+  order_source_role?: string;
+  created_by_user_id?: string | null;
+  commission_agent_id?: string | null;
+  billing_executive_id?: string | null;
+  company_id: string;
+  company_ids?: string[];
+  total_quantity: number;
+  total_amount: number;
+  lines: DispatchAllocationLine[];
+  confirmed_at?: string | null;
+  dispatched_at?: string | null;
+  delivered_at?: string | null;
+  delivered_by?: string | null;
+  updated_at?: string;
+}
+
+export type StockTransferStatus = 'INITIATED' | 'IN_TRANSIT' | 'RECEIVED' | 'COMPLETED' | 'CANCELLED';
+
+export interface StockTransferItem {
+  sku_id: string;
+  sku_code?: string;
+  sku_name: string;
+  quantity: number;
+  sent_qty?: number;
+  received_at_central_qty?: number;
+  company_id?: string;
+}
+
+export interface StockTransfer {
+  id: string;
+  tenant_id: string;
+  transfer_number: string;
+  source_dispatch_point_id: string;
+  source_dispatch_point_name?: string | null;
+  target_dispatch_point_id: string;
+  target_dispatch_point_name?: string | null;
+  status: StockTransferStatus;
+  transfer_date: string;
+  items: StockTransferItem[];
+  total_quantity: number;
+  sent_qty?: number;
+  received_at_central_qty?: number;
+  initiated_by_user_id?: string | null;
+  received_by_user_id?: string | null;
+  proof_image_url?: string | null;
+  discrepancy_notes?: string | null;
+  notes?: string;
+  created_at: string;
+  completed_at?: string | null;
+  updated_at?: string;
+}
+
+export type StockCorrectionType = 'INWARD' | 'DISPATCH';
+export type StockCorrectionStatus = 'PENDING_ADMIN_APPROVAL' | 'APPROVED' | 'REJECTED';
+
+export interface StockCorrectionRequest {
+  id: string;
+  tenant_id: string;
+  dispatch_point_id: string;
+  dispatch_point_name?: string | null;
+  correction_type: StockCorrectionType;
+  reference_doc_id: string;
+  reference_doc_number?: string | null;
+  original_ledger_entry_id?: string | null;
+  order_id?: string | null;
+  order_number?: string | null;
+  inward_receipt_id?: string | null;
+  sku_id: string;
+  sku_name: string;
+  original_qty: number;
+  corrected_qty: number;
+  delta_qty: number;
+  reason: string;
+  proof_image_url?: string | null;
+  status: StockCorrectionStatus;
+  requested_by_user_id: string;
+  requested_by_name: string;
+  requested_by_role?: UserRole | string;
+  requested_at: string;
+  reviewed_by_user_id?: string | null;
+  reviewed_by_name?: string | null;
+  reviewed_by_role?: UserRole | string | null;
+  reviewed_at?: string | null;
+  rejection_reason?: string | null;
+  resulting_ledger_entry_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export type InvoiceType = 'REGISTERED_GST' | 'CASH_NON_GST';
 export type InvoiceStatus = 'UNPAID' | 'PARTIAL' | 'PAID' | 'OVERDUE';
+export type CreditNoteApprovalStatus = 'PENDING_ADMIN_APPROVAL' | 'APPROVED' | 'REJECTED';
+export type CreditNoteRequestSource = 'INVOICE_TIME_DISCOUNT' | 'POST_INVOICE_CREDIT_NOTE';
 
 export interface Invoice {
   id: string;
@@ -583,6 +825,7 @@ export interface Invoice {
   company_id: string;
   retailer_id: string | null;
   retailer_name: string;
+  cfs_user_id?: string | null;
   dispatch_point_id: string;
   subtotal: number;
   cgst: number;
@@ -606,6 +849,51 @@ export interface Invoice {
   credit_note_discount_amount?: number;
   credit_note_number?: string | null;
   credit_note_reason?: string | null;
+  discount_approval_status?: CreditNoteApprovalStatus | null;
+  pending_discount_request_id?: string | null;
+  pending_discount_amount?: number | null;
+  pending_discount_type?: 'FLAT' | 'PERCENT' | null;
+  pending_discount_value?: number | null;
+  pending_credit_note_number?: string | null;
+  pending_discount_reason?: string | null;
+  pending_discount_requested_by?: string | null;
+  pending_discount_requested_at?: string | null;
+  discount_approved_by_user_id?: string | null;
+  discount_approved_by_name?: string | null;
+  discount_approved_at?: string | null;
+  discount_rejected_reason?: string | null;
+}
+
+export interface CreditNoteRequest {
+  id: string;
+  tenant_id: string;
+  source_type: CreditNoteRequestSource;
+  invoice_id: string;
+  invoice_number: string;
+  order_id?: string | null;
+  order_number?: string | null;
+  party_id: string | null;
+  party_name: string;
+  gross_amount: number;
+  discount_type?: 'FLAT' | 'PERCENT';
+  discount_value?: number;
+  discount_amount?: number;
+  requested_discount_amount: number;
+  proposed_net_amount: number;
+  credit_note_number: string;
+  reason: string;
+  status: CreditNoteApprovalStatus;
+  requested_by_user_id: string;
+  requested_by_name: string;
+  requested_by_role: UserRole | string;
+  requested_at: string;
+  reviewed_by_user_id?: string | null;
+  reviewed_by_name?: string | null;
+  reviewed_by_role?: UserRole | string | null;
+  reviewed_at?: string | null;
+  rejection_reason?: string | null;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export type ClaimType = 'SCHEME_MARGIN' | 'DAMAGE_EXPIRY' | 'PRICE_DIFFERENCE' | 'PROMOTIONAL';
@@ -632,6 +920,45 @@ export interface Claim {
 }
 
 export type PaymentMode = 'UPI' | 'NEFT_RTGS' | 'CHEQUE' | 'CASH';
+export type PaymentPurpose = 'PARTY_CREDIT_SETTLEMENT' | 'SALES_REP_REMITTANCE';
+export type PaymentDiscrepancyStatus =
+  | 'NONE'
+  | 'OVER_RECEIPT_VERIFIED'
+  | 'SHORT_RECEIPT_APPROVAL'
+  | 'SHORT_RECEIPT_APPROVED'
+  | 'SHORT_RECEIPT_REJECTED';
+
+export type PaymentAuditAction =
+  | 'SUBMITTED'
+  | 'VERIFIED_EXACT'
+  | 'VERIFIED_OVER_RECEIPT'
+  | 'SUBMITTED_SHORT_RECEIPT_FOR_APPROVAL'
+  | 'ADMIN_APPROVED_SHORT_RECEIPT'
+  | 'ADMIN_REJECTED_SHORT_RECEIPT'
+  | 'FLAGGED'
+  | 'UNFLAGGED';
+
+export interface PaymentAuditLogEntry {
+  id: string;
+  payment_id: string;
+  tenant_id?: string;
+  actor_id?: string;
+  actor_user_id?: string;
+  actor_name?: string;
+  actor_role: UserRole | string;
+  action: PaymentAuditAction;
+  submitted_amount: number;
+  verified_amount?: number | null;
+  variance?: number | null;
+  reason?: string | null;
+  mismatch_reason?: string | null;
+  notes?: string | null;
+  verification_note?: string | null;
+  previous_status?: Payment['status'] | string;
+  next_status?: Payment['status'] | string;
+  timestamp?: string;
+  created_at?: string;
+}
 
 export interface PaymentAllocation {
   invoice_id: string;
@@ -643,27 +970,50 @@ export interface Payment {
   id: string;
   tenant_id: string;
   payment_number: string;
-  retailer_id: string | null;
+  payment_purpose?: PaymentPurpose; // Omitted defaults to PARTY_CREDIT_SETTLEMENT
+  retailer_id: string | null; // For SALES_REP_REMITTANCE, holds the Sales Rep User.id or party ref
   retailer_name: string;
-  amount: number;
+  remitted_by_user_id?: string | null; // Sales Rep User.id for SALES_REP_REMITTANCE
+  remitted_by_name?: string | null;
+  linked_order_ids?: string[] | null; // Optional order tags for running-balance remittance
+  amount: number; // Effective ledger-credited amount (initially equals submitted_amount; updates to verified_amount once verified)
+  submitted_amount?: number; // Immutable original amount claimed by payer / field collector
+  verified_amount?: number | null; // Actual amount received & verified in bank/cash (or proposed during PENDING_ADMIN_APPROVAL)
+  amount_variance?: number | null; // verified_amount - submitted_amount
+  mismatch_reason?: string | null;
+  verification_note?: string | null;
+  discrepancy_status?: PaymentDiscrepancyStatus | null;
+  submitted_by_user_id?: string | null;
+  submitted_by_name?: string | null;
+  short_receipt_requested_by_user_id?: string | null;
+  short_receipt_requested_by_name?: string | null;
+  short_receipt_requested_at?: string | null;
+  verification_audit_log?: PaymentAuditLogEntry[];
   payment_mode: PaymentMode;
   reference_number: string; // UTR / UPI Ref / Cheque # / Cash Receipt #
   payment_date: string;
   matched_invoice_id: string | null;
   allocations?: PaymentAllocation[];
-  status: 'VERIFIED' | 'PENDING' | 'FLAGGED' | 'REJECTED';
+  status: 'VERIFIED' | 'PENDING' | 'PENDING_ADMIN_APPROVAL' | 'FLAGGED' | 'REJECTED';
+  collector_id?: string | null;
   collector_name?: string; // e.g. 'Agent Amit Kumar', 'Institutional Direct', 'Office Staff'
+  utr_number?: string | null;
+  party_id?: string | null;
   proof_url?: string; // e.g. 'UPI_Screenshot_Ref_90123.png'
   flag_reason?: string | null;
+  verified_by_user_id?: string | null;
+  verified_at?: string | null;
   bank_name?: string | null;
   cash_status?: 'IN_SAFE' | 'BANKED';
   notes?: string;
+  created_at?: string;
 }
 
 export type UserRole = 'ADMIN' | 'SUB_ADMIN' | 'BILLING' | 'ORDER_PUNCHER' | 'DISPATCHER' | 'ACCOUNTANT' | 'DISTRIBUTOR' | 'SALES_EXECUTIVE' | 'COMMISSION_AGENT' | 'DELIVERY_VAN_EXECUTIVE';
 
 export interface User {
   id: string;
+  user_code?: string;
   tenant_id: string;
   name: string;
   email?: string;
@@ -677,7 +1027,7 @@ export interface User {
   beat_name?: string | null;
   assigned_beat_ids?: string[]; // Multiple beats assigned (1 CA -> N Beats)
   billing_executive_id?: string | null; // Fixed mapping: CFS/Commission Agent, Sales Executive, or Distributor -> Billing Executive (Many-to-One)
-  platform: 'WEB' | 'MOBILE';
+  platform: 'WEB' | 'MOBILE' | 'BOTH';
   is_active?: boolean;
   credit_limit?: number;
   current_outstanding?: number;
@@ -687,11 +1037,45 @@ export interface User {
   fund_shortage?: number;
   credit_gate_enabled?: boolean;
   distributor_id?: string | null;
+  monthly_sales_target?: number; // Admin-assigned monthly sales target in INR for SALES_EXECUTIVE
+  target_month?: string | null; // Optional YYYY-MM tag
+  pending_remittance?: number; // Cached live stock-pickup pending cash remittance for SALES_EXECUTIVE
+  cfs_margin_rate_percent?: number; // Master default CFS margin % for COMMISSION_AGENT
+  cfs_company_margin_rates?: Record<string, number>; // Optional per-company margin % overrides for COMMISSION_AGENT
+  cfs_payout_cycle?: CfsPayoutCycle; // Payout cycle cadence for COMMISSION_AGENT
   crate_custody_balance?: number; // Running balance of standard crates held in transit/van
   last_crate_return_date?: string | null;
   last_crate_issue_date?: string | null;
   last_login_at?: string;
   firestore_doc_id?: string;
+}
+
+export type SalesRepRemittanceEntryType =
+  | 'STOCK_PICKUP_DEBIT'
+  | 'REMITTANCE_VERIFIED_CREDIT'
+  | 'STOCK_RETURN_CREDIT'
+  | 'ADMIN_ADJUSTMENT';
+
+export interface SalesRepRemittanceEntry {
+  id: string;
+  tenant_id: string;
+  sales_rep_id: string;
+  sales_rep_name: string;
+  entry_type: SalesRepRemittanceEntryType;
+  order_id?: string | null;
+  order_number?: string | null;
+  payment_id?: string | null;
+  payment_number?: string | null;
+  linked_order_ids?: string[] | null;
+  dispatch_point_id?: string | null;
+  dispatch_point_name?: string | null;
+  debit_amount: number;
+  credit_amount: number;
+  balance_after: number;
+  notes?: string;
+  created_by_user_id?: string | null;
+  created_by_name?: string | null;
+  created_at: string;
 }
 
 export type PartyLedgerEntryType =
@@ -705,6 +1089,7 @@ export interface PartyLedgerEntry {
   id: string;
   tenant_id: string;
   party_id: string;
+  user_code?: string | null;
   party_kind: 'RETAILER' | 'DISTRIBUTOR_INSTITUTION' | 'USER';
   party_name: string;
   entry_type: PartyLedgerEntryType;
@@ -713,6 +1098,7 @@ export interface PartyLedgerEntry {
   invoice_id?: string | null;
   invoice_number?: string | null;
   payment_id?: string | null;
+  payment_number?: string | null;
   debit_amount: number;
   credit_amount: number;
   balance_after: number;
@@ -725,6 +1111,109 @@ export interface PartyLedgerEntry {
   created_by_user_id?: string | null;
   created_by_name?: string | null;
   created_at: string;
+}
+
+export type CfsMarginLedgerEntryType = 'ORDER_MARGIN_ACCRUED' | 'PAYOUT_RELEASED';
+
+export type CfsMarginLedgerStatus =
+  | 'LOCKED_UNPAID_INVOICE'
+  | 'ELIGIBLE_FOR_PAYOUT'
+  | 'REQUESTED'
+  | 'APPROVED_FOR_PAYOUT'
+  | 'PAID';
+
+export type MarginPayoutMode = 'NEFT_RTGS' | 'UPI' | 'CHEQUE' | 'CASH';
+
+export interface CfsMarginLedgerEntry {
+  id: string; // Deterministic: cml_inv_<invoice_id> or cml_payout_<request_id>
+  tenant_id: string;
+  cfs_user_id: string;
+  cfs_user_code?: string | null;
+  cfs_name: string;
+  entry_type: CfsMarginLedgerEntryType;
+  order_id?: string | null;
+  order_number?: string | null;
+  invoice_id?: string | null;
+  invoice_number?: string | null;
+  company_id?: string | null;
+  company_name?: string | null;
+  retailer_id?: string | null;
+  retailer_name?: string | null;
+  gross_order_amount: number;
+  margin_rate_percent: number;
+  credit_amount: number; // Accrued margin (+)
+  debit_amount: number;  // Payout released (-)
+  status: CfsMarginLedgerStatus;
+  payout_request_id?: string | null;
+  payout_mode?: MarginPayoutMode | null;
+  utr_number?: string | null;
+  payout_date?: string | null;
+  notes?: string;
+  unlocked_at?: string | null;
+  created_by_user_id?: string | null;
+  created_by_name?: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export type MarginPayoutRequestStatus =
+  | 'PENDING_ADMIN_APPROVAL'
+  | 'APPROVED_FOR_PAYOUT'
+  | 'REJECTED'
+  | 'PAID';
+
+export interface MarginPayoutRequest {
+  id: string;
+  tenant_id: string;
+  request_number: string;
+  cfs_user_id: string;
+  cfs_user_code?: string | null;
+  cfs_name: string;
+  payout_cycle: CfsPayoutCycle;
+  ledger_entry_ids: string[];
+  order_ids: string[];
+  invoice_ids: string[];
+  total_gross_amount: number;
+  total_margin_amount: number;
+  status: MarginPayoutRequestStatus;
+  requested_by_user_id: string;
+  requested_by_name: string;
+  requested_by_role?: UserRole | string;
+  requested_at: string;
+  reviewed_by_user_id?: string | null;
+  reviewed_by_name?: string | null;
+  reviewed_by_role?: UserRole | string | null;
+  reviewed_at?: string | null;
+  rejection_reason?: string | null;
+  disbursed_by_user_id?: string | null;
+  disbursed_by_name?: string | null;
+  payout_mode?: MarginPayoutMode | null;
+  utr_number?: string | null;
+  payout_date?: string | null;
+  notes?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CfsMarginSummary {
+  cfs_user_id: string;
+  cfs_user_code?: string | null;
+  cfs_name: string;
+  margin_rate_percent: number;
+  company_margin_rates?: Record<string, number>;
+  payout_cycle: CfsPayoutCycle;
+  locked_margin: number;
+  eligible_margin: number;
+  pending_approval_margin: number;
+  approved_ready_margin: number;
+  paid_margin_total: number;
+  net_unpaid_margin_balance: number;
+  total_gross_sales_invoiced: number;
+  locked_count: number;
+  eligible_count: number;
+  requested_count: number;
+  approved_count: number;
+  paid_count: number;
 }
 
 export interface AuthSession {

@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { useAppStore } from '../../data/store';
-import { AccountingSystem } from '../../types';
+import { AccountingSystem, CfsPayoutCycle } from '../../types';
 import { validateGSTIN, validateStoreName } from '../../utils/validators';
 import { isTenantSettingsAuthorized } from '../../utils/authClient';
+import { THEME_CLASSES } from '../../theme/tokens';
 import { Settings, Sliders, CheckCircle2, Shield, Palette, Building2, AlertCircle, Sun, Moon, ShieldAlert } from 'lucide-react';
 
 interface TenantSettingsModalProps {
@@ -22,30 +23,6 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
 
   const isAuthorized = isTenantSettingsAuthorized(currentUser);
 
-  if (!isAuthorized) {
-    return (
-      <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-        <div className="bg-slate-900 border border-rose-800 rounded-2xl max-w-md w-full p-6 text-center space-y-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
-          <div className="w-12 h-12 rounded-full bg-rose-950 border border-rose-700 text-rose-400 flex items-center justify-center mx-auto">
-            <ShieldAlert size={24} />
-          </div>
-          <div>
-            <h3 className="font-bold text-white text-base">Backend Team Access Only</h3>
-            <p className="text-xs text-slate-400 mt-1">
-              Tenant Settings are restricted to backend administrator with User ID <strong>7830260134</strong>.
-            </p>
-          </div>
-          <button
-            onClick={onClose}
-            className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-lg text-xs transition-colors"
-          >
-            Close
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   const [tenantName, setTenantName] = useState(activeTenant.name);
   const [accentColor, setAccentColor] = useState(activeTenant.accent_color);
   const [gstin, setGstin] = useState(activeTenant.gstin);
@@ -54,23 +31,53 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
   const [creditDays, setCreditDays] = useState(activeTenantSettings.credit_days_threshold);
   const [claimDays, setClaimDays] = useState(activeTenantSettings.claim_recoverable_days);
   const [stockFreq, setStockFreq] = useState(activeTenantSettings.stock_count_frequency);
+  const [defaultCfsCycle, setDefaultCfsCycle] = useState<CfsPayoutCycle>(
+    activeTenantSettings.default_cfs_payout_cycle || 'WEEKLY'
+  );
   const [accountingSys, setAccountingSys] = useState<AccountingSystem>(activeTenantSettings.accounting_integration);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  if (!isAuthorized) {
+    return (
+      <div className={THEME_CLASSES.modalBackdrop}>
+        <div className="modal-panel border-destructive-border rounded-2xl max-w-md w-full p-6 text-center space-y-4">
+          <div className="w-12 h-12 rounded-full bg-destructive-subtle border border-destructive-border text-destructive-fg flex items-center justify-center mx-auto">
+            <ShieldAlert size={24} />
+          </div>
+          <div>
+            <h3 className="font-bold text-fg-emphasized text-base">Backend Team Access Only</h3>
+            <p className="text-xs text-fg-muted mt-1">
+              Tenant Settings are restricted to backend administrator with User ID <strong>7830260134</strong>.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className={`${THEME_CLASSES.buttonSecondary} w-full py-2`}
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const gstinStatus = validateGSTIN(gstin, false);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    setFeedback(null);
 
     const nameVal = validateStoreName(tenantName);
     if (!nameVal.isValid) {
-      alert(`Distributor Name Error:\n\n${nameVal.error}`);
+      setFeedback({ type: 'error', text: `Distributor Name Error: ${nameVal.error}` });
       return;
     }
 
     if (gstin.trim()) {
       const gVal = validateGSTIN(gstin, true);
       if (!gVal.isValid) {
-        alert(`GSTIN Registration Error:\n\n${gVal.error}`);
+        setFeedback({ type: 'error', text: `GSTIN Registration Error: ${gVal.error}` });
         return;
       }
     }
@@ -86,56 +93,76 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
       credit_days_threshold: creditDays,
       claim_recoverable_days: claimDays,
       stock_count_frequency: stockFreq,
+      default_cfs_payout_cycle: defaultCfsCycle,
       accounting_integration: accountingSys,
     });
 
-    alert(`Settings saved successfully for tenant "${tenantName}"!`);
-    onClose();
+    setFeedback({ type: 'success', text: `Settings saved successfully for "${nameVal.formatted}".` });
+    setTimeout(() => {
+      onClose();
+    }, 600);
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg p-6 text-slate-200 space-y-4 shadow-2xl">
-        <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-          <h2 className="text-base font-bold text-white flex items-center gap-2">
-            <Settings size={18} className="text-blue-400" />
-            Tenant Configuration & White-Label Rules
+    <div className={THEME_CLASSES.modalBackdrop}>
+      <div className="modal-panel rounded-2xl w-full max-w-lg p-6 text-fg space-y-4 max-h-[92vh] overflow-y-auto">
+        <div className="flex items-center justify-between pb-3 border-b border-border">
+          <h2 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
+            <Settings size={18} className="text-brand-fg" />
+            Tenant Configuration &amp; White-Label Rules
           </h2>
-          <button onClick={onClose} className="text-slate-400 hover:text-white text-xs font-bold">
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-fg-muted hover:text-fg text-xs font-bold p-1 rounded-lg hover:bg-muted cursor-pointer"
+          >
             ✕
           </button>
         </div>
 
+        {feedback && (
+          <div
+            className={`px-3 py-2.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+              feedback.type === 'success'
+                ? 'bg-success-subtle border-success-border text-success-fg'
+                : 'bg-destructive-subtle border-destructive-border text-destructive-fg'
+            }`}
+          >
+            {feedback.type === 'success' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+            <span>{feedback.text}</span>
+          </div>
+        )}
+
         <form onSubmit={handleSave} className="space-y-4 text-xs">
           {/* Section 1: Tenant Branding */}
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-3">
-            <div className="font-semibold text-white flex items-center gap-1.5 text-xs">
-              <Building2 size={14} className="text-blue-400" /> Tenant Branding & Identity
+          <div className="p-3 bg-muted border border-border rounded-xl space-y-3">
+            <div className="font-semibold text-fg-emphasized flex items-center gap-1.5 text-xs">
+              <Building2 size={14} className="text-brand-fg" /> Tenant Branding &amp; Identity
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-slate-300 mb-1">Distributor Name</label>
+                <label className="block text-fg-muted mb-1 font-medium">Distributor Name</label>
                 <input
                   type="text"
                   value={tenantName}
                   onChange={(e) => setTenantName(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  className={`${THEME_CLASSES.input} w-full py-1.5`}
                   required
                 />
               </div>
 
               <div>
-                <label className="block text-slate-300 mb-1 flex items-center justify-between">
+                <label className="block text-fg-muted mb-1 font-medium flex items-center justify-between">
                   <span>GSTIN Registration</span>
                   {gstin.length > 0 && (
                     <span className="text-[10px]">
                       {gstinStatus.isValid ? (
-                        <span className="text-emerald-400 font-semibold flex items-center gap-0.5">
+                        <span className="text-success-fg font-semibold flex items-center gap-0.5">
                           <CheckCircle2 size={11} /> Valid
                         </span>
                       ) : (
-                        <span className="text-rose-400 font-semibold flex items-center gap-0.5">
+                        <span className="text-destructive-fg font-semibold flex items-center gap-0.5">
                           <AlertCircle size={11} /> Invalid
                         </span>
                       )}
@@ -147,12 +174,12 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
                   maxLength={15}
                   value={gstin}
                   onChange={(e) => setGstin(e.target.value.toUpperCase().replace(/[\s-]/g, ''))}
-                  className={`w-full bg-slate-900 border rounded-lg px-2.5 py-1.5 text-white font-mono uppercase focus:outline-none ${
+                  className={`${THEME_CLASSES.input} w-full py-1.5 font-mono uppercase ${
                     gstin.length > 0
                       ? gstinStatus.isValid
-                        ? 'border-emerald-500 focus:border-emerald-400'
-                        : 'border-rose-500 focus:border-rose-400'
-                      : 'border-slate-700 focus:border-blue-500'
+                        ? 'border-success-solid'
+                        : 'border-destructive-solid'
+                      : ''
                   }`}
                   placeholder="27AAAAA0000A1Z5"
                 />
@@ -160,64 +187,64 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
             </div>
 
             <div>
-              <label className="block text-slate-300 mb-1">Tenant Accent Color</label>
+              <label className="block text-fg-muted mb-1 font-medium">Tenant Accent Color</label>
               <div className="flex items-center gap-2">
                 <input
                   type="color"
                   value={accentColor}
                   onChange={(e) => setAccentColor(e.target.value)}
-                  className="w-8 h-8 rounded border-0 bg-transparent cursor-pointer"
+                  className="w-8 h-8 rounded border border-border bg-transparent cursor-pointer"
                 />
-                <span className="font-mono text-slate-300">{accentColor}</span>
+                <span className="font-mono text-fg">{accentColor}</span>
               </div>
             </div>
           </div>
 
           {/* Section 2: Operational Thresholds */}
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-3">
-            <div className="font-semibold text-white flex items-center gap-1.5 text-xs">
-              <Sliders size={14} className="text-amber-400" /> Credit & Claims Threshold Rules
+          <div className="p-3 bg-muted border border-border rounded-xl space-y-3">
+            <div className="font-semibold text-fg-emphasized flex items-center gap-1.5 text-xs">
+              <Sliders size={14} className="text-warning-fg" /> Credit &amp; Claims Threshold Rules
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-slate-300 mb-1">Credit Limit Threshold (₹)</label>
+                <label className="block text-fg-muted mb-1 font-medium">Credit Limit Threshold (₹)</label>
                 <input
                   type="number"
                   value={creditLimit}
                   onChange={(e) => setCreditLimit(Number(e.target.value))}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                  className={`${THEME_CLASSES.input} w-full py-1.5 font-mono tabular-nums`}
                 />
               </div>
 
               <div>
-                <label className="block text-slate-300 mb-1">Credit Days Threshold</label>
+                <label className="block text-fg-muted mb-1 font-medium">Credit Days Threshold</label>
                 <input
                   type="number"
                   value={creditDays}
                   onChange={(e) => setCreditDays(Number(e.target.value))}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                  className={`${THEME_CLASSES.input} w-full py-1.5 font-mono tabular-nums`}
                 />
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-slate-300 mb-1">Claim Recoverable Window (Days)</label>
+                <label className="block text-fg-muted mb-1 font-medium">Claim Recoverable Window (Days)</label>
                 <input
                   type="number"
                   value={claimDays}
                   onChange={(e) => setClaimDays(Number(e.target.value))}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                  className={`${THEME_CLASSES.input} w-full py-1.5 font-mono tabular-nums`}
                 />
               </div>
 
               <div>
-                <label className="block text-slate-300 mb-1">Stock Tally Frequency</label>
+                <label className="block text-fg-muted mb-1 font-medium">Stock Tally Frequency</label>
                 <select
                   value={stockFreq}
                   onChange={(e) => setStockFreq(e.target.value as any)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  className={`${THEME_CLASSES.select} w-full py-1.5`}
                 >
                   <option value="DAILY">DAILY</option>
                   <option value="WEEKLY">WEEKLY</option>
@@ -226,17 +253,30 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
                 </select>
               </div>
             </div>
+
+            <div>
+              <label className="block text-fg-muted mb-1 font-medium">Default CFS Margin Payout Cycle</label>
+              <select
+                value={defaultCfsCycle}
+                onChange={(e) => setDefaultCfsCycle(e.target.value as CfsPayoutCycle)}
+                className={`${THEME_CLASSES.select} w-full py-1.5`}
+              >
+                <option value="WEEKLY">Weekly Payout Cycle</option>
+                <option value="BI_WEEKLY">Bi-Weekly (15 Days) Cycle</option>
+                <option value="MONTHLY">Monthly Payout Cycle</option>
+              </select>
+            </div>
           </div>
 
           {/* Section 3: Swappable Accounting Integration */}
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
-            <div className="font-semibold text-white flex items-center gap-1.5 text-xs">
-              <Shield size={14} className="text-emerald-400" /> Swappable Accounting Module
+          <div className="p-3 bg-muted border border-border rounded-xl space-y-2">
+            <div className="font-semibold text-fg-emphasized flex items-center gap-1.5 text-xs">
+              <Shield size={14} className="text-success-fg" /> Swappable Accounting Module
             </div>
             <select
               value={accountingSys}
               onChange={(e) => setAccountingSys(e.target.value as any)}
-              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-semibold"
+              className={`${THEME_CLASSES.select} w-full py-1.5 font-semibold`}
             >
               <option value="ZOHO">Zoho Finance / Books (Reference Tenant)</option>
               <option value="TALLY">Tally Prime ERP</option>
@@ -247,87 +287,80 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
           </div>
 
           {/* Section 4: Application UI Theme Selection */}
-          <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
-            <div className="font-semibold text-white flex items-center justify-between text-xs">
+          <div className="p-3 bg-muted border border-border rounded-xl space-y-2">
+            <div className="font-semibold text-fg-emphasized flex items-center justify-between text-xs">
               <span className="flex items-center gap-1.5">
-                <Palette size={14} className="text-purple-400" /> UI Theme Appearance
+                <Palette size={14} className="text-brand-fg" /> UI Theme Appearance
               </span>
-              <span className="text-[10px] text-slate-400 font-normal">
-                Select your preferred workspace visual theme
+              <span className="text-[10px] text-fg-muted font-normal">
+                Unified OKLCH Light &amp; Dark Modes
               </span>
             </div>
 
             <div className="grid grid-cols-2 gap-3 pt-1">
-              {/* Dark Theme Option */}
               <button
                 type="button"
                 onClick={() => setTheme('dark')}
-                className={`p-3 rounded-xl border text-left flex flex-col justify-between transition-all ${
+                className={`p-3 rounded-xl border text-left flex flex-col justify-between transition-colors cursor-pointer ${
                   theme === 'dark'
-                    ? 'bg-blue-600/15 border-blue-500 text-white shadow-sm ring-1 ring-blue-500/40'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    ? 'bg-brand-subtle border-brand-border text-fg-emphasized'
+                    : 'bg-surface border-border text-fg-muted hover:text-fg'
                 }`}
               >
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
-                    <div className="w-6 h-6 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-blue-400">
+                    <div className="w-6 h-6 rounded-lg bg-surface border border-border flex items-center justify-center text-brand-fg">
                       <Moon size={13} />
                     </div>
-                    <span className="font-bold text-xs text-white">Dark Theme</span>
+                    <span className="font-bold text-xs text-fg-emphasized">Dark Theme</span>
                   </div>
                   {theme === 'dark' && (
-                    <span className="text-[10px] font-semibold text-blue-400 bg-blue-500/10 px-1.5 py-0.5 rounded border border-blue-500/20">
-                      Active
-                    </span>
+                    <span className={THEME_CLASSES.badgeBrand}>Active</span>
                   )}
                 </div>
-                <p className="text-[10px] text-slate-400 leading-relaxed">
-                  Default high-contrast deep slate palette designed for low-light environments and enterprise control rooms.
+                <p className="text-[10px] text-fg-muted leading-relaxed">
+                  Deep cool-slate palette (#090B0E / #111419) engineered for low-light operations rooms.
                 </p>
               </button>
 
-              {/* Light Theme Option */}
               <button
                 type="button"
                 onClick={() => setTheme('light')}
-                className={`p-3 rounded-xl border text-left flex flex-col justify-between transition-all ${
+                className={`p-3 rounded-xl border text-left flex flex-col justify-between transition-colors cursor-pointer ${
                   theme === 'light'
-                    ? 'bg-[#EFF6FF] border-[#1E40AF] text-[#0F172A] shadow-xs ring-1 ring-[#1E40AF]/30'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    ? 'bg-brand-subtle border-brand-border text-fg-emphasized'
+                    : 'bg-surface border-border text-fg-muted hover:text-fg'
                 }`}
               >
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
-                    <div className="w-6 h-6 rounded-lg bg-white border border-[#CBD5E1] flex items-center justify-center text-[#1E40AF]">
+                    <div className="w-6 h-6 rounded-lg bg-surface border border-border flex items-center justify-center text-brand-fg">
                       <Sun size={13} />
                     </div>
-                    <span className="font-bold text-xs text-[#0F172A]">Executive Light</span>
+                    <span className="font-bold text-xs text-fg-emphasized">Executive Light</span>
                   </div>
                   {theme === 'light' && (
-                    <span className="text-[10px] font-semibold text-[#1E40AF] bg-[#EFF6FF] px-1.5 py-0.5 rounded border border-[#BFDBFE]">
-                      Active
-                    </span>
+                    <span className={THEME_CLASSES.badgeBrand}>Active</span>
                   )}
                 </div>
-                <p className="text-[10px] text-[#64748B] leading-relaxed">
-                  Haute-Minimalist Executive B2B palette with matte Slate 50 canvas (#F8FAFC), crisp white cards, Slate Ink typography, and Royal Blue accents (#1E40AF).
+                <p className="text-[10px] text-fg-muted leading-relaxed">
+                  Crisp off-white canvas (#F8FAFC), elevated white surfaces, and Cobalt Royal Blue accents.
                 </p>
               </button>
             </div>
           </div>
 
-
-          <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800">
+          <div className="flex items-center justify-end gap-2 pt-3 border-t border-border">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 bg-slate-800 text-slate-300 rounded-lg"
+              className={THEME_CLASSES.buttonSecondary}
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="px-5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-bold flex items-center gap-1.5"
+              className={THEME_CLASSES.buttonPrimary}
             >
               <CheckCircle2 size={14} /> Save Configuration
             </button>

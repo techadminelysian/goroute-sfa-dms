@@ -2,16 +2,20 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
 import { Order, OrderLine, SKU, Payment, PaymentMode, Retailer, Company, User as AppUser } from '../../types';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
+import { CompanyLogo } from '../common/CompanyLogo';
 import { MobileAlertsBanner } from './MobileAlertsBanner';
 import {
   applyCAMappingsToOrder,
+  calculateInclusiveLineTaxBreakdown,
   getOrderFinancialSummary,
   getAgentAssignedBeats,
   getAgentAssignedStores,
   isOrderInAgentBeats,
   getAllowedCompaniesForUser,
   getAllowedSkusForUser,
-  isFieldUserAccessLocked
+  isFieldUserAccessLocked,
+  recalculateOrderInclusiveTax,
+  resolveLineTaxRate,
 } from '../../utils/caRoutingLogic';
 import {
   getDispatchPickupBreakdown,
@@ -20,7 +24,15 @@ import {
   UNMAPPED_DISPATCH_POINT_ID,
   UNMAPPED_DISPATCH_POINT_LABEL
 } from '../../utils/dispatchRouting';
-import { computeUserLiveCreditProfile, PartyCreditProfile } from '../../utils/creditLedger';
+import { computeUserLiveCreditProfile, isCreditTrackedUserRole, PartyCreditProfile } from '../../utils/creditLedger';
+import {
+  computeCfsMarginSummary,
+  resolveCfsMarginRatePercent,
+  resolveCfsPayoutCycle,
+} from '../../utils/cfsMarginLedger';
+import {
+  computeSalesRepPerformanceMetrics,
+} from '../../utils/salesRepMetrics';
 import { fetchLivePartyCreditFromFirestore } from '../../firebase/firestoreService';
 import {
   validateGSTIN,
@@ -68,7 +80,10 @@ import {
   Boxes,
   RotateCcw,
   Languages,
-  Warehouse
+  Warehouse,
+  Target,
+  Coins,
+  Phone
 } from 'lucide-react';
 
 export const MobileAgentView: React.FC = () => {
@@ -84,16 +99,18 @@ export const MobileAgentView: React.FC = () => {
     orders = [],
     invoices = [],
     payments = [],
+    salesRepRemittanceLedger = [],
+    cfsMarginLedger = [],
+    marginPayoutRequests = [],
     users = [],
     currentUser,
     returnableAssetLedger = [],
-    recordDeliveryCrates,
     checkRetailerCrateAlert,
     getCrateAgingInfo,
     addOrder,
     updateOrder,
-    updateOrderStatus,
     addPayment,
+    submitSalesRepRemittance,
     addRetailer,
     language,
     setLanguage
@@ -137,8 +154,8 @@ export const MobileAgentView: React.FC = () => {
 
   const agentName = activeAgent?.name || 'Commission Agent';
 
-  // Live Party Credit Profile from Cloud Firestore for Distributors & CFS Users
-  const isCreditTrackedRole = activeAgent?.role === 'DISTRIBUTOR' || activeAgent?.role === 'COMMISSION_AGENT';
+  // Live Party Credit Profile from Cloud Firestore for Distributors & CFS Users ONLY (strictly disabled for Sales Execs)
+  const isCreditTrackedRole = isCreditTrackedUserRole(activeAgent?.role);
   const [firestoreCreditProfile, setFirestoreCreditProfile] = useState<PartyCreditProfile | null>(null);
   const [isCreditLoading, setIsCreditLoading] = useState<boolean>(false);
 
@@ -197,6 +214,8 @@ export const MobileAgentView: React.FC = () => {
     orders.length,
     invoices.length,
     payments.length,
+    cfsMarginLedger.length,
+    marginPayoutRequests.length,
     isCreditTrackedRole,
     activeTenantSettings?.credit_limit_default,
   ]);
@@ -246,8 +265,53 @@ export const MobileAgentView: React.FC = () => {
 
   // Active Tab
   const [activeTab, setActiveTab] = useState<
-    'NEW_ORDER' | 'MY_ORDERS' | 'COLLECT_PAYMENT' | 'MY_STORES' | 'PAYMENT_HISTORY'
+    'NEW_ORDER' | 'MY_ORDERS' | 'COLLECT_PAYMENT' | 'MY_STORES' | 'PAYMENT_HISTORY' | 'MY_MARGIN'
   >('NEW_ORDER');
+
+  const isCfsAgentActive = activeAgent?.role === 'COMMISSION_AGENT';
+
+  useEffect(() => {
+    if (!isCfsAgentActive && activeTab === 'MY_MARGIN') {
+      setActiveTab('NEW_ORDER');
+    }
+  }, [isCfsAgentActive, activeTab]);
+
+  const cfsMarginData = useMemo(() => {
+    if (!isCfsAgentActive || !activeAgent) return null;
+    const localEntries = (cfsMarginLedger || []).filter((e) => e.cfs_user_id === activeAgent.id);
+    const localRequests = (marginPayoutRequests || []).filter((r) => r.cfs_user_id === activeAgent.id);
+    const activeEntries =
+      localEntries.length > 0
+        ? localEntries
+        : firestoreCreditProfile?.cfs_margin_ledger || [];
+    const activeRequests =
+      localRequests.length > 0
+        ? localRequests
+        : firestoreCreditProfile?.margin_payout_requests || [];
+
+    const summary = computeCfsMarginSummary({
+      cfsUser: activeAgent,
+      ledgerEntries: activeEntries,
+      tenantSettings: activeTenantSettings,
+    });
+
+    return {
+      summary,
+      entries: [...activeEntries].sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      ),
+      requests: [...activeRequests].sort(
+        (a, b) => new Date(b.requested_at).getTime() - new Date(a.requested_at).getTime()
+      ),
+    };
+  }, [
+    isCfsAgentActive,
+    activeAgent,
+    cfsMarginLedger,
+    marginPayoutRequests,
+    firestoreCreditProfile,
+    activeTenantSettings,
+  ]);
 
   // Store Onboarding Modal State
   const [isOnboardStoreOpen, setIsOnboardStoreOpen] = useState(false);
@@ -289,23 +353,29 @@ export const MobileAgentView: React.FC = () => {
     { sku_id: string; quantity: number; unit_price: number }[]
   >([]);
 
-  // Delivery Modal State (SEPARATE from Payment Collection)
-  const [deliveryOrder, setDeliveryOrder] = useState<Order | null>(null);
-  const [receiverName, setReceiverName] = useState<string>('');
-  const [deliveryNotes, setDeliveryNotes] = useState<string>('Delivered at store counter in full condition');
-  const [deliveryCratesIssued, setDeliveryCratesIssued] = useState<number>(2);
-  const [deliveryCratesReturned, setDeliveryCratesReturned] = useState<number>(0);
+  // Sales Rep Remittance Submission Modal State
+  const [isRemittanceModalOpen, setIsRemittanceModalOpen] = useState(false);
+  const [remitAmountInput, setRemitAmountInput] = useState<string>('');
+  const [remitModeInput, setRemitModeInput] = useState<PaymentMode>('CASH');
+  const [remitRefInput, setRemitRefInput] = useState<string>('');
+  const [remitNotesInput, setRemitNotesInput] = useState<string>('');
+  const [remitLinkedOrderIds, setRemitLinkedOrderIds] = useState<string[]>([]);
+  const [remitFeedback, setRemitFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  // Helper to open delivery modal with auto-suggested standard crate quantity
-  const openDeliveryModal = (order: Order) => {
-    setDeliveryOrder(order);
-    setReceiverName(order.retailer_name_raw || '');
-    const totalUnits = (order.lines || []).reduce((acc, l) => acc + (l.quantity || 0), 0);
-    const suggested = Math.max(1, Math.ceil(totalUnits > 0 ? totalUnits / 20 : (order.total_amount || 2000) / 2000));
-    setDeliveryCratesIssued(suggested);
-    setDeliveryCratesReturned(0);
-    setDeliveryNotes('Delivered at store counter in full condition');
-  };
+  const isSalesExecutiveActive = activeAgent?.role === 'SALES_EXECUTIVE';
+
+  const salesRepPerfMetrics = useMemo(() => {
+    if (!isSalesExecutiveActive || !activeAgent) return null;
+    return computeSalesRepPerformanceMetrics({
+      rep: activeAgent,
+      orders,
+      payments,
+      remittanceLedger: salesRepRemittanceLedger,
+      users,
+      companies,
+      dispatchPoints,
+    });
+  }, [isSalesExecutiveActive, activeAgent, orders, payments, salesRepRemittanceLedger, users, companies, dispatchPoints]);
 
   // Payment Collection State (SEPARATE from Delivery)
   const [paymentRetailerId, setPaymentRetailerId] = useState<string>(agentAssignedStores[0]?.id || '');
@@ -898,6 +968,7 @@ export const MobileAgentView: React.FC = () => {
   // Mobile Consolidated Calculations
   const mobileOrderStats = useMemo(() => {
     let totalGross = 0;
+    let totalIncludedGst = 0;
     let totalUnits = 0;
     let totalSkusCount = 0;
     const companyBreakdowns: {
@@ -915,8 +986,11 @@ export const MobileAgentView: React.FC = () => {
       (group.lines || []).forEach((l) => {
         const sku = (skus || []).find((s) => s.id === l.sku_id);
         const price = sku?.selling_price || 0;
-        const lineTotal = (l.quantity || 0) * price;
+        const lineTotal = Math.round(((l.quantity || 0) * price) * 100) / 100;
+        const taxRate = resolveLineTaxRate({}, sku) ?? 0;
+        const breakdown = calculateInclusiveLineTaxBreakdown(lineTotal, taxRate);
         groupSubtotal += lineTotal;
+        totalIncludedGst += breakdown.gstAmount;
         groupUnits += l.quantity || 0;
         totalSkusCount += 1;
       });
@@ -934,8 +1008,8 @@ export const MobileAgentView: React.FC = () => {
       }
     });
 
-    const taxAmount = totalGross * 0.18;
-    const grandTotal = totalGross + taxAmount;
+    const grandTotal = Math.round(totalGross * 100) / 100;
+    const taxAmount = Math.round(Math.min(grandTotal, totalIncludedGst) * 100) / 100;
 
     // Live pickup dispatch point breakdown for current draft groups
     const dpBucketMap = new Map<
@@ -1086,10 +1160,8 @@ export const MobileAgentView: React.FC = () => {
       });
     });
 
-    const productSubtotal = allCompiledLines.reduce((s, l) => s + l.total, 0);
-    const combinedTax = Math.round(productSubtotal * 0.18 * 100) / 100;
-    const combinedTotal = Math.round((productSubtotal + combinedTax) * 100) / 100;
-    const hasBelow = allCompiledLines.some((l) => l.is_below_cost);
+    const inclusive = recalculateOrderInclusiveTax(allCompiledLines, skus, { useVerifiedQty: false });
+    const hasBelow = inclusive.lines.some((l) => l.is_below_cost);
 
     const assignedBEId = caMapping.billing_executive_id || activeAgent?.billing_executive_id || 'usr_billing_1';
     const assignedDPId = resolveDispatchPointIdForCompany(
@@ -1110,15 +1182,22 @@ export const MobileAgentView: React.FC = () => {
       beat_name: selectedRetailer?.beat_name || '',
       dispatch_point_id: assignedDPId,
       billing_executive_id: assignedBEId,
-      created_by_user_id: activeAgent?.id || caMapping.commission_agent_id,
-      commission_agent_id: caMapping.commission_agent_id || activeAgent?.id,
-      commission_agent_name: caMapping.commission_agent_name || activeAgent?.name || agentName,
+      created_by_user_id: activeAgent?.id || caMapping.commission_agent_id || '',
+      order_source_role: caMapping.order_source_role || activeAgent?.role || 'COMMISSION_AGENT',
+      order_raiser_name: caMapping.order_raiser_name || activeAgent?.name || agentName,
+      commission_agent_id: caMapping.commission_agent_id || null,
+      commission_agent_name: caMapping.commission_agent_name || undefined,
       order_date: today,
       delivery_date: tomorrow,
       status: 'PENDING_VERIFICATION',
-      total_amount: combinedTotal,
-      tax_amount: combinedTax,
-      lines: allCompiledLines,
+      total_amount: inclusive.totalAmount,
+      total_payable: inclusive.totalAmount,
+      tax_amount: inclusive.taxAmount,
+      gst_amount: inclusive.taxAmount,
+      taxable_subtotal: inclusive.taxableSubtotal,
+      gross_subtotal: inclusive.taxableSubtotal,
+      is_tax_inclusive: true,
+      lines: inclusive.lines,
       has_below_cost_lines: hasBelow,
       exception_comment: mobileVisitNotes.trim()
         ? `[Multi-Company: ${companyNames.join(', ')}] ${mobileVisitNotes}`
@@ -1156,6 +1235,11 @@ export const MobileAgentView: React.FC = () => {
     setMobileVisitNotes('');
   };
 
+  const isCompletedOrder = (ord: Pick<Order, 'status'>) =>
+    ord.status === 'DELIVERED' ||
+    ord.status === 'INVOICED' ||
+    ord.status === 'VERIFIED_AND_INVOICED';
+
   // Check if order has been verified by Billing Executive
   const isOrderVerifiedByBilling = (ord: Order) => {
     return (
@@ -1167,7 +1251,8 @@ export const MobileAgentView: React.FC = () => {
       ord.status === 'PRINCIPAL_DISPATCHED' ||
       ord.status === 'APPROVED' ||
       ord.status === 'DISPATCHED' ||
-      ord.status === 'INVOICED'
+      ord.status === 'INVOICED' ||
+      ord.status === 'VERIFIED_AND_INVOICED'
     );
   };
 
@@ -1298,15 +1383,18 @@ export const MobileAgentView: React.FC = () => {
       })
       .filter(Boolean) as OrderLine[];
 
-    const productSubtotal = compiledLines.reduce((sum, l) => sum + l.total, 0);
-    const taxAmount = Math.round(productSubtotal * 0.18 * 100) / 100;
-    const totalAmount = Math.round((productSubtotal + taxAmount) * 100) / 100;
-    const hasBelowCost = compiledLines.some((l) => l.is_below_cost);
+    const inclusive = recalculateOrderInclusiveTax(compiledLines, skus, { useVerifiedQty: false });
+    const hasBelowCost = inclusive.lines.some((l) => l.is_below_cost);
 
     const updatedData = {
-      lines: compiledLines,
-      total_amount: totalAmount,
-      tax_amount: taxAmount,
+      lines: inclusive.lines,
+      total_amount: inclusive.totalAmount,
+      total_payable: inclusive.totalAmount,
+      tax_amount: inclusive.taxAmount,
+      gst_amount: inclusive.taxAmount,
+      taxable_subtotal: inclusive.taxableSubtotal,
+      gross_subtotal: inclusive.taxableSubtotal,
+      is_tax_inclusive: true,
       has_below_cost_lines: hasBelowCost
     };
 
@@ -1317,48 +1405,6 @@ export const MobileAgentView: React.FC = () => {
     });
     setIsEditMode(false);
     alert(`Order ${selectedOrderForDetail.order_number} lines updated successfully!`);
-  };
-
-  // Handle Mark Order Delivery Action (SEPARATE from Payment)
-  const handleConfirmOrderDelivery = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!deliveryOrder) return;
-
-    if (!isOrderVerifiedByBilling(deliveryOrder)) {
-      alert(`Delivery Guard: Order ${deliveryOrder.order_number} is currently in "${deliveryOrder.status}" status. It must be verified by the Billing Executive before marking delivery.`);
-      setDeliveryOrder(null);
-      return;
-    }
-
-    // Record Returnable Asset Crate movements
-    recordDeliveryCrates({
-      orderId: deliveryOrder.id,
-      cratesIssued: Math.max(0, Number(deliveryCratesIssued) || 0),
-      cratesReturned: Math.max(0, Number(deliveryCratesReturned) || 0),
-      agentId: activeAgent?.id,
-      retailerId: deliveryOrder.retailer_id || undefined,
-      notes: deliveryNotes,
-    });
-
-    updateOrderStatus(deliveryOrder.id, 'DELIVERED');
-    if (selectedOrderForDetail && selectedOrderForDetail.id === deliveryOrder.id) {
-      setSelectedOrderForDetail({ ...selectedOrderForDetail, status: 'DELIVERED' });
-    }
-
-    const choice = confirm(
-      `Order ${deliveryOrder.order_number} successfully marked DELIVERED!\nCrates Handled: +${deliveryCratesIssued} issued, -${deliveryCratesReturned} returned.\n\nWould you like to collect payment for ${deliveryOrder.retailer_name_raw} now?`
-    );
-
-    if (choice && deliveryOrder.retailer_id) {
-      setPaymentRetailerId(deliveryOrder.retailer_id);
-      setPaymentOrderId(deliveryOrder.id);
-      setPaymentAmount(String(deliveryOrder.total_amount));
-      setActiveTab('COLLECT_PAYMENT');
-      setSelectedOrderForDetail(null);
-    }
-
-    setDeliveryOrder(null);
-    setReceiverName('');
   };
 
   // Handle Submit Payment Collection (SEPARATE from Delivery)
@@ -1399,21 +1445,31 @@ export const MobileAgentView: React.FC = () => {
       retailer_id: paymentSelectedRetailer.id,
       retailer_name: paymentSelectedRetailer.name,
       amount: parsedAmount,
+      submitted_amount: parsedAmount,
+      verified_amount: null,
+      amount_variance: null,
+      discrepancy_status: 'NONE',
       payment_mode: paymentMode,
       reference_number: defaultRef,
       payment_date: new Date().toISOString().split('T')[0],
       matched_invoice_id: paymentOrderId !== 'GENERAL' ? paymentOrderId : null,
-      status: 'PENDING', // Sent to Account Executive for verification before crediting
-      collector_name: `Agent ${activeAgent?.name || 'Field Agent'} (Commission Agent)`,
+      status: 'PENDING', // Sent to Accounts verification queue before crediting
+      collector_name: activeAgent?.name || 'Field Agent',
+      submitted_by_user_id: activeAgent?.id || null,
+      submitted_by_name: activeAgent?.name || 'Field Agent',
       notes: paymentNotes,
-      bank_name: paymentBankName || null,
+      bank_name: paymentMode === 'CASH' ? null : (paymentBankName || null),
       cash_status: paymentMode === 'CASH' ? 'IN_SAFE' : undefined
     };
 
-    addPayment(newPayment);
+    const addRes = addPayment(newPayment);
+    if (addRes && !addRes.success) {
+      alert(`Payment Submission Rejected:\n\n${addRes.error || 'Duplicate or invalid reference number.'}`);
+      return;
+    }
 
     alert(
-      `Payment of ₹${parsedAmount.toLocaleString('en-IN')} (${paymentMode}) collected for ${paymentSelectedRetailer.name}!\n\n• Reference No: ${defaultRef}\n• Status: Submitted to Accountant Verification Queue.\n\nRetailer balance will be credited upon accountant approval.`
+      `Payment of ₹${parsedAmount.toLocaleString('en-IN')} (${paymentMode}) collected for ${paymentSelectedRetailer.name}!\n\n• Reference No: ${defaultRef}\n• Status: Submitted to Accountant Verification Queue.\n\nCustomer balance will be credited upon accountant approval.`
     );
 
     setPaymentRefNumber('');
@@ -1446,21 +1502,23 @@ export const MobileAgentView: React.FC = () => {
 
   const totalAllOrdersCount = searchedOrders.length;
   const totalPunchedOrdersCount = searchedOrders.filter(
-    (o) => o.status === 'CONFIRMED' || o.status === 'PUNCHED' || o.status === 'PUNCHED_TO_PRINCIPAL'
+    (o) => o.status === 'CONFIRMED' || o.status === 'PUNCHED_TO_PRINCIPAL'
   ).length;
-  const totalPendingOrdersCount = searchedOrders.filter((o) => o.status !== 'DELIVERED' && o.status !== 'CANCELLED').length;
-  const totalDeliveredOrdersCount = searchedOrders.filter((o) => o.status === 'DELIVERED').length;
+  const totalPendingOrdersCount = searchedOrders.filter(
+    (o) => !isCompletedOrder(o) && o.status !== 'CANCELLED'
+  ).length;
+  const totalDeliveredOrdersCount = searchedOrders.filter((o) => isCompletedOrder(o)).length;
 
   // Filter Agent Orders
   const myAgentOrders = searchedOrders.filter((o) => {
     if (orderStatusFilter === 'PUNCHED_TO_PRINCIPAL') {
-      return o.status === 'CONFIRMED' || o.status === 'PUNCHED_TO_PRINCIPAL' || o.status === 'PUNCHED';
+      return o.status === 'CONFIRMED' || o.status === 'PUNCHED_TO_PRINCIPAL';
     }
     if (orderStatusFilter === 'PENDING_DELIVERY') {
-      return o.status !== 'DELIVERED' && o.status !== 'CANCELLED';
+      return !isCompletedOrder(o) && o.status !== 'CANCELLED';
     }
     if (orderStatusFilter === 'DELIVERED') {
-      return o.status === 'DELIVERED';
+      return isCompletedOrder(o);
     }
     return true;
   });
@@ -1634,9 +1692,176 @@ export const MobileAgentView: React.FC = () => {
       )}
 
       {/* Mobile Alerts Banner for real-time BE push notifications */}
-      <MobileAlertsBanner />
+      <MobileAlertsBanner activeAgent={activeAgent} />
 
-      {/* Live Firestore Credit Profile Card for Logged-in Distributors & CFS Agents */}
+      {/* SALES EXECUTIVE HOME: Today's Sales, Target vs Sales, Pending Remittance & Dispatch Pickup Cards (ZERO Credit UI) */}
+      {isSalesExecutiveActive && salesRepPerfMetrics && (
+        <div className="space-y-3">
+          {remitFeedback && (
+            <div
+              className={`p-3 rounded-2xl border text-xs flex items-center justify-between gap-2 ${
+                remitFeedback.type === 'success'
+                  ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-200'
+                  : 'bg-rose-950/70 border-rose-500/40 text-rose-200'
+              }`}
+            >
+              <span>{remitFeedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setRemitFeedback(null)}
+                className="text-[10px] font-bold underline shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Top 2 Performance Cards: Today's Sales + Target vs. Sales */}
+          <div className="grid grid-cols-2 gap-2.5 text-xs">
+            <div className="p-3 rounded-2xl bg-slate-900 border border-emerald-500/30 space-y-1">
+              <div className="flex items-center justify-between text-[10px] text-emerald-300 font-bold uppercase tracking-wide">
+                <span>Today&apos;s Sales</span>
+                <ShoppingBag size={13} className="text-emerald-400" />
+              </div>
+              <div className="text-lg font-bold font-mono text-white">
+                ₹{salesRepPerfMetrics.todaysSales.toLocaleString('en-IN')}
+              </div>
+              <div className="text-[10px] text-slate-400">
+                {salesRepPerfMetrics.todaysOrderCount} Confirmed / Dispatched / Delivered
+              </div>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-slate-900 border border-cyan-500/30 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] text-cyan-300 font-bold uppercase tracking-wide">
+                <span>Target vs. Sales</span>
+                <Target size={13} className="text-cyan-400" />
+              </div>
+              <div className="flex items-baseline justify-between gap-1 font-mono">
+                <span className="text-sm font-bold text-white">
+                  ₹{salesRepPerfMetrics.mtdSales.toLocaleString('en-IN')}
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  / ₹{salesRepPerfMetrics.monthlyTarget.toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className={`h-full rounded-full ${
+                    salesRepPerfMetrics.targetAchievementPct >= 100 ? 'bg-emerald-500' : 'bg-cyan-500'
+                  }`}
+                  style={{ width: `${Math.min(100, salesRepPerfMetrics.targetAchievementPct)}%` }}
+                />
+              </div>
+              <div className="text-[10px] text-cyan-300 font-mono font-bold">
+                {salesRepPerfMetrics.targetAchievementPct}% MTD ({salesRepPerfMetrics.currentMonthStr})
+              </div>
+            </div>
+          </div>
+
+          {/* Pending Remittance Cash Accountability Card */}
+          <div className="p-3.5 rounded-2xl bg-slate-900 border border-amber-500/40 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-300 uppercase tracking-wide">
+                  <Coins size={14} className="text-amber-400" />
+                  <span>Pending Remittance</span>
+                </div>
+                <div className="text-xl font-bold font-mono text-white mt-0.5">
+                  ₹{salesRepPerfMetrics.pendingRemittance.toLocaleString('en-IN')}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setRemitAmountInput(
+                    salesRepPerfMetrics.pendingRemittance > 0
+                      ? String(salesRepPerfMetrics.pendingRemittance)
+                      : ''
+                  );
+                  setRemitModeInput('CASH');
+                  setRemitRefInput('');
+                  setRemitNotesInput('');
+                  setRemitLinkedOrderIds([]);
+                  setRemitFeedback(null);
+                  setIsRemittanceModalOpen(true);
+                }}
+                className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow-md shadow-amber-950/40 cursor-pointer shrink-0"
+              >
+                Submit Remittance
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center font-mono text-[10px] pt-1 border-t border-slate-800">
+              <div className="bg-slate-950/70 rounded-xl p-1.5">
+                <span className="text-slate-400 font-sans block">Stock Picked Up</span>
+                <span className="font-bold text-rose-300">
+                  ₹{salesRepPerfMetrics.totalDispatchedStockValue.toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="bg-slate-950/70 rounded-xl p-1.5">
+                <span className="text-slate-400 font-sans block">Verified Paid</span>
+                <span className="font-bold text-emerald-400">
+                  ₹{salesRepPerfMetrics.totalVerifiedRemitted.toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="bg-slate-950/70 rounded-xl p-1.5">
+                <span className="text-slate-400 font-sans block">Awaiting Check</span>
+                <span className="font-bold text-cyan-300">
+                  ₹{salesRepPerfMetrics.pendingVerificationRemittance.toLocaleString('en-IN')}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Ready for Pickup (Dispatch Point Visibility) Card */}
+          {salesRepPerfMetrics.readyForPickupOrders.length > 0 && (
+            <div className="p-3.5 rounded-2xl bg-cyan-950/40 border border-cyan-500/40 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-cyan-200 text-[11px] flex items-center gap-1.5">
+                  <Warehouse size={14} className="text-cyan-400" />
+                  Stock Ready for Pickup ({salesRepPerfMetrics.readyForPickupOrders.length})
+                </span>
+                <span className="text-[10px] font-mono text-cyan-300">PO / Depot Confirmed</span>
+              </div>
+              <div className="space-y-2">
+                {salesRepPerfMetrics.readyForPickupOrders.slice(0, 3).map((item) => (
+                  <div
+                    key={item.order.id}
+                    className="p-2.5 rounded-xl bg-slate-950/80 border border-cyan-800/40 space-y-1"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono font-bold text-white">{item.order.order_number}</span>
+                      <span className="font-mono font-bold text-emerald-400">
+                        ₹{Number(item.order.total_amount || 0).toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-300">{item.order.retailer_name_raw}</div>
+                    <div className="text-[10px] text-cyan-300 font-semibold flex items-center gap-1 pt-0.5">
+                      <Warehouse size={11} className="shrink-0" />
+                      <span>{item.dispatchPointName}</span>
+                    </div>
+                    {item.dispatchPointAddress && (
+                      <div className="text-[10px] text-slate-400 flex items-start gap-1">
+                        <MapPin size={10} className="shrink-0 mt-0.5 text-cyan-400" />
+                        <span>{item.dispatchPointAddress}</span>
+                      </div>
+                    )}
+                    {item.dispatchPointPhone && (
+                      <div className="text-[10px] text-slate-400 font-mono flex items-center gap-1">
+                        <Phone size={10} className="text-cyan-400" />
+                        <span>{item.dispatchPointPhone}</span>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Live Firestore Credit Profile Card for Logged-in Distributors & CFS Agents (Strictly hidden for Sales Execs) */}
       {isCreditTrackedRole && livePartyCredit && (
         <div
           className={`p-3 rounded-2xl border space-y-2 text-xs ${
@@ -1775,7 +2000,9 @@ export const MobileAgentView: React.FC = () => {
       </div>
 
       {/* Sub-Navigation Bar */}
-      <div className="grid grid-cols-5 gap-1 bg-slate-900 border border-slate-800 p-1 rounded-xl text-[10px] font-bold">
+      <div
+        className={`grid ${isCfsAgentActive ? 'grid-cols-6' : 'grid-cols-5'} gap-1 bg-slate-900 border border-slate-800 p-1 rounded-xl text-[10px] font-bold`}
+      >
         <button
           onClick={() => setActiveTab('NEW_ORDER')}
           className={`py-2 rounded-lg text-center transition-all flex flex-col items-center gap-0.5 ${
@@ -1785,7 +2012,7 @@ export const MobileAgentView: React.FC = () => {
           }`}
         >
           <Plus size={11} />
-          <span>{language === 'hi' ? '+ नया ऑर्डर' : '+ Order'}</span>
+          <span>{language === 'hi' ? '+ ऑर्डर' : '+ Order'}</span>
         </button>
 
         <button
@@ -1809,7 +2036,7 @@ export const MobileAgentView: React.FC = () => {
           }`}
         >
           <Wallet size={11} />
-          <span>{language === 'hi' ? 'भुगतान ₹' : 'Collect ₹'}</span>
+          <span>{language === 'hi' ? 'भुगतान' : 'Collect'}</span>
         </button>
 
         <button
@@ -1835,6 +2062,20 @@ export const MobileAgentView: React.FC = () => {
           <History size={11} />
           <span>{language === 'hi' ? 'इतिहास' : 'Log'}</span>
         </button>
+
+        {isCfsAgentActive && (
+          <button
+            onClick={() => setActiveTab('MY_MARGIN')}
+            className={`py-2 rounded-lg text-center transition-all flex flex-col items-center gap-0.5 ${
+              activeTab === 'MY_MARGIN'
+                ? 'bg-amber-600 text-white shadow'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Coins size={11} />
+            <span>{language === 'hi' ? 'मार्जिन' : 'Margin'}</span>
+          </button>
+        )}
       </div>
 
       {/* ------------------------------------------------------------- */}
@@ -2389,14 +2630,21 @@ export const MobileAgentView: React.FC = () => {
                     key={cb.company.id}
                     className="p-2 rounded bg-slate-900 border border-slate-800 flex items-center justify-between text-[11px]"
                   >
-                    <div>
-                      <div className="font-bold text-white">{cb.company.name}</div>
-                      <div className="text-[10px] text-slate-400 flex items-center gap-1">
-                        <Building size={10} className="text-purple-400" />
-                        {cb.skuCount} SKUs • {cb.unitsCount} pcs
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <CompanyLogo
+                        logoUrl={cb.company.logo_url}
+                        name={cb.company.name}
+                        code={cb.company.code}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-bold text-white truncate">{cb.company.name}</div>
+                        <div className="text-[10px] text-slate-400">
+                          {cb.skuCount} SKUs • {cb.unitsCount} pcs
+                        </div>
                       </div>
                     </div>
-                    <div className="font-mono font-bold text-emerald-400">
+                    <div className="font-mono font-bold text-emerald-400 shrink-0">
                       ₹{cb.subtotal.toLocaleString('en-IN')}
                     </div>
                   </div>
@@ -2528,7 +2776,7 @@ export const MobileAgentView: React.FC = () => {
                       </div>
                       <span
                         className={`px-2 py-0.5 rounded text-[9px] font-bold ${
-                          ord.status === 'DELIVERED'
+                          isCompletedOrder(ord)
                             ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                             : ord.status === 'CONFIRMED' || ord.status === 'PUNCHED_TO_PRINCIPAL'
                             ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
@@ -2537,7 +2785,9 @@ export const MobileAgentView: React.FC = () => {
                             : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                         }`}
                       >
-                        {ord.status === 'CONFIRMED'
+                        {ord.status === 'INVOICED' || ord.status === 'VERIFIED_AND_INVOICED'
+                          ? 'INVOICED'
+                          : ord.status === 'CONFIRMED'
                           ? ord.fulfillment_source === 'DEPOT_STOCK'
                             ? 'CONFIRMED (DEPOT STOCK)'
                             : 'CONFIRMED (PO)'
@@ -2610,9 +2860,9 @@ export const MobileAgentView: React.FC = () => {
                       >
                         <Edit2 size={12} /> Edit Lines
                       </button>
-                    ) : ord.status === 'DELIVERED' || ord.status === 'INVOICED' ? (
+                    ) : isCompletedOrder(ord) ? (
                       <div className="py-2 rounded-xl bg-slate-800 text-emerald-400 font-semibold text-[10px] flex items-center justify-center gap-1">
-                        <CheckCircle2 size={12} /> {ord.status === 'INVOICED' ? 'Invoiced' : 'Delivered'}
+                        <CheckCircle2 size={12} /> {ord.status === 'DELIVERED' ? 'Delivered' : 'Invoiced'}
                       </div>
                     ) : isOrderVerifiedByBilling(ord) ? (
                       <div
@@ -3090,261 +3340,261 @@ export const MobileAgentView: React.FC = () => {
                 No payment collections recorded for stores in your assigned beats.
               </div>
             ) : (
-              agentRelevantPayments.map((p) => (
-                <div
-                  key={p.id}
-                  className="p-3 bg-slate-900 border border-slate-800 rounded-2xl space-y-1.5"
-                >
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="font-bold text-white flex items-center gap-1">
-                        <Store size={12} className="text-purple-400" />
-                        {p.retailer_name}
+              agentRelevantPayments.map((p) => {
+                const submittedAmt = Number(p.submitted_amount ?? p.amount ?? 0);
+                const verifiedAmt = p.verified_amount != null ? Number(p.verified_amount) : null;
+                const hasMismatch = verifiedAmt !== null && Math.abs(verifiedAmt - submittedAmt) >= 0.01;
+                const displayAmt = p.status === 'VERIFIED' && verifiedAmt !== null ? verifiedAmt : Number(p.amount ?? submittedAmt);
+                const isPendingAdmin = p.status === 'PENDING_ADMIN_APPROVAL';
+                return (
+                  <div
+                    key={p.id}
+                    className="p-3 bg-slate-900 border border-slate-800 rounded-2xl space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="font-bold text-white flex items-center gap-1">
+                          <Store size={12} className="text-purple-400" />
+                          {p.retailer_name}
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-mono">
+                          {p.payment_number} | Mode: <strong>{p.payment_mode}</strong>
+                        </div>
                       </div>
-                      <div className="text-[10px] text-slate-400 font-mono">
-                        {p.payment_number} | Mode: <strong>{p.payment_mode}</strong>
-                      </div>
-                    </div>
 
-                    <div className="text-right">
-                      <div className="font-mono font-bold text-emerald-400 text-xs">
-                        ₹{(p.amount || 0).toLocaleString('en-IN')}
-                      </div>
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
-                          p.status === 'VERIFIED'
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                      <div className="text-right">
+                        <div className="font-mono font-bold text-emerald-400 text-xs">
+                          {hasMismatch && p.status === 'VERIFIED'
+                            ? `Verified ₹${verifiedAmt!.toLocaleString('en-IN')}`
+                            : `₹${displayAmt.toLocaleString('en-IN')}`}
+                        </div>
+                        {hasMismatch && (
+                          <div className="text-[9px] font-mono text-amber-300">
+                            {isPendingAdmin
+                              ? `Proposed ₹${verifiedAmt!.toLocaleString('en-IN')} / Submitted ₹${submittedAmt.toLocaleString('en-IN')}`
+                              : `Submitted ₹${submittedAmt.toLocaleString('en-IN')}`}
+                          </div>
+                        )}
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                            p.status === 'VERIFIED'
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                              : p.status === 'FLAGGED' || p.status === 'REJECTED'
+                              ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                              : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                          }`}
+                        >
+                          {p.status === 'VERIFIED'
+                            ? 'Verified & Credited'
+                            : isPendingAdmin
+                            ? 'Admin Verification Pending'
                             : p.status === 'FLAGGED'
-                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                            : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                        }`}
-                      >
-                        {p.status === 'PENDING'
-                          ? 'Awaiting AE Verification'
-                          : p.status === 'VERIFIED'
-                          ? 'AE Verified & Credited'
-                          : 'Flagged Mismatch'}
-                      </span>
+                            ? 'Flagged Mismatch'
+                            : p.status === 'REJECTED'
+                            ? 'Rejected'
+                            : 'Awaiting Verification'}
+                        </span>
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="p-2 bg-slate-950 rounded-xl text-[10px] text-slate-400 font-mono flex items-center justify-between border border-slate-800/80">
-                    <span>Ref: {p.reference_number}</span>
-                    <span>Date: {p.payment_date}</span>
+                    <div className="p-2 bg-slate-950 rounded-xl text-[10px] text-slate-400 font-mono flex items-center justify-between border border-slate-800/80">
+                      <span>Ref: {p.reference_number || 'CASH'}</span>
+                      <span>Date: {p.payment_date}</span>
+                    </div>
+
+                    {(p.mismatch_reason || p.verification_note || p.flag_reason) && (
+                      <div className="p-2 bg-amber-950/30 border border-amber-800/50 rounded-xl text-[10px] text-amber-200 space-y-0.5">
+                        {p.mismatch_reason && <div className="font-bold">Mismatch: {p.mismatch_reason}</div>}
+                        {(p.verification_note || p.flag_reason) && (
+                          <div>{p.verification_note || p.flag_reason}</div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
       )}
 
-      {/* MARK ORDER DELIVERY MODAL (SEPARATE FUNCTION FROM PAYMENT) */}
-      {deliveryOrder && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-5 text-slate-200 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <h3 className="font-bold text-white text-xs flex items-center gap-1.5">
-                <Truck size={15} className="text-amber-400" /> Confirm Order Delivery
-              </h3>
-              <button
-                onClick={() => setDeliveryOrder(null)}
-                className="p-1 rounded bg-slate-800 text-slate-400 hover:text-white"
-              >
-                <X size={14} />
-              </button>
+      {/* ------------------------------------------------------------- */}
+      {/* TAB 6: DEDICATED CFS MY MARGIN & PAYOUT TRACKER               */}
+      {/* ------------------------------------------------------------- */}
+      {activeTab === 'MY_MARGIN' && isCfsAgentActive && cfsMarginData && (
+        <div className="space-y-3 text-xs">
+          {/* Rate & Payout Cycle Banner */}
+          <div className="p-3 bg-slate-900 border border-amber-500/30 rounded-2xl space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase text-amber-400">
+                  Dedicated CFS Commission Ledger
+                </div>
+                <div className="text-sm font-bold text-white mt-0.5">
+                  Margin Rate: {resolveCfsMarginRatePercent(activeAgent)}% • {resolveCfsPayoutCycle(activeAgent, activeTenantSettings)} Cycle
+                </div>
+              </div>
+              <span className="px-2 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono font-bold text-[10px]">
+                {Object.keys(activeAgent.cfs_company_margin_rates || {}).length > 0
+                  ? `${Object.keys(activeAgent.cfs_company_margin_rates || {}).length} Co. Overrides`
+                  : 'Standard Rate'}
+              </span>
             </div>
+            <p className="text-[10px] text-slate-400 leading-relaxed">
+              Your invoice collection ledger stays at 100% gross value. Commission unlocks from{' '}
+              <strong className="text-amber-300">Locked</strong> to{' '}
+              <strong className="text-emerald-300">Eligible</strong> once verified customer payments settle 100% of the gross invoice.
+            </p>
+          </div>
 
-            <div className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl text-[11px] space-y-1">
-              <div>
-                Order #: <strong className="text-white font-mono">{deliveryOrder.order_number}</strong>
-              </div>
-              <div>
-                Store: <span className="text-slate-300 font-bold">{deliveryOrder.retailer_name_raw}</span>
-              </div>
-              <div>
-                Order Value: <span className="font-mono text-emerald-400 font-bold">₹{(deliveryOrder.total_amount || 0).toLocaleString('en-IN')}</span>
+          {/* 5 Lifecycle Summary Tiles */}
+          <div className="grid grid-cols-2 gap-2">
+            <div className="p-2.5 bg-slate-900 border border-slate-800 rounded-xl">
+              <div className="text-[9px] uppercase text-slate-400">Locked (Unpaid Inv)</div>
+              <div className="text-sm font-mono font-bold text-amber-400 mt-0.5 tabular-nums">
+                ₹{Math.round(cfsMarginData.summary.locked_margin).toLocaleString('en-IN')}
               </div>
             </div>
+            <div className="p-2.5 bg-slate-900 border border-slate-800 rounded-xl">
+              <div className="text-[9px] uppercase text-slate-400">Eligible Ready</div>
+              <div className="text-sm font-mono font-bold text-emerald-400 mt-0.5 tabular-nums">
+                ₹{Math.round(cfsMarginData.summary.eligible_margin).toLocaleString('en-IN')}
+              </div>
+            </div>
+            <div className="p-2.5 bg-slate-900 border border-slate-800 rounded-xl">
+              <div className="text-[9px] uppercase text-slate-400">Pending Approval</div>
+              <div className="text-sm font-mono font-bold text-blue-400 mt-0.5 tabular-nums">
+                ₹{Math.round(cfsMarginData.summary.pending_approval_margin).toLocaleString('en-IN')}
+              </div>
+            </div>
+            <div className="p-2.5 bg-slate-900 border border-slate-800 rounded-xl">
+              <div className="text-[9px] uppercase text-slate-400">Approved / Paid UTR</div>
+              <div className="text-sm font-mono font-bold text-white mt-0.5 tabular-nums">
+                ₹{Math.round(cfsMarginData.summary.approved_ready_margin + cfsMarginData.summary.paid_margin_total).toLocaleString('en-IN')}
+              </div>
+              <div className="text-[9px] text-emerald-400 font-mono">
+                Paid: ₹{Math.round(cfsMarginData.summary.paid_margin_total).toLocaleString('en-IN')}
+              </div>
+            </div>
+          </div>
 
-            <form onSubmit={handleConfirmOrderDelivery} className="space-y-3 text-xs">
-              {/* Returnable Asset / Standard Crate Handover & Return Section */}
-              {(() => {
-                const targetDeliveryRetailer = retailers.find((r) => r.id === deliveryOrder.retailer_id);
-                const deliveryCrateAlert = checkRetailerCrateAlert(deliveryOrder.retailer_id || '');
-                const totalUnits = (deliveryOrder.lines || []).reduce((acc, l) => acc + (l.quantity || 0), 0);
-                const suggestedCount = Math.max(1, Math.ceil(totalUnits > 0 ? totalUnits / 20 : (deliveryOrder.total_amount || 2000) / 2000));
-                const storeCurrentBal = targetDeliveryRetailer?.crate_custody_balance || 0;
-                const projectedStoreBal = Math.max(0, storeCurrentBal + deliveryCratesIssued - deliveryCratesReturned);
-
-                return (
-                  <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2.5">
-                    <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
-                      <span className="text-[11px] font-bold text-amber-400 flex items-center gap-1.5">
-                        <Package size={14} /> Standard Crate Custody
-                      </span>
-                      <span className="text-[10px] font-mono text-slate-400">
-                        Store Balance: <strong className="text-white font-bold">{storeCurrentBal} crates</strong>
+          {/* Payout Requests / UTR History */}
+          {cfsMarginData.requests.length > 0 && (
+            <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl space-y-2">
+              <div className="text-[11px] font-bold text-slate-300 uppercase">
+                Payout Releases &amp; UTR History ({cfsMarginData.requests.length})
+              </div>
+              <div className="space-y-2">
+                {cfsMarginData.requests.map((req) => (
+                  <div
+                    key={req.id}
+                    className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-white">{req.request_number}</span>
+                      <span className="font-mono font-bold text-emerald-400">
+                        ₹{Number(req.total_margin_amount || 0).toLocaleString('en-IN')}
                       </span>
                     </div>
-
-                    {/* Soft Warning if Retailer has High Deficit or Overdue Aging Leakage Alert */}
-                    {deliveryCrateAlert.hasWarning && (
-                      <div
-                        className={`p-2 rounded-lg border text-[11px] leading-snug flex items-start gap-1.5 ${
-                          deliveryCrateAlert.isCritical
-                            ? 'bg-rose-950/60 border-rose-500/50 text-rose-200'
-                            : 'bg-amber-950/60 border-amber-500/40 text-amber-200'
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-slate-400">
+                        {req.ledger_entry_ids.length} inv • {req.payout_cycle}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-bold ${
+                          req.status === 'PAID'
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : req.status === 'APPROVED_FOR_PAYOUT'
+                              ? 'bg-blue-500/20 text-blue-300'
+                              : req.status === 'REJECTED'
+                                ? 'bg-rose-500/20 text-rose-300'
+                                : 'bg-amber-500/20 text-amber-300'
                         }`}
                       >
-                        <AlertTriangle
-                          size={14}
-                          className={`shrink-0 mt-0.5 ${
-                            deliveryCrateAlert.isCritical ? 'text-rose-400' : 'text-amber-400'
-                          }`}
-                        />
-                        <div>
-                          <strong className="block font-bold">
-                            {deliveryCrateAlert.isCritical ? 'CRITICAL LEAKAGE ALERT' : 'Crate Deficit Soft Warning'}
-                          </strong>
-                          <span>{deliveryCrateAlert.message}</span>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="grid grid-cols-2 gap-2">
-                      {/* Crates Issued (Loaded out with Goods) */}
-                      <div className="space-y-1 bg-slate-900/80 p-2 rounded-lg border border-slate-800">
-                        <div className="flex items-center justify-between text-[10px]">
-                          <span className="text-slate-300 font-semibold">Crates Issued</span>
-                          <span className="text-[9px] text-blue-400 bg-blue-500/10 px-1 rounded font-mono">
-                            Auto: {suggestedCount}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setDeliveryCratesIssued(Math.max(0, deliveryCratesIssued - 1))}
-                            className="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center justify-center text-xs"
-                          >
-                            -
-                          </button>
-                          <input
-                            type="number"
-                            min="0"
-                            value={deliveryCratesIssued}
-                            onChange={(e) => setDeliveryCratesIssued(Math.max(0, parseInt(e.target.value) || 0))}
-                            className="w-full text-center bg-slate-950 border border-slate-700 rounded py-1 text-xs font-mono font-bold text-white focus:outline-none focus:border-blue-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setDeliveryCratesIssued(deliveryCratesIssued + 1)}
-                            className="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center justify-center text-xs"
-                          >
-                            +
-                          </button>
-                        </div>
-                        <span className="text-[9px] text-slate-500 block text-center">Handed over to retailer</span>
-                      </div>
-
-                      {/* Empty Crates Returned (Collected) */}
-                      <div className="space-y-1 bg-slate-900/80 p-2 rounded-lg border border-slate-800">
-                        <div className="flex items-center justify-between text-[10px]">
-                          <span className="text-slate-300 font-semibold">Empties Returned</span>
-                          {storeCurrentBal > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setDeliveryCratesReturned(storeCurrentBal)}
-                              className="text-[9px] text-emerald-400 underline hover:text-emerald-300 font-medium"
-                            >
-                              All ({storeCurrentBal})
-                            </button>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setDeliveryCratesReturned(Math.max(0, deliveryCratesReturned - 1))}
-                            className="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center justify-center text-xs"
-                          >
-                            -
-                          </button>
-                          <input
-                            type="number"
-                            min="0"
-                            value={deliveryCratesReturned}
-                            onChange={(e) => setDeliveryCratesReturned(Math.max(0, parseInt(e.target.value) || 0))}
-                            className="w-full text-center bg-slate-950 border border-slate-700 rounded py-1 text-xs font-mono font-bold text-emerald-400 focus:outline-none focus:border-emerald-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setDeliveryCratesReturned(deliveryCratesReturned + 1)}
-                            className="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center justify-center text-xs"
-                          >
-                            +
-                          </button>
-                        </div>
-                        <span className="text-[9px] text-slate-500 block text-center">Collected from retailer</span>
-                      </div>
-                    </div>
-
-                    {/* Net Balance Preview */}
-                    <div className="p-2 bg-slate-900 rounded-lg text-[10px] flex items-center justify-between text-slate-400 border border-slate-800 font-medium">
-                      <span>Store Custody After Delivery:</span>
-                      <span className="font-mono font-bold text-amber-300">
-                        {projectedStoreBal} Standard Crates
+                        {req.status}
                       </span>
                     </div>
+                    {req.status === 'PAID' && req.utr_number && (
+                      <div className="text-[10px] font-mono text-emerald-300">
+                        UTR: {req.utr_number} ({req.payout_mode}) • {req.payout_date}
+                      </div>
+                    )}
+                    {req.status === 'REJECTED' && req.rejection_reason && (
+                      <div className="text-[10px] text-rose-300">
+                        Reason: {req.rejection_reason}
+                      </div>
+                    )}
                   </div>
-                );
-              })()}
-
-              <div>
-                <label className="block text-[10px] text-slate-400 mb-1 font-semibold">
-                  Store Receiver Staff / Owner Name
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Ramesh Kumar (Store Owner)"
-                  value={receiverName}
-                  onChange={(e) => setReceiverName(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-xs text-white"
-                  required
-                />
+                ))}
               </div>
+            </div>
+          )}
 
-              <div>
-                <label className="block text-[10px] text-slate-400 mb-1 font-semibold">
-                  Delivery Notes / Remark
-                </label>
-                <textarea
-                  rows={2}
-                  value={deliveryNotes}
-                  onChange={(e) => setDeliveryNotes(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-xs text-white"
-                />
-              </div>
+          {/* Order-wise Margin Accrual Breakdown */}
+          <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl space-y-2">
+            <div className="text-[11px] font-bold text-slate-300 uppercase">
+              Order-Wise Commission Ledger ({cfsMarginData.entries.length})
+            </div>
 
-              <div className="p-2 bg-amber-950/30 border border-amber-500/30 rounded-xl text-[10px] text-amber-300">
-                Note: Delivery function is distinct. Payment collection can be completed separately anytime.
+            {cfsMarginData.entries.length === 0 ? (
+              <div className="p-4 text-center text-slate-500">
+                No margin accruals recorded yet. Accruals appear automatically when your orders are invoiced.
               </div>
-
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setDeliveryOrder(null)}
-                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-extrabold text-xs shadow-md shadow-amber-900/30 flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <CheckCircle2 size={15} /> Confirm Delivered
-                </button>
+            ) : (
+              <div className="space-y-2">
+                {cfsMarginData.entries.map((ent) => {
+                  const isAccrual = ent.entry_type === 'ORDER_MARGIN_ACCRUED';
+                  return (
+                    <div
+                      key={ent.id}
+                      className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl space-y-1"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-mono font-bold text-white">
+                            {isAccrual ? ent.invoice_number || ent.invoice_id : 'PAYOUT RELEASED'}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {isAccrual
+                              ? `${ent.retailer_name || 'Outlet'} • Gross ₹${Number(ent.gross_order_amount || 0).toLocaleString('en-IN')} @ ${ent.margin_rate_percent}%`
+                              : ent.notes || 'Margin Payout Debited'}
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div
+                            className={`font-mono font-bold ${
+                              isAccrual ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {isAccrual
+                              ? `+₹${Number(ent.credit_amount || 0).toLocaleString('en-IN')}`
+                              : `-₹${Number(ent.debit_amount || 0).toLocaleString('en-IN')}`}
+                          </div>
+                          <div
+                            className={`text-[9px] font-bold ${
+                              ent.status === 'LOCKED_UNPAID_INVOICE'
+                                ? 'text-amber-300'
+                                : ent.status === 'ELIGIBLE_FOR_PAYOUT' || ent.status === 'PAID'
+                                  ? 'text-emerald-300'
+                                  : 'text-blue-300'
+                            }`}
+                          >
+                            {ent.status === 'LOCKED_UNPAID_INVOICE'
+                              ? 'Locked (Unlocks at 100% Paid)'
+                              : ent.status}
+                          </div>
+                        </div>
+                      </div>
+                      {ent.utr_number && (
+                        <div className="text-[10px] font-mono text-emerald-300">
+                          {ent.payout_mode} • UTR: {ent.utr_number}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            </form>
+            )}
           </div>
         </div>
       )}
@@ -3432,7 +3682,7 @@ export const MobileAgentView: React.FC = () => {
                     >
                       <Edit2 size={12} /> Edit Order Lines
                     </button>
-                  ) : selectedOrderForDetail.status !== 'DELIVERED' ? (
+                  ) : !isCompletedOrder(selectedOrderForDetail) ? (
                     <span className="text-[10px] text-emerald-400 font-bold px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 flex items-center gap-1">
                       <Lock size={10} /> Verified by Billing (Read-Only)
                     </span>
@@ -3471,19 +3721,19 @@ export const MobileAgentView: React.FC = () => {
                 </div>
 
                 {(() => {
-                  const fin = getOrderFinancialSummary(selectedOrderForDetail);
+                  const fin = getOrderFinancialSummary(selectedOrderForDetail, skus);
                   return (
                     <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-1.5 text-xs">
                       <div className="flex justify-between text-slate-400">
-                        <span>Product Value:</span>
+                        <span>Product Value (Taxable):</span>
                         <span className="font-mono text-slate-200">
                           ₹{fin.productValue.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                         </span>
                       </div>
                       <div className="flex justify-between text-slate-400">
-                        <span>Applicable GST (18%):</span>
+                        <span>Included GST (SKU Itemized):</span>
                         <span className="font-mono text-amber-300 font-semibold">
-                          + ₹{fin.gstAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          Incl. ₹{fin.gstAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                         </span>
                       </div>
                       <div className="flex justify-between text-white font-bold pt-1.5 border-t border-slate-800">
@@ -3501,13 +3751,17 @@ export const MobileAgentView: React.FC = () => {
                   );
                 })()}
 
-                {/* Commission Agent Delivery Action Section - GATED BY BILLING VERIFICATION */}
-                {selectedOrderForDetail.status === 'DELIVERED' ? (
+                {/* Commission Agent Delivery Status Card */}
+                {isCompletedOrder(selectedOrderForDetail) ? (
                   <div className="p-3 bg-emerald-950/40 border border-emerald-500/40 rounded-xl space-y-2">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5 text-emerald-300 text-xs font-bold">
                         <CheckCircle2 size={15} className="text-emerald-400" />
-                        <span>Order Delivered to Store</span>
+                        <span>
+                          {selectedOrderForDetail.status === 'DELIVERED'
+                            ? 'Order Delivered to Store'
+                            : 'Order Delivered & Invoiced'}
+                        </span>
                       </div>
                       {selectedOrderForDetail.retailer_id && (
                         <button
@@ -4133,12 +4387,14 @@ export const MobileAgentView: React.FC = () => {
                             <div>
                               <span
                                 className={`px-1.5 py-0.2 rounded text-[9px] font-bold ${
-                                  ord.status === 'DELIVERED'
+                                  isCompletedOrder(ord)
                                     ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                                     : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                                 }`}
                               >
-                                {ord.status}
+                                {ord.status === 'INVOICED' || ord.status === 'VERIFIED_AND_INVOICED'
+                                  ? 'INVOICED'
+                                  : ord.status}
                               </span>
                             </div>
                           </div>
@@ -4156,7 +4412,7 @@ export const MobileAgentView: React.FC = () => {
                             }}
                             className="text-blue-400 hover:text-blue-300 font-bold flex items-center gap-1"
                           >
-                            <Eye size={12} /> View Details {ord.status !== 'DELIVERED' ? 'to Deliver' : ''} →
+                            <Eye size={12} /> View Details →
                           </button>
                         </div>
                       </div>
@@ -4288,6 +4544,179 @@ export const MobileAgentView: React.FC = () => {
                 Use Existing Store
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sales Rep Submit Remittance Modal */}
+      {isRemittanceModalOpen && isSalesExecutiveActive && activeAgent && salesRepPerfMetrics && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-amber-500/40 rounded-2xl w-full max-w-md p-5 text-slate-200 space-y-4 shadow-2xl my-6 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <div>
+                <span className="text-[10px] font-mono text-amber-400 uppercase font-bold">
+                  Overall Running Balance Remittance
+                </span>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Coins size={18} className="text-amber-400" />
+                  <span>Submit Cash / UPI Remittance</span>
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsRemittanceModalOpen(false)}
+                className="text-slate-400 hover:text-white font-bold text-xs"
+              >
+                ✕ Close
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs">
+              <span className="text-slate-400">Current Pending Remittance Balance:</span>
+              <span className="font-mono font-bold text-amber-300 text-sm">
+                ₹{salesRepPerfMetrics.pendingRemittance.toLocaleString('en-IN')}
+              </span>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const amt = Number(remitAmountInput);
+                if (!amt || amt <= 0) {
+                  setRemitFeedback({ type: 'error', message: 'Please enter a valid remittance amount > ₹0.' });
+                  return;
+                }
+                const res = submitSalesRepRemittance({
+                  repUserId: activeAgent.id,
+                  amount: amt,
+                  paymentMode: remitModeInput,
+                  referenceNumber: remitRefInput,
+                  linkedOrderIds: remitLinkedOrderIds,
+                  notes: remitNotesInput,
+                });
+                if (!res.success) {
+                  setRemitFeedback({ type: 'error', message: res.error || 'Failed to submit remittance.' });
+                  return;
+                }
+                setRemitFeedback({
+                  type: 'success',
+                  message: `Remittance ${res.payment?.payment_number} for ₹${amt.toLocaleString('en-IN')} submitted to Accountant / Admin for verification.`,
+                });
+                setIsRemittanceModalOpen(false);
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    Amount Remitted (₹) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    step="0.01"
+                    required
+                    value={remitAmountInput}
+                    onChange={(e) => setRemitAmountInput(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono font-bold outline-none focus:border-amber-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    Payment Mode
+                  </label>
+                  <select
+                    value={remitModeInput}
+                    onChange={(e) => setRemitModeInput(e.target.value as PaymentMode)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-bold outline-none focus:border-amber-400"
+                  >
+                    <option value="CASH">Cash Handover</option>
+                    <option value="UPI">Company UPI</option>
+                    <option value="NEFT_RTGS">Bank Transfer / NEFT</option>
+                    <option value="CHEQUE">Cheque</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                  Reference / Receipt / UTR Number
+                </label>
+                <input
+                  type="text"
+                  placeholder={remitModeInput === 'CASH' ? 'Cash voucher / handover receipt # (optional)' : 'Enter UTR / Transaction Ref #'}
+                  required={remitModeInput !== 'CASH'}
+                  value={remitRefInput}
+                  onChange={(e) => setRemitRefInput(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono outline-none focus:border-amber-400"
+                />
+              </div>
+
+              {salesRepPerfMetrics.dispatchedOrders.length > 0 && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    Optional Order Tags (Remits against Overall Balance)
+                  </label>
+                  <div className="max-h-28 overflow-y-auto space-y-1 p-2 rounded-xl bg-slate-950 border border-slate-800">
+                    {salesRepPerfMetrics.dispatchedOrders.map((ord) => {
+                      const checked = remitLinkedOrderIds.includes(ord.id);
+                      return (
+                        <label
+                          key={ord.id}
+                          className="flex items-center justify-between gap-2 text-[11px] cursor-pointer hover:bg-slate-900 px-1.5 py-1 rounded"
+                        >
+                          <span className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setRemitLinkedOrderIds((prev) =>
+                                  checked ? prev.filter((id) => id !== ord.id) : [...prev, ord.id]
+                                )
+                              }
+                            />
+                            <span className="font-mono text-white">{ord.order_number}</span>
+                            <span className="text-slate-400 truncate max-w-[120px]">{ord.retailer_name_raw}</span>
+                          </span>
+                          <span className="font-mono text-emerald-400">
+                            ₹{Number(ord.total_amount || 0).toLocaleString('en-IN')}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                  Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Cash handed over to Accounts desk / evening collection"
+                  value={remitNotesInput}
+                  onChange={(e) => setRemitNotesInput(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsRemittanceModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold"
+                >
+                  Submit Remittance
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

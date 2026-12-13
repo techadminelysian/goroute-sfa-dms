@@ -43,7 +43,9 @@
         "gstin": { "type": "string", "description": "Principal GSTIN" },
         "contact_person": { "type": "string", "description": "Company representative" },
         "email": { "type": "string", "description": "Company contact email" },
-        "phone": { "type": "string", "description": "Company phone" }
+        "phone": { "type": "string", "description": "Company phone" },
+        "dispatch_point_id": { "type": "string", "description": "Assigned Warehouse / Dispatch Point ID" },
+        "logo_url": { "type": "string", "description": "Optional Principal Company logo download URL (nullable in Firestore)" }
       }
     },
     "dispatch_points": {
@@ -57,7 +59,8 @@
         "address": { "type": "string", "description": "Physical facility address" },
         "supervisor_name": { "type": "string", "description": "Depot supervisor name" },
         "phone": { "type": "string", "description": "Facility contact phone" },
-        "dispatcher_user_id": { "type": "string", "description": "Assigned dispatcher user ID" }
+        "dispatcher_user_id": { "type": "string", "description": "Assigned dispatcher user ID" },
+        "is_central_warehouse": { "type": "boolean", "description": "True for Central Warehouse Hub (OFC-01); false for spoke depots receiving/sending closing stock transfers" }
       }
     },
     "skus": {
@@ -154,20 +157,94 @@
         "exception_flag": { "type": "string", "description": "Flag for credit breach or price deviation" },
         "exception_comment": { "type": "string", "description": "Approver explanation or audit note" },
         "source_type": { "type": "string", "description": "GT_AGENT | OFFICE_STAFF | APP_DIRECT_IMPORT" },
-        "order_invoicing_type": { "type": "string", "description": "UNREGISTERED_CASH | REGISTERED_GST - Invoicing classification marked by Billing Executive before approval" }
+        "order_invoicing_type": { "type": "string", "description": "UNREGISTERED_CASH | REGISTERED_GST - Invoicing classification marked by Billing Executive before approval" },
+        "dispatch_date": { "type": "string", "description": "D+1 scheduled dispatch date (YYYY-MM-DD IST)" },
+        "dispatch_batch_id": { "type": "string", "description": "Daily dispatch batch identifier (BATCH-YYYY-MM-DD)" },
+        "delivered_at": { "type": "string", "description": "ISO timestamp when delivery confirmed" },
+        "delivered_by": { "type": "string", "description": "Dispatcher / delivery executive identifier" },
+        "original_items": { "type": "array", "description": "Immutable pre-amendment snapshot of original order line items" },
+        "be_amended_items": { "type": "array", "description": "BE pre-PO audit log of SKU additions, removals, or quantity edits with mandatory amendment_reason" },
+        "final_billable_amount": { "type": "number", "description": "Authoritative billable total computed strictly from issued_qty x Admin SKU Master PTR" },
+        "invoice_id": { "type": "string", "description": "Linked generated invoice ID (locks order against pre-invoice dispatch corrections)" }
+      }
+    },
+    "inward_receipts": {
+      "title": "PO Inward Manifests",
+      "description": "Principal Purchase Order inward manifests scoped by tenant_id and dispatch_point_id",
+      "fields": {
+        "id": { "type": "string", "description": "Deterministic receipt ID (inw_<poId>)" },
+        "tenant_id": { "type": "string", "description": "Tenant ID" },
+        "dispatch_point_id": { "type": "string", "description": "Target warehouse dispatch point ID" },
+        "dispatch_point_name": { "type": "string", "description": "Target warehouse name" },
+        "po_id": { "type": "string", "description": "Linked Principal PO ID" },
+        "po_number": { "type": "string", "description": "Principal PO number" },
+        "company_id": { "type": "string", "description": "Principal company ID" },
+        "company_name": { "type": "string", "description": "Principal company name" },
+        "status": { "type": "string", "description": "PENDING | IN_TRANSIT | INWARDED | CANCELLED" },
+        "items": { "type": "array", "description": "Expected & received SKU line items" },
+        "total_quantity": { "type": "number", "description": "Total expected units" },
+        "total_amount": { "type": "number", "description": "Total landing valuation" },
+        "linked_order_ids": { "type": "array", "description": "Linked CONFIRMED order IDs" },
+        "created_at": { "type": "string", "description": "ISO creation timestamp" },
+        "updated_at": { "type": "string", "description": "ISO last update timestamp" }
+      }
+    },
+    "dispatch_allocations": {
+      "title": "D+1 Dispatch Batch Allocations",
+      "description": "Daily D+1 dispatch batch order allocations scoped by tenant_id and dispatch_point_id",
+      "fields": {
+        "id": { "type": "string", "description": "Deterministic allocation ID (da_<orderId>)" },
+        "tenant_id": { "type": "string", "description": "Tenant ID" },
+        "dispatch_point_id": { "type": "string", "description": "Assigned depot ID" },
+        "dispatch_point_name": { "type": "string", "description": "Assigned depot name" },
+        "dispatch_batch_id": { "type": "string", "description": "Daily D+1 batch ID (BATCH-YYYY-MM-DD)" },
+        "dispatch_date": { "type": "string", "description": "Scheduled dispatch date (YYYY-MM-DD)" },
+        "order_id": { "type": "string", "description": "Linked Order ID" },
+        "order_number": { "type": "string", "description": "Order number" },
+        "status": { "type": "string", "description": "QUEUED | DISPATCHED | DELIVERED | CANCELLED" },
+        "fulfillment_source": { "type": "string", "description": "PRINCIPAL_PO | DEPOT_STOCK" },
+        "retailer_id": { "type": "string", "description": "Party / Retailer ID" },
+        "retailer_name": { "type": "string", "description": "Party display name" },
+        "total_quantity": { "type": "number", "description": "Total units allocated" },
+        "total_amount": { "type": "number", "description": "Total value in INR" },
+        "lines": { "type": "array", "description": "Allocated SKU line breakdown" },
+        "updated_at": { "type": "string", "description": "ISO last update timestamp" }
+      }
+    },
+    "stock_transfers": {
+      "title": "Depot Closing Stock Transfers",
+      "description": "End-of-day closing stock transfers from spoke depots to Central Warehouse Hub (is_central_warehouse: true)",
+      "fields": {
+        "id": { "type": "string", "description": "Unique transfer ID" },
+        "tenant_id": { "type": "string", "description": "Tenant ID" },
+        "transfer_number": { "type": "string", "description": "Formatted transfer reference number" },
+        "source_dispatch_point_id": { "type": "string", "description": "Sending spoke depot ID" },
+        "source_dispatch_point_name": { "type": "string", "description": "Sending spoke depot name" },
+        "target_dispatch_point_id": { "type": "string", "description": "Receiving Central Warehouse ID" },
+        "target_dispatch_point_name": { "type": "string", "description": "Receiving Central Warehouse name" },
+        "status": { "type": "string", "description": "INITIATED | IN_TRANSIT | RECEIVED | COMPLETED | CANCELLED" },
+        "transfer_date": { "type": "string", "description": "Transfer date (YYYY-MM-DD)" },
+        "items": { "type": "array", "description": "Transferred SKU items with sent_qty and received_at_central_qty" },
+        "total_quantity": { "type": "number", "description": "Total transferred units" },
+        "sent_qty": { "type": "number", "description": "Total units dispatched from spoke depot" },
+        "received_at_central_qty": { "type": "number", "description": "Total units verified as received at Central Warehouse" },
+        "discrepancy_notes": { "type": "string", "description": "Explanation when sent_qty != received_at_central_qty" },
+        "created_at": { "type": "string", "description": "ISO creation timestamp" }
       }
     },
     "stock_ledger": {
       "title": "Depot Stock Ledger & Gate Passes",
-      "description": "Stock movements, inward factory docks, outward gate passes and digital proofs",
+      "description": "Stock movements, inward factory docks, outward gate passes, closing stock transfers, immutable corrections, and digital proofs",
       "fields": {
         "id": { "type": "string", "description": "Unique movement entry ID" },
         "tenant_id": { "type": "string", "description": "Tenant ID" },
         "dispatch_point_id": { "type": "string", "description": "Depot ID" },
         "company_id": { "type": "string", "description": "Principal company ID" },
         "sku_id": { "type": "string", "description": "SKU item ID" },
-        "entry_type": { "type": "string", "description": "INWARD | DISPATCH_OUT | ADJUSTMENT_DAMAGE | RETURN" },
+        "entry_type": { "type": "string", "description": "INWARD | DISPATCH_OUT | CLOSING_TRANSFER_OUT | CLOSING_TRANSFER_IN | ADJUSTMENT_DAMAGE | RETURN | INWARD_CORRECTION | DISPATCH_CORRECTION" },
         "quantity": { "type": "number", "description": "Recorded physical quantity" },
+        "delta_quantity": { "type": "number", "description": "Signed physical depot stock delta for correction entries (+ adds, - removes)" },
+        "correction_request_id": { "type": "string", "description": "Linked stock_correction_requests ID" },
         "expected_quantity": { "type": "number", "description": "Invoice / Challan expected quantity" },
         "variance_quantity": { "type": "number", "description": "Shortage or excess quantity" },
         "variance_reason": { "type": "string", "description": "Shortage / damage explanation" },
@@ -176,15 +253,61 @@
         "vehicle_number": { "type": "string", "description": "Freight or van vehicle number" },
         "recipient_type": { "type": "string", "description": "Recipient classification" },
         "recipient_name": { "type": "string", "description": "Receiver entity or driver name" },
+        "source_dispatch_point_id": { "type": "string", "description": "Source depot ID for closing transfers" },
+        "target_dispatch_point_id": { "type": "string", "description": "Destination hub ID for closing transfers" },
+        "transfer_id": { "type": "string", "description": "Linked stock_transfers doc ID" },
         "timestamp": { "type": "string", "description": "ISO timestamp of transaction" },
         "performed_by_user_id": { "type": "string", "description": "User who recorded entry" },
         "notes": { "type": "string", "description": "Audit notes" },
         "ack_status": { "type": "string", "description": "PENDING | RECEIVED | DISPUTED" },
-        "ack_type": { "type": "string", "description": "DIGITAL_SIGNATURE | OTP_PIN | PAPER_PHOTO | APP_CONFIRM" },
+        "ack_type": { "type": "string", "description": "DIGITAL_SIGNATURE | PAPER_PHOTO | APP_CONFIRM" },
         "ack_by_user_name": { "type": "string", "description": "Receiver signer name" },
         "ack_timestamp": { "type": "string", "description": "Time of receipt confirmation" },
         "proof_image_url": { "type": "string", "description": "Signed LR / Gate pass photo URL" },
         "signature_svg": { "type": "string", "description": "Digital captured signature vector data" }
+      }
+    },
+    "stock_correction_requests": {
+      "title": "Dispatcher Typo Correction Requests",
+      "description": "Maker-Checker approval queue for Dispatcher inward and pre-invoice order dispatch quantity typo corrections",
+      "fields": {
+        "id": { "type": "string", "description": "Unique correction request ID" },
+        "tenant_id": { "type": "string", "description": "Tenant ID" },
+        "dispatch_point_id": { "type": "string", "description": "Depot ID" },
+        "correction_type": { "type": "string", "description": "INWARD | DISPATCH" },
+        "status": { "type": "string", "description": "PENDING_ADMIN_APPROVAL | APPROVED | REJECTED" },
+        "sku_id": { "type": "string", "description": "SKU item ID" },
+        "sku_name": { "type": "string", "description": "SKU product name" },
+        "stock_ledger_entry_id": { "type": "string", "description": "Original stock_ledger doc ID being corrected" },
+        "order_id": { "type": "string", "description": "Linked Order ID for dispatch corrections" },
+        "order_number": { "type": "string", "description": "Linked Order number" },
+        "original_qty": { "type": "number", "description": "Original posted quantity" },
+        "corrected_qty": { "type": "number", "description": "Requested corrected quantity" },
+        "delta_qty": { "type": "number", "description": "Signed quantity difference (corrected_qty - original_qty)" },
+        "reason": { "type": "string", "description": "Mandatory Dispatcher correction reason" },
+        "challan_photo_url": { "type": "string", "description": "Mandatory challan or gate-pass photo proof URL" },
+        "requested_by_user_id": { "type": "string", "description": "Submitting Dispatcher user ID" },
+        "requested_by_name": { "type": "string", "description": "Submitting Dispatcher name" },
+        "requested_at": { "type": "string", "description": "ISO request timestamp" },
+        "reviewed_by_user_id": { "type": "string", "description": "Approving/rejecting ADMIN or SUB_ADMIN user ID" },
+        "reviewed_at": { "type": "string", "description": "ISO review timestamp" },
+        "rejection_reason": { "type": "string", "description": "Mandatory reason when REJECTED" }
+      }
+    },
+    "returnable_asset_ledger": {
+      "title": "Returnable Assets (Crates) Ledger",
+      "description": "Custody tracking of returnable crates/empties across dispatch points, agents, and retailers",
+      "fields": {
+        "id": { "type": "string", "description": "Unique entry ID" },
+        "tenant_id": { "type": "string", "description": "Tenant ID" },
+        "asset_sku_id": { "type": "string", "description": "Asset SKU ID" },
+        "holder_type": { "type": "string", "description": "COMMISSION_AGENT | AGENT | RETAILER | DISPATCH_POINT" },
+        "holder_id": { "type": "string", "description": "Holder ID" },
+        "movement_type": { "type": "string", "description": "ISSUED | RETURNED | AUDIT_ADJUSTMENT" },
+        "quantity": { "type": "number", "description": "Crate quantity moved" },
+        "dispatch_point_id": { "type": "string", "description": "Depot ID" },
+        "linked_order_id": { "type": "string", "description": "Linked Order ID" },
+        "timestamp": { "type": "string", "description": "ISO timestamp" }
       }
     },
     "invoices": {
@@ -212,7 +335,43 @@
         "is_locked": { "type": "boolean", "description": "Lock flag against further modifications" },
         "e_way_bill_no": { "type": "string", "description": "NIC e-Way bill number" },
         "irn_no": { "type": "string", "description": "e-Invoice IRN hash" },
-        "zoho_synced": { "type": "boolean", "description": "ERP synchronization status" }
+        "zoho_synced": { "type": "boolean", "description": "ERP synchronization status" },
+        "is_credit_note_discount": { "type": "boolean", "description": "True only after approved discount/CN deduction is posted" },
+        "credit_note_discount_amount": { "type": "number", "description": "Approved credit note discount deduction in INR" },
+        "credit_note_number": { "type": "string", "description": "Approved CN voucher number" },
+        "discount_approval_status": { "type": "string", "description": "PENDING_ADMIN_APPROVAL | APPROVED | REJECTED" },
+        "pending_discount_request_id": { "type": "string", "description": "Active credit_note_requests ID while awaiting review" }
+      }
+    },
+    "credit_note_requests": {
+      "title": "Discount & Credit Note Approval Requests",
+      "description": "Approval queue for BE-submitted invoice-time discounts and post-invoice credit notes requiring ADMIN or SUB_ADMIN sign-off",
+      "fields": {
+        "id": { "type": "string", "description": "Unique request ID (cnr_*)" },
+        "tenant_id": { "type": "string", "description": "Tenant ID" },
+        "source_type": { "type": "string", "description": "INVOICE_TIME_DISCOUNT | POST_INVOICE_CREDIT_NOTE" },
+        "invoice_id": { "type": "string", "description": "Target Invoice ID" },
+        "invoice_number": { "type": "string", "description": "Target Invoice number" },
+        "order_id": { "type": "string", "description": "Optional linked Order ID" },
+        "party_id": { "type": "string", "description": "Canonical party usr_* / dist_* / ret_* ID" },
+        "party_name": { "type": "string", "description": "Party display name" },
+        "gross_amount": { "type": "number", "description": "Gross invoice amount before discount" },
+        "discount_type": { "type": "string", "description": "FLAT | PERCENT" },
+        "discount_value": { "type": "number", "description": "Raw discount value" },
+        "discount_amount": { "type": "number", "description": "Calculated discount amount in INR" },
+        "proposed_net_amount": { "type": "number", "description": "Net invoice amount once approved" },
+        "credit_note_number": { "type": "string", "description": "Credit Note reference number" },
+        "reason": { "type": "string", "description": "Business justification" },
+        "status": { "type": "string", "description": "PENDING_ADMIN_APPROVAL | APPROVED | REJECTED" },
+        "requested_by_user_id": { "type": "string", "description": "Submitting user ID" },
+        "requested_by_name": { "type": "string", "description": "Submitting user name" },
+        "requested_by_role": { "type": "string", "description": "Submitting user role" },
+        "requested_at": { "type": "string", "description": "ISO timestamp of request" },
+        "reviewed_by_user_id": { "type": "string", "description": "Approving/rejecting ADMIN or SUB_ADMIN user ID" },
+        "reviewed_by_name": { "type": "string", "description": "Approving/rejecting user name" },
+        "reviewed_by_role": { "type": "string", "description": "ADMIN | SUB_ADMIN" },
+        "reviewed_at": { "type": "string", "description": "ISO timestamp of review" },
+        "rejection_reason": { "type": "string", "description": "Mandatory reason if REJECTED" }
       }
     },
     "claims": {
@@ -272,7 +431,7 @@
         "role": { "type": "string", "description": "ADMIN | BILLING | ORDER_PUNCHER | DISPATCHER | ACCOUNTANT | AGENT" },
         "company_scope": { "type": "array", "description": "Restricted company IDs, or empty for all" },
         "dispatch_point_id": { "type": "string", "description": "Assigned depot if dispatcher" },
-        "platform": { "type": "string", "description": "WEB | MOBILE" }
+        "platform": { "type": "string", "description": "WEB | MOBILE | BOTH (DISPATCHER uses BOTH with no OTP requirement)" }
       }
     }
   }

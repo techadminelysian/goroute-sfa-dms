@@ -1,4 +1,9 @@
 import { Company, DispatchPoint, Order, OrderLine, SKU, User } from '../types';
+import {
+  calculateInclusiveLineTaxBreakdown,
+  resolveEffectiveOrderSourceRole,
+  resolveLineTaxRate,
+} from './caRoutingLogic';
 
 export interface SplitDispatchBreakdown {
   dispatchPointId: string;
@@ -217,7 +222,7 @@ function recalculateLinesFinancials(
   companyIds: string[];
   hasBelowCost: boolean;
 } {
-  let subtotal = 0;
+  let grossTotalSum = 0;
   let totalTax = 0;
   let hasBelowCost = false;
   const companySet = new Set<string>();
@@ -242,28 +247,35 @@ function recalculateLinesFinancials(
         ? Math.round(Number(line.total) * 100) / 100
         : Math.round((gross - discountAmt) * 100) / 100;
 
-    const taxRate = sku?.tax_rate !== undefined ? Number(sku.tax_rate) : 18;
-    const lineTax = lineTotal * (taxRate / 100);
+    const resolvedRate = resolveLineTaxRate(line, sku);
+    const taxRate = resolvedRate !== null ? resolvedRate : 0;
+    const breakdown = calculateInclusiveLineTaxBreakdown(lineTotal, taxRate);
     const landing = Number(line.landing_price) || sku?.landing_price || 0;
     const isBelow = Boolean(line.is_below_cost) || (landing > 0 && unitPrice < landing);
 
     if (isBelow) hasBelowCost = true;
     if (compId) companySet.add(compId);
-    subtotal += lineTotal;
-    totalTax += lineTax;
+    grossTotalSum += breakdown.grossTotal;
+    totalTax += breakdown.gstAmount;
 
     return {
       ...line,
       company_id: compId || line.company_id,
       company_name: line.company_name || comp?.name || line.company_name,
-      total: lineTotal,
+      total: breakdown.grossTotal,
+      tax_rate: taxRate,
+      gst_percent: taxRate,
+      tax_amount: breakdown.gstAmount,
+      gst_amount: breakdown.gstAmount,
+      taxable_subtotal: breakdown.taxableSubtotal,
+      is_tax_inclusive: true,
       is_below_cost: isBelow,
     };
   });
 
-  const roundedSubtotal = Math.round(subtotal * 100) / 100;
-  const roundedTax = Math.round(totalTax * 100) / 100;
-  const roundedTotal = Math.round((roundedSubtotal + roundedTax) * 100) / 100;
+  const roundedTotal = Math.round(grossTotalSum * 100) / 100;
+  const roundedTax = Math.round(Math.min(roundedTotal, totalTax) * 100) / 100;
+  const roundedSubtotal = Math.round(Math.max(0, roundedTotal - roundedTax) * 100) / 100;
 
   return {
     lines: enrichedLines,
@@ -350,6 +362,7 @@ export function splitOrderByDispatchPoint(
 
     const {
       lines: financialsLines,
+      subtotal,
       taxAmount,
       totalAmount,
       companyIds,
@@ -380,7 +393,12 @@ export function splitOrderByDispatchPoint(
       lines: relinkedLines,
       total_amount: totalAmount,
       original_total_amount: totalAmount,
+      total_payable: totalAmount,
       tax_amount: taxAmount,
+      gst_amount: taxAmount,
+      taxable_subtotal: subtotal,
+      gross_subtotal: subtotal,
+      is_tax_inclusive: true,
       has_below_cost_lines: hasBelowCost,
       notes: order.notes ? `${order.notes} | ${splitNote}` : splitNote,
       exception_comment: order.exception_comment
@@ -464,13 +482,16 @@ export function getDispatchPickupBreakdown(
           ? Number(line.total)
           : qty * (Number(line.unit_price) || 0);
       const skuObj = skus.find((s) => s.id === line.sku_id);
-      const taxRate = skuObj?.tax_rate !== undefined ? Number(skuObj.tax_rate) : 18;
-      const lineTax = lineTotal * (taxRate / 100);
+      const resolvedRate = resolveLineTaxRate(line, skuObj);
+      const breakdown = calculateInclusiveLineTaxBreakdown(
+        lineTotal,
+        resolvedRate !== null ? resolvedRate : 0
+      );
 
       bucket.unitsCount += qty;
-      bucket.subtotal += lineTotal;
-      bucket.gstAmount += lineTax;
-      bucket.totalAmount += lineTotal + lineTax;
+      bucket.subtotal += breakdown.taxableSubtotal;
+      bucket.gstAmount += breakdown.gstAmount;
+      bucket.totalAmount += breakdown.grossTotal;
       byDpId.set(dpId, bucket);
     }
   }
@@ -510,25 +531,28 @@ function resolvePartyRaiserInfo(
   order: Order,
   users: User[] = []
 ): { roleLabel: 'CFS' | 'SR' | 'Distributor' | 'Direct'; raiserName: string } {
-  const sourceRole = order.order_source_role;
+  const effectiveRole = resolveEffectiveOrderSourceRole(order, users);
   const raiserUser = users.find(
-    (u) => u.id === order.created_by_user_id || u.id === order.commission_agent_id
+    (u) =>
+      u.id === order.created_by_user_id ||
+      u.firestore_doc_id === order.created_by_user_id ||
+      (effectiveRole === 'COMMISSION_AGENT' &&
+        (u.id === order.commission_agent_id || u.firestore_doc_id === order.commission_agent_id))
   );
-  const role = sourceRole || raiserUser?.role || '';
 
-  if (role === 'COMMISSION_AGENT' || (!role && order.commission_agent_id)) {
+  if (effectiveRole === 'COMMISSION_AGENT') {
     return {
       roleLabel: 'CFS',
       raiserName: order.commission_agent_name || order.order_raiser_name || raiserUser?.name || 'CFS',
     };
   }
-  if (role === 'SALES_EXECUTIVE') {
+  if (effectiveRole === 'SALES_EXECUTIVE') {
     return {
       roleLabel: 'SR',
       raiserName: order.order_raiser_name || raiserUser?.name || 'Sales Rep',
     };
   }
-  if (role === 'DISTRIBUTOR' || order.channel === 'DISTRIBUTOR') {
+  if (effectiveRole === 'DISTRIBUTOR') {
     return {
       roleLabel: 'Distributor',
       raiserName: order.order_raiser_name || raiserUser?.name || order.retailer_name_raw || 'Distributor',
@@ -792,8 +816,48 @@ export function resolveDispatchPointSupervisor(
 }
 
 /**
+ * Resolves whether a DispatchPoint is the Central Warehouse Hub receiving
+ * end-of-day closing stock transfers from spoke depots.
+ * Explicit boolean takes precedence; otherwise defaults OFC-01 / LSL Sector -11 Office
+ * to true and all spoke depots (KNP-02, SCP-03, HBP-04, NJP-05, etc.) to false.
+ */
+export function resolveDefaultIsCentralWarehouse(
+  code?: string | null,
+  name?: string | null,
+  explicitValue?: unknown
+): boolean {
+  if (typeof explicitValue === 'boolean') {
+    return explicitValue;
+  }
+  const normalizedCode = String(code || '').trim().toUpperCase();
+  const normalizedName = String(name || '').trim().toLowerCase();
+  if (/^OFC-?01$/.test(normalizedCode)) return true;
+  if (/lsl\s*sector\s*-?\s*11/.test(normalizedName)) return true;
+  return false;
+}
+
+export function normalizeDispatchPoint(
+  raw: Partial<DispatchPoint> & Record<string, any>,
+  docId?: string
+): DispatchPoint {
+  const code = String(raw.code || '').trim();
+  const name = String(raw.name || '').trim();
+  return {
+    ...(raw as DispatchPoint),
+    id: raw.id || docId || `dp_${Date.now()}`,
+    tenant_id: raw.tenant_id || 'tenant_ms_enterprises',
+    name,
+    code,
+    address: raw.address || '',
+    supervisor_name: raw.supervisor_name || 'No Supervisor',
+    phone: raw.phone || '',
+    is_central_warehouse: resolveDefaultIsCentralWarehouse(code, name, raw.is_central_warehouse),
+  };
+}
+
+/**
  * Synchronizes DispatchPoint supervisor metadata (`supervisor_name`, `dispatcher_user_id`, `phone`)
- * against the latest list of users (e.g., after Dispatcher creation, warehouse reassignment, or deletion).
+ * and ensures normalized `is_central_warehouse` flag across all depots.
  */
 export function syncDispatchPointsForUsers(
   dispatchPoints: DispatchPoint[],
@@ -807,13 +871,20 @@ export function syncDispatchPointsForUsers(
 
   const changedDispatchPoints: DispatchPoint[] = [];
 
-  const updatedDispatchPoints = (dispatchPoints || []).map((dp) => {
+  const updatedDispatchPoints = (dispatchPoints || []).map((rawDp) => {
     const isAffected =
       !filterSet ||
-      filterSet.has(dp.id) ||
-      Boolean(dp.dispatcher_user_id && !users.some((u) => u.id === dp.dispatcher_user_id && u.role === 'DISPATCHER' && u.dispatch_point_id === dp.id));
+      filterSet.has(rawDp.id) ||
+      Boolean(rawDp.dispatcher_user_id && !users.some((u) => u.id === rawDp.dispatcher_user_id && u.role === 'DISPATCHER' && u.dispatch_point_id === rawDp.id));
 
-    if (!isAffected) return dp;
+    if (!isAffected) {
+      return rawDp;
+    }
+
+    const dp =
+      typeof rawDp.is_central_warehouse === 'boolean'
+        ? rawDp
+        : normalizeDispatchPoint(rawDp, rawDp.id);
 
     const resolved = resolveDispatchPointSupervisor(dp, users);
     const nextDp: DispatchPoint = {
@@ -824,9 +895,10 @@ export function syncDispatchPointsForUsers(
     };
 
     const changed =
-      nextDp.supervisor_name !== dp.supervisor_name ||
-      nextDp.dispatcher_user_id !== dp.dispatcher_user_id ||
-      nextDp.phone !== dp.phone;
+      nextDp.supervisor_name !== rawDp.supervisor_name ||
+      nextDp.dispatcher_user_id !== rawDp.dispatcher_user_id ||
+      nextDp.phone !== rawDp.phone ||
+      nextDp.is_central_warehouse !== rawDp.is_central_warehouse;
 
     if (changed) {
       changedDispatchPoints.push(nextDp);

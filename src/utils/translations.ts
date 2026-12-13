@@ -227,8 +227,8 @@ export const translations = {
     hi: 'सकल योग (कुल)'
   },
   gstEstimated: {
-    en: 'GST (18% Estimated)',
-    hi: 'जीएसटी (GST 18%)'
+    en: 'Included GST (SKU Itemized)',
+    hi: 'शामिल जीएसटी (SKU अनुसार)'
   },
   consolidatedOrderValue: {
     en: 'Consolidated Order Value',

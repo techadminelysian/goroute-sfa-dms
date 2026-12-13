@@ -50,7 +50,27 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    match /inward_receipts/{receiptId} {
+      allow read, write: if true;
+    }
+
+    match /dispatch_allocations/{allocationId} {
+      allow read, write: if true;
+    }
+
+    match /stock_transfers/{transferId} {
+      allow read, write: if true;
+    }
+
     match /stock_ledger/{entryId} {
+      allow read, write: if true;
+    }
+
+    match /stock_correction_requests/{requestId} {
+      allow read, write: if true;
+    }
+
+    match /returnable_asset_ledger/{entryId} {
       allow read, write: if true;
     }
 
@@ -67,6 +87,30 @@ service cloud.firestore {
     }
 
     match /party_ledger/{entryId} {
+      allow read, write: if true;
+    }
+
+    match /cfs_margin_ledger/{entryId} {
+      allow read, write: if true;
+    }
+
+    match /margin_payout_requests/{requestId} {
+      allow read, write: if true;
+    }
+
+    match /credit_note_requests/{requestId} {
+      allow read, write: if true;
+    }
+
+    match /sales_rep_remittance_ledger/{entryId} {
+      allow read, write: if true;
+    }
+
+    match /workflow_notifications/{notificationId} {
+      allow read, write: if true;
+    }
+
+    match /payment_audit_logs/{logId} {
       allow read, write: if true;
     }
 

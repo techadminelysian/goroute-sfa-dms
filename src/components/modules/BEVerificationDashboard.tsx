@@ -1,16 +1,31 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
-import { Order, Retailer, User, DispatchPoint, OrderInvoicingType } from '../../types';
-import { isOrderAssignedToBE, isOrderUnassignedToAnyBE } from '../../utils/caRoutingLogic';
+import { Order, OrderLine, Retailer, User, DispatchPoint, OrderInvoicingType } from '../../types';
+import {
+  isOrderAssignedToBE,
+  isOrderUnassignedToAnyBE,
+  recalculateOrderInclusiveTax,
+  resolveEffectiveOrderSourceRole,
+  resolveLineTaxRate,
+  resolveMasterInclusivePtr,
+  resolveOrderPrePoEditable,
+} from '../../utils/caRoutingLogic';
 import { resolveOrderCreditExposure } from '../../utils/creditLedger';
 import {
   doesOrderBelongToDispatchPoint,
   getDispatchPointDisplayLabel,
+  getEffectiveLineCompanyId,
   resolveOrderPrimaryDispatchPointId,
   UNMAPPED_DISPATCH_POINT_ID,
   UNMAPPED_DISPATCH_POINT_LABEL,
 } from '../../utils/dispatchRouting';
+import {
+  buildSalesRepRemittanceSummaries,
+} from '../../utils/salesRepMetrics';
+import { resolveDisplayUserCode } from '../../utils/userCode';
 import { TestRunnerModal } from '../common/TestRunnerModal';
+import { TablePagination, AllowedPageSize } from '../common/TablePagination';
+import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import {
   CheckCircle2,
   AlertTriangle,
@@ -34,6 +49,9 @@ import {
   FileCheck,
   Coins,
   Receipt,
+  Plus,
+  Trash2,
+  X,
 } from 'lucide-react';
 
 interface BEVerificationDashboardProps {
@@ -45,6 +63,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
     orders = [],
     invoices = [],
     payments = [],
+    salesRepRemittanceLedger = [],
     users = [],
     retailers = [],
     distributors = [],
@@ -66,10 +85,16 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [selectedDPFilter, setSelectedDPFilter] = useState<string>('ALL');
   const [selectedRaiserRoleFilter, setSelectedRaiserRoleFilter] = useState<'ALL' | 'COMMISSION_AGENT' | 'SALES_EXECUTIVE' | 'DISTRIBUTOR' | 'INSTITUTIONAL' | 'DIRECT'>('ALL');
+  const [ordersPage, setOrdersPage] = useState<number>(1);
+  const [ordersPageSize, setOrdersPageSize] = useState<AllowedPageSize>(20);
+  const [expandedOrderIds, setExpandedOrderIds] = useState<Record<string, boolean>>({});
 
-  // Amendment & Partial Approval Modal
+  // Full SKU Line-Item Amendment & Approval Modal
   const [activeAmendingOrder, setActiveAmendingOrder] = useState<Order | null>(null);
-  const [amendedQuantities, setAmendedQuantities] = useState<Record<string, number>>({});
+  const [amendedDraftLines, setAmendedDraftLines] = useState<OrderLine[]>([]);
+  const [skuSearchQuery, setSkuSearchQuery] = useState<string>('');
+  const [selectedAddSkuId, setSelectedAddSkuId] = useState<string>('');
+  const [amendValidationError, setAmendValidationError] = useState<string | null>(null);
   const [approvalReason, setApprovalReason] = useState<string>('Approved within verified credit parameters');
   const [amendingInvoicingType, setAmendingInvoicingType] = useState<OrderInvoicingType>('REGISTERED_GST');
 
@@ -172,10 +197,14 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
 
       // 1b. Raiser Role Filter
       if (selectedRaiserRoleFilter !== 'ALL') {
-        const creatorUser = users.find((u) => u.id === (o.created_by_user_id || o.commission_agent_id));
-        const isDistClient = distributors.some((d) => d.id === o.retailer_id);
-        const resolvedRole = o.order_source_role || (creatorUser ? creatorUser.role : (isDistClient || o.channel === 'DISTRIBUTOR' ? 'DISTRIBUTOR' : (o.channel === 'INSTITUTIONAL' ? 'INSTITUTIONAL' : (o.source_type === 'BE_DIRECT' ? 'DIRECT' : 'COMMISSION_AGENT'))));
-        if (resolvedRole !== selectedRaiserRoleFilter) return false;
+        const resolvedRole = resolveEffectiveOrderSourceRole(o, users, distributors);
+        if (selectedRaiserRoleFilter === 'INSTITUTIONAL') {
+          if (o.channel !== 'INSTITUTIONAL') return false;
+        } else if (selectedRaiserRoleFilter === 'DIRECT') {
+          if (resolvedRole !== 'BE_DIRECT') return false;
+        } else if (resolvedRole !== selectedRaiserRoleFilter) {
+          return false;
+        }
       }
 
       // 2. DP Filter (Strictly resolved via Principal Company -> Dispatch Point)
@@ -215,15 +244,51 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
     });
   }, [orders, effectiveBEDeskFilter, users, distributors, selectedRaiserRoleFilter, selectedDPFilter, statusFilter, searchTerm]);
 
-  // Handle Opening Partial Approval / Amendment Modal
+  const totalOrderPages = Math.max(1, Math.ceil(filteredOrders.length / ordersPageSize));
+  const safeOrdersPage = Math.min(ordersPage, totalOrderPages);
+  const paginatedOrders = useMemo(() => {
+    const startIdx = (safeOrdersPage - 1) * ordersPageSize;
+    return filteredOrders.slice(startIdx, startIdx + ordersPageSize);
+  }, [filteredOrders, safeOrdersPage, ordersPageSize]);
+
+  useEffect(() => {
+    if (ordersPage > totalOrderPages) {
+      setOrdersPage(1);
+    }
+  }, [ordersPage, totalOrderPages]);
+
+  const toggleOrderExpanded = (orderId: string) => {
+    setExpandedOrderIds((prev) => ({
+      ...prev,
+      [orderId]: !prev[orderId],
+    }));
+  };
+
+  // Handle Opening Full SKU Line-Item Amendment Modal (Strictly Pre-PO)
   const handleOpenAmendmentModal = (order: Order) => {
+    if (!resolveOrderPrePoEditable(order.status)) {
+      setReassignmentFeedback({
+        type: 'error',
+        message: `Order #${order.order_number} (${order.status}) has passed Pre-PO verification and is permanently locked against BE edits.`,
+      });
+      return;
+    }
     setActiveAmendingOrder(order);
-    const initialQtyMap: Record<string, number> = {};
-    (order.lines || []).forEach((line) => {
-      initialQtyMap[line.sku_id] = line.verified_quantity ?? line.quantity;
+    const clonedLines: OrderLine[] = (order.lines || []).map((line) => {
+      const masterPtr = resolveMasterInclusivePtr(line, skus);
+      const qty = Math.max(1, Number(line.verified_quantity ?? line.quantity) || 1);
+      return {
+        ...line,
+        unit_price: masterPtr,
+        verified_quantity: qty,
+        total: Math.round(qty * masterPtr * 100) / 100,
+      };
     });
-    setAmendedQuantities(initialQtyMap);
-    setApprovalReason(order.be_approval_reason || 'Verified and approved with partial quantity amendment');
+    setAmendedDraftLines(clonedLines);
+    setSkuSearchQuery('');
+    setSelectedAddSkuId('');
+    setAmendValidationError(null);
+    setApprovalReason(order.be_approval_reason || '');
 
     const ret = retailers.find((r) => r.id === order.retailer_id);
     const defaultType: OrderInvoicingType =
@@ -231,31 +296,197 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
     setAmendingInvoicingType(defaultType);
   };
 
-  // Submit Partial Approval
+  // Active Principal Company SKU catalog available to add to the currently amended order
+  const availableCompanySkusForAmendment = useMemo(() => {
+    if (!activeAmendingOrder) return [];
+    const companyIdSet = new Set<string>();
+    if (activeAmendingOrder.company_id) companyIdSet.add(activeAmendingOrder.company_id);
+    (activeAmendingOrder.company_ids || []).forEach((cid) => {
+      if (cid) companyIdSet.add(cid);
+    });
+    (activeAmendingOrder.lines || []).forEach((l) => {
+      const cid = getEffectiveLineCompanyId(l, activeAmendingOrder, skus);
+      if (cid) companyIdSet.add(cid);
+    });
+
+    const alreadyAddedSkuIds = new Set(amendedDraftLines.map((l) => l.sku_id));
+    const activeCatalog = skus.filter(
+      (s) => s.sku_type !== 'RETURNABLE_ASSET' && (s as { is_active?: boolean }).is_active !== false
+    );
+    const companyScoped =
+      companyIdSet.size > 0
+        ? activeCatalog.filter((s) => companyIdSet.has(s.company_id))
+        : activeCatalog;
+    const pool = companyScoped.length > 0 ? companyScoped : activeCatalog;
+
+    const q = skuSearchQuery.trim().toLowerCase();
+    return pool.filter((s) => {
+      if (alreadyAddedSkuIds.has(s.id)) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        (s.code || '').toLowerCase().includes(q)
+      );
+    });
+  }, [activeAmendingOrder, amendedDraftLines, skus, skuSearchQuery]);
+
+  // Keep selectedAddSkuId synced with filtered catalog
+  useEffect(() => {
+    if (availableCompanySkusForAmendment.length === 0) {
+      setSelectedAddSkuId('');
+    } else if (!availableCompanySkusForAmendment.some((s) => s.id === selectedAddSkuId)) {
+      setSelectedAddSkuId(availableCompanySkusForAmendment[0].id);
+    }
+  }, [availableCompanySkusForAmendment, selectedAddSkuId]);
+
+  const handleAddSkuToAmendment = () => {
+    if (!activeAmendingOrder) return;
+    const targetSku = availableCompanySkusForAmendment.find((s) => s.id === selectedAddSkuId);
+    if (!targetSku) return;
+
+    const comp = companies.find((c) => c.id === targetSku.company_id);
+    const unitPrice = resolveMasterInclusivePtr(
+      { sku_id: targetSku.id, unit_price: Number(targetSku.selling_price) || 0 },
+      skus
+    );
+    const landingPrice = Number(targetSku.landing_price) || 0;
+    const taxRate = Number(targetSku.tax_rate) || 0;
+
+    const newLine: OrderLine = {
+      id: `line_${activeAmendingOrder.id}_${targetSku.id}_${Date.now()}`,
+      tenant_id: activeAmendingOrder.tenant_id,
+      order_id: activeAmendingOrder.id,
+      sku_id: targetSku.id,
+      sku_name: targetSku.name,
+      quantity: 1,
+      ordered_qty: 0,
+      verified_quantity: 1,
+      is_amended: true,
+      unit_price: unitPrice,
+      landing_price: landingPrice,
+      total: Math.round(unitPrice * 100) / 100,
+      discount_percentage: 0,
+      discount_amount: 0,
+      is_below_cost: unitPrice < landingPrice,
+      expected_claim_total: 0,
+      tax_rate: taxRate,
+      gst_percent: taxRate,
+      is_tax_inclusive: true,
+      company_id: targetSku.company_id,
+      company_name: comp?.name,
+    };
+
+    setAmendedDraftLines((prev) => [...prev, newLine]);
+    setAmendValidationError(null);
+    setSkuSearchQuery('');
+  };
+
+  const handleUpdateAmendmentQty = (skuId: string, rawVal: string) => {
+    const parsed = parseInt(rawVal, 10);
+    const safeQty = Number.isNaN(parsed) ? 1 : Math.max(1, parsed);
+    setAmendedDraftLines((prev) =>
+      prev.map((l) => {
+        if (l.sku_id !== skuId) return l;
+        const lockedPtr = resolveMasterInclusivePtr(l, skus);
+        return {
+          ...l,
+          unit_price: lockedPtr,
+          verified_quantity: safeQty,
+          total: Math.round(safeQty * lockedPtr * 100) / 100,
+        };
+      })
+    );
+    setAmendValidationError(null);
+  };
+
+  const handleRemoveSkuFromAmendment = (skuId: string) => {
+    if (amendedDraftLines.length <= 1) {
+      setAmendValidationError('Order must contain at least 1 SKU item.');
+      return;
+    }
+    setAmendedDraftLines((prev) => prev.filter((l) => l.sku_id !== skuId));
+    setAmendValidationError(null);
+  };
+
+  const hasDraftAmendments = useMemo(() => {
+    if (!activeAmendingOrder) return false;
+    const origLines = activeAmendingOrder.lines || [];
+    if (amendedDraftLines.length !== origLines.length) return true;
+    const origBySku = new Map(origLines.map((l) => [l.sku_id, Number(l.ordered_qty ?? l.quantity) || 0]));
+    return amendedDraftLines.some((l) => {
+      const origQty = origBySku.get(l.sku_id);
+      if (origQty === undefined) return true;
+      return Number(l.verified_quantity ?? l.quantity) !== origQty;
+    });
+  }, [activeAmendingOrder, amendedDraftLines]);
+
+  // Submit Full Amended Approval (Persists updated items & totals to Firestore + Server)
   const handleSubmitApproval = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeAmendingOrder) return;
 
-    const amendedLines = Object.entries(amendedQuantities).map(([skuId, qty]) => ({
-      sku_id: skuId,
-      verified_quantity: qty,
+    if (!resolveOrderPrePoEditable(activeAmendingOrder.status)) {
+      setAmendValidationError(
+        `Order #${activeAmendingOrder.order_number} (${activeAmendingOrder.status}) is permanently locked post-PO.`
+      );
+      return;
+    }
+
+    const validLines = amendedDraftLines.filter(
+      (l) => Number(l.verified_quantity ?? l.quantity) > 0
+    );
+    if (validLines.length === 0) {
+      setAmendValidationError('Cannot save an empty order. Add at least 1 SKU line item.');
+      return;
+    }
+
+    const trimmedReason = approvalReason.trim();
+    if (hasDraftAmendments && !trimmedReason) {
+      setAmendValidationError('Amendment Reason is mandatory when adding, removing, or modifying SKU quantities.');
+      return;
+    }
+
+    const amendedLinesPayload = validLines.map((line) => ({
+      sku_id: line.sku_id,
+      verified_quantity: Math.max(1, Number(line.verified_quantity ?? line.quantity) || 1),
+      quantity: line.quantity,
+      unit_price: resolveMasterInclusivePtr(line, skus),
+      sku_name: line.sku_name,
+      landing_price: line.landing_price,
+      tax_rate: resolveLineTaxRate(line, skus.find((s) => s.id === line.sku_id)) ?? 0,
+      company_id: line.company_id,
+      company_name: line.company_name,
     }));
 
     const approverBEId = activeAmendingOrder.billing_executive_id || effectiveCurrentBEId;
-    verifyAndApproveOrderByBilling(
+    const res = verifyAndApproveOrderByBilling(
       activeAmendingOrder.id,
       approverBEId,
-      approvalReason,
-      amendedLines,
+      trimmedReason || 'Verified and approved after BE order review',
+      amendedLinesPayload,
       amendingInvoicingType
     );
 
+    if (res && !res.success) {
+      setAmendValidationError(res.error || 'Unable to verify order.');
+      return;
+    }
+
     setActiveAmendingOrder(null);
+    setAmendedDraftLines([]);
+    setAmendValidationError(null);
     if (onOrderProcessed) onOrderProcessed();
   };
 
   // Direct Full Approval
   const handleDirectFullApproval = (order: Order) => {
+    if (!resolveOrderPrePoEditable(order.status)) {
+      setReassignmentFeedback({
+        type: 'error',
+        message: `Order #${order.order_number} (${order.status}) has already passed Pre-PO verification and is locked.`,
+      });
+      return;
+    }
     // If invoicing type already marked by BE on card
     if (order.order_invoicing_type) {
       const exposure = resolveOrderCreditExposure({
@@ -269,18 +500,23 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
         defaultCreditLimit: activeTenantSettings?.credit_limit_default,
       });
 
-      const reason = exposure.isExceeded
-        ? `Approved with Credit Limit Override (Fund Shortage: ₹${(exposure.fundShortage || 0).toLocaleString('en-IN')})`
-        : 'Approved in Full';
+      const reason =
+        exposure.creditTracked !== false && exposure.isExceeded
+          ? `Approved with Credit Limit Override (Fund Shortage: ₹${(exposure.fundShortage || 0).toLocaleString('en-IN')})`
+          : 'Approved in Full';
 
       const approverBEId = order.billing_executive_id || effectiveCurrentBEId;
-      verifyAndApproveOrderByBilling(
+      const res = verifyAndApproveOrderByBilling(
         order.id,
         approverBEId,
         reason,
         undefined,
         order.order_invoicing_type
       );
+      if (res && !res.success) {
+        setReassignmentFeedback({ type: 'error', message: res.error || 'Unable to approve order.' });
+        return;
+      }
       if (onOrderProcessed) onOrderProcessed();
     } else {
       // Must mark type before approving! Prompt BE in modal
@@ -293,6 +529,14 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
   // Confirm Approval from Invoicing Type Modal
   const handleConfirmApprovalWithInvoicingType = () => {
     if (!activeApprovingOrder || !selectedInvoicingTypeForApproval) return;
+    if (!resolveOrderPrePoEditable(activeApprovingOrder.status)) {
+      setReassignmentFeedback({
+        type: 'error',
+        message: `Order #${activeApprovingOrder.order_number} (${activeApprovingOrder.status}) is already locked post-PO.`,
+      });
+      setActiveApprovingOrder(null);
+      return;
+    }
     const exposure = resolveOrderCreditExposure({
       order: activeApprovingOrder,
       retailers,
@@ -304,12 +548,13 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
       defaultCreditLimit: activeTenantSettings?.credit_limit_default,
     });
 
-    const reason = exposure.isExceeded
-      ? `Approved with Credit Limit Override (Fund Shortage: ₹${(exposure.fundShortage || 0).toLocaleString('en-IN')})`
-      : 'Approved in Full';
+    const reason =
+      exposure.creditTracked !== false && exposure.isExceeded
+        ? `Approved with Credit Limit Override (Fund Shortage: ₹${(exposure.fundShortage || 0).toLocaleString('en-IN')})`
+        : 'Approved in Full';
 
     const approverBEId = activeApprovingOrder.billing_executive_id || effectiveCurrentBEId;
-    verifyAndApproveOrderByBilling(
+    const res = verifyAndApproveOrderByBilling(
       activeApprovingOrder.id,
       approverBEId,
       reason,
@@ -317,6 +562,10 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
       selectedInvoicingTypeForApproval
     );
     setActiveApprovingOrder(null);
+    if (res && !res.success) {
+      setReassignmentFeedback({ type: 'error', message: res.error || 'Unable to approve order.' });
+      return;
+    }
     if (onOrderProcessed) onOrderProcessed();
   };
 
@@ -358,27 +607,20 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
         newTaxAmount: 0,
         newTotal: 0,
         difference: 0,
-        hasReductions: false,
+        totalUnits: 0,
         revisedExposure: null as ReturnType<typeof resolveOrderCreditExposure> | null,
       };
     }
-    let newProductValue = 0;
-    let calculatedTax = 0;
-    let hasReductions = false;
 
-    (activeAmendingOrder.lines || []).forEach((line) => {
-      const q = amendedQuantities[line.sku_id] !== undefined ? amendedQuantities[line.sku_id] : line.quantity;
-      const lineVal = q * line.unit_price;
-      newProductValue += lineVal;
-      const sku = skus.find((s) => s.id === line.sku_id);
-      const taxRate = sku?.tax_rate !== undefined ? Number(sku.tax_rate) : 18;
-      calculatedTax += lineVal * (taxRate / 100);
-      if (q < line.quantity) hasReductions = true;
-    });
-
-    const newTaxAmount = Math.round(calculatedTax * 100) / 100;
-    const newTotal = Math.round((newProductValue + newTaxAmount) * 100) / 100;
-    const diff = activeAmendingOrder.total_amount - newTotal;
+    const inclusive = recalculateOrderInclusiveTax(amendedDraftLines, skus, { useVerifiedQty: true });
+    const newProductValue = inclusive.taxableSubtotal;
+    const newTaxAmount = inclusive.taxAmount;
+    const newTotal = inclusive.totalAmount;
+    const totalUnits = amendedDraftLines.reduce(
+      (s, l) => s + (Number(l.verified_quantity ?? l.quantity) || 0),
+      0
+    );
+    const diff = Math.round(((activeAmendingOrder.total_amount || 0) - newTotal) * 100) / 100;
     const revisedExposure = resolveOrderCreditExposure({
       order: activeAmendingOrder,
       overrideOrderValue: newTotal,
@@ -390,8 +632,8 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
       payments,
       defaultCreditLimit: activeTenantSettings?.credit_limit_default,
     });
-    return { newProductValue, newTaxAmount, newTotal, difference: diff, hasReductions, revisedExposure };
-  }, [activeAmendingOrder, amendedQuantities, skus, retailers, distributors, users, orders, invoices, payments, activeTenantSettings?.credit_limit_default]);
+    return { newProductValue, newTaxAmount, newTotal, difference: diff, totalUnits, revisedExposure };
+  }, [activeAmendingOrder, amendedDraftLines, skus, retailers, distributors, users, orders, invoices, payments, activeTenantSettings?.credit_limit_default]);
 
   return (
     <div className="space-y-6">
@@ -399,48 +641,114 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
         <div
           className={`px-4 py-2.5 rounded-xl border text-xs font-semibold flex items-center justify-between ${
             reassignmentFeedback.type === 'error'
-              ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
-              : 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
+              ? 'bg-destructive-subtle border-destructive-border text-destructive-fg'
+              : 'bg-success-subtle border-success-border text-success-fg'
           }`}
         >
           <span>{reassignmentFeedback.message}</span>
           <button
             type="button"
             onClick={() => setReassignmentFeedback(null)}
-            className="text-xs font-bold opacity-80 hover:opacity-100"
+            className="text-xs font-bold opacity-80 hover:opacity-100 cursor-pointer"
           >
             Dismiss
           </button>
         </div>
       )}
       {/* Top Header & Overview Banner */}
-      <div className="p-4 bg-slate-900 border border-slate-800 rounded-2xl flex flex-wrap items-center justify-between gap-4">
+      <div className={`p-4 ${THEME_CLASSES.card} flex flex-wrap items-center justify-between gap-4`}>
         <div className="flex items-start gap-3">
-          <div className="p-2.5 bg-purple-600/20 text-purple-400 rounded-xl border border-purple-500/30">
+          <div className="p-2.5 bg-brand-subtle text-brand-fg rounded-xl border border-brand-border">
             <UserCheck size={22} />
           </div>
           <div>
-            <div className="text-[10px] font-bold uppercase tracking-wider text-purple-400">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-brand-fg">
               Raiser-to-BE Mapping & Verification Engine (CFS • Sales Executive • Distributor)
             </div>
-            <h2 className="text-base font-bold text-white mt-0.5">
+            <h2 className={`${THEME_CLASSES.heading2} mt-0.5`}>
               Billing Executive Order Verification & Credit Exposure Dashboard
             </h2>
           </div>
         </div>
       </div>
 
+      {/* Read-Only Sales Rep Pending Remittance Strip (BE gets visibility; Accountant/Admin verify) */}
+      {(() => {
+        const effectiveTenantId =
+          currentUser?.tenant_id || companies[0]?.tenant_id || orders[0]?.tenant_id || 'tenant_ms_enterprises';
+        const repSummaries = buildSalesRepRemittanceSummaries({
+          tenantId: effectiveTenantId,
+          users,
+          orders,
+          payments,
+          remittanceLedger: salesRepRemittanceLedger,
+          companies,
+          dispatchPoints,
+        });
+        if (repSummaries.length === 0) return null;
+        const totalPendingRemittance = repSummaries.reduce((s, r) => s + r.pendingRemittance, 0);
+        return (
+          <div className={`p-3.5 ${THEME_CLASSES.card} space-y-2.5 text-xs`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Coins size={15} className="text-info-fg" />
+                <span className="font-bold text-fg-emphasized">
+                  Sales Rep Cash Accountability (Pending Remittance)
+                </span>
+                <span className={THEME_CLASSES.badgeNeutral}>
+                  <Lock size={10} className="text-warning-fg" /> Read-Only Visibility • Accountant / Admin Verifies
+                </span>
+              </div>
+              <div className="font-mono tabular-nums font-bold text-warning-fg">
+                Total Owed: ₹{totalPendingRemittance.toLocaleString('en-IN')}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+              {repSummaries.map((rep) => (
+                <div
+                  key={rep.rep.id}
+                  className="p-2.5 bg-muted border border-border rounded-xl flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold text-fg-emphasized truncate">{rep.rep.name}</div>
+                    <div className="text-[11px] text-fg-muted font-mono tabular-nums">
+                      Picked: ₹{rep.totalDispatchedStockValue.toLocaleString('en-IN')} • Remitted: ₹{rep.totalVerifiedRemitted.toLocaleString('en-IN')}
+                    </div>
+                    <div className="text-[11px] text-info-fg font-mono tabular-nums">
+                      MTD: ₹{rep.mtdSales.toLocaleString('en-IN')} / ₹{rep.monthlyTarget.toLocaleString('en-IN')} ({rep.targetAchievementPct}%)
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-[10px] text-fg-subtle">Pending</div>
+                    <div
+                      className={`font-mono tabular-nums font-bold text-sm ${
+                        rep.pendingRemittance > 0 ? 'text-warning-fg' : 'text-success-fg'
+                      }`}
+                    >
+                      ₹{rep.pendingRemittance.toLocaleString('en-IN')}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Filter and Switcher Bar */}
-      <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs">
+      <div className={`p-3 ${THEME_CLASSES.card} flex flex-wrap items-center justify-between gap-3 text-xs`}>
         {/* Search */}
         <div className="relative min-w-[220px] flex-1 max-w-sm">
-          <Search size={14} className="absolute left-3 top-2.5 text-slate-500" />
+          <Search size={14} className="absolute left-3 top-2.5 text-fg-subtle" />
           <input
             type="text"
             placeholder="Search by store, raiser, CA, beat, or order #..."
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-purple-500"
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setOrdersPage(1);
+            }}
+            className={`w-full pl-9 pr-3 py-1.5 ${THEME_CLASSES.input}`}
           />
         </div>
 
@@ -448,18 +756,21 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
         <div className="flex flex-wrap items-center gap-2">
           {/* Active Desk Queue Selector (Supervisor) or Read-Only Desk Badge (Billing Executive) */}
           {isSupervisorRole ? (
-            <div className="flex items-center gap-1.5 bg-purple-950/60 border border-purple-800/70 rounded-xl px-2.5 py-1.5 text-xs text-purple-200 shadow-xs">
-              <UserCheck size={14} className="text-purple-400 shrink-0" />
-              <span className="text-purple-300 font-semibold text-[11px]">BE Desk:</span>
+            <div className="flex items-center gap-1.5 bg-brand-subtle border border-brand-border rounded-xl px-2.5 py-1.5 text-xs text-brand-fg">
+              <UserCheck size={14} className="text-brand-fg shrink-0" />
+              <span className="font-semibold text-[11px]">BE Desk:</span>
               <select
                 aria-label="Select BE Desk Queue"
                 value={selectedBEFilter}
-                onChange={(e) => setSelectedBEFilter(e.target.value)}
-                className="bg-slate-900 border border-purple-700/70 rounded-lg px-2 py-1 text-xs text-white font-bold focus:outline-none focus:border-purple-400 cursor-pointer"
+                onChange={(e) => {
+                  setSelectedBEFilter(e.target.value);
+                  setOrdersPage(1);
+                }}
+                className="bg-surface border border-brand-border rounded-lg px-2 py-1 text-xs text-fg-emphasized font-bold focus:outline-none focus:border-brand-solid cursor-pointer"
               >
                 <option value="ALL">All BE Desks (Consolidated • {orders.length} Orders)</option>
                 <option value="UNASSIGNED">
-                  ⚠ Unassigned Exception Queue ({orders.filter((o) => isOrderUnassignedToAnyBE(o, users, distributors)).length})
+                  Unassigned Exception Queue ({orders.filter((o) => isOrderUnassignedToAnyBE(o, users, distributors)).length})
                 </option>
                 {billingExecutives.map((be) => {
                   const countCA = users.filter((u) => u.role === 'COMMISSION_AGENT' && u.billing_executive_id === be.id).length;
@@ -473,18 +784,18 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                   );
                 })}
               </select>
-              <span className="text-purple-300/80 ml-1 text-[11px] hidden md:inline font-medium">
+              <span className="text-brand-fg/80 ml-1 text-[11px] hidden md:inline font-medium">
                 ({assignedCAs.length} CFS • {assignedSEs.length} SE • {assignedDistributors.totalCount} Dist)
               </span>
             </div>
           ) : (
-            <div className="flex items-center gap-1.5 bg-purple-950/60 border border-purple-800/70 rounded-xl px-2.5 py-1.5 text-xs text-purple-200 shadow-xs">
-              <Lock size={13} className="text-purple-400 shrink-0" />
-              <span className="text-purple-300 font-semibold text-[11px]">BE Desk:</span>
-              <span className="bg-slate-900 border border-purple-700/70 rounded-lg px-2.5 py-1 text-xs text-white font-bold flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 bg-brand-subtle border border-brand-border rounded-xl px-2.5 py-1.5 text-xs text-brand-fg">
+              <Lock size={13} className="text-brand-fg shrink-0" />
+              <span className="font-semibold text-[11px]">BE Desk:</span>
+              <span className="bg-surface border border-brand-border rounded-lg px-2.5 py-1 text-xs text-fg-emphasized font-bold flex items-center gap-1.5">
                 {currentUser?.name || effectiveCurrentBEName}
               </span>
-              <span className="text-purple-300/80 ml-1 text-[11px] hidden md:inline font-medium">
+              <span className="text-brand-fg/80 ml-1 text-[11px] hidden md:inline font-medium">
                 ({assignedCAs.length} CFS • {assignedSEs.length} SE • {assignedDistributors.totalCount} Dist)
               </span>
             </div>
@@ -492,11 +803,14 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
 
           {/* Raiser Role Filter */}
           <div className="flex items-center gap-1.5">
-            <span className="text-slate-400 text-[11px] font-semibold">Raiser Role:</span>
+            <span className="text-fg-muted text-[11px] font-semibold">Raiser Role:</span>
             <select
               value={selectedRaiserRoleFilter}
-              onChange={(e) => setSelectedRaiserRoleFilter(e.target.value as any)}
-              className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white font-medium focus:outline-none focus:border-purple-500"
+              onChange={(e) => {
+                setSelectedRaiserRoleFilter(e.target.value as any);
+                setOrdersPage(1);
+              }}
+              className={`${THEME_CLASSES.select} py-1.5 font-medium`}
             >
               <option value="ALL">All Raisers (CFS • SE • Dist • Inst • Direct)</option>
               <option value="COMMISSION_AGENT">CFS (Commission Agents)</option>
@@ -509,11 +823,14 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
 
           {/* DP Selector */}
           <div className="flex items-center gap-1.5">
-            <span className="text-slate-400 text-[11px] font-semibold">Dispatch Point:</span>
+            <span className="text-fg-muted text-[11px] font-semibold">Dispatch Point:</span>
             <select
               value={selectedDPFilter}
-              onChange={(e) => setSelectedDPFilter(e.target.value)}
-              className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white font-medium focus:outline-none focus:border-purple-500"
+              onChange={(e) => {
+                setSelectedDPFilter(e.target.value);
+                setOrdersPage(1);
+              }}
+              className={`${THEME_CLASSES.select} py-1.5 font-medium`}
             >
               <option value="ALL">All Dispatch Points</option>
               {dispatchPoints.map((dp) => (
@@ -521,17 +838,20 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                   {dp.name} ({dp.code})
                 </option>
               ))}
-              <option value={UNMAPPED_DISPATCH_POINT_ID}>⚠ Unmapped Dispatch Point</option>
+              <option value={UNMAPPED_DISPATCH_POINT_ID}>Unmapped Dispatch Point</option>
             </select>
           </div>
 
           {/* Status Selector */}
           <div className="flex items-center gap-1.5">
-            <span className="text-slate-400 text-[11px] font-semibold">Status:</span>
+            <span className="text-fg-muted text-[11px] font-semibold">Status:</span>
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as any)}
-              className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white font-medium focus:outline-none focus:border-purple-500"
+              onChange={(e) => {
+                setStatusFilter(e.target.value as any);
+                setOrdersPage(1);
+              }}
+              className={`${THEME_CLASSES.select} py-1.5 font-medium`}
             >
               <option value="PENDING_VERIFICATION">Pending Verification</option>
               <option value="ALL">All Statuses</option>
@@ -542,693 +862,914 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
         </div>
       </div>
 
-      {/* Orders Grid */}
+      {/* Orders List — Default-Collapsed Rows (Expand on Click) */}
       {filteredOrders.length === 0 ? (
-        <div className="p-12 text-center text-slate-500 bg-slate-900 border border-slate-800 rounded-2xl space-y-2">
-          <CheckCircle2 size={36} className="mx-auto text-purple-400/50" />
-          <div className="text-slate-300 font-bold text-sm">No orders matching current filter criteria.</div>
-          <div className="text-xs text-slate-500">
+        <div className={`p-12 text-center ${THEME_CLASSES.card} space-y-2`}>
+          <CheckCircle2 size={36} className="mx-auto text-brand-fg/60" />
+          <div className="text-fg-emphasized font-bold text-sm">No orders matching current filter criteria.</div>
+          <div className="text-xs text-fg-muted">
             No pending orders found in {effectiveCurrentBEName}&apos;s verification queue.
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {filteredOrders.map((ord, idx) => {
-            const retailer = retailers.find((r) => r.id === ord.retailer_id);
-            const resolvedDpId = resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints);
-            const dp = resolvedDpId !== UNMAPPED_DISPATCH_POINT_ID
-              ? dispatchPoints.find((d) => d.id === resolvedDpId)
-              : undefined;
-            const assignedBE = users.find((u) => u.id === ord.billing_executive_id);
-            const exposure = resolveOrderCreditExposure({
-              order: ord,
-              retailers,
-              distributors,
-              users,
-              orders,
-              invoices,
-              payments,
-              defaultCreditLimit: activeTenantSettings?.credit_limit_default,
-            });
-            const isConfirmed = ord.status === 'CONFIRMED' || ord.status === 'PUNCHED_TO_PRINCIPAL' || ord.status === 'APPROVED';
-            const isVerified = ['VERIFIED', 'VERIFIED_BY_BILLING', 'CONFIRMED', 'APPROVED', 'PO_GENERATED', 'PUNCHED_TO_PRINCIPAL', 'PRINCIPAL_DISPATCHED'].includes(ord.status) || Boolean(ord.verified_at);
-            const isCancelled = ord.status === 'CANCELLED';
-            const isInvoiced = ord.status === 'INVOICED';
-            const isNonCancellable = isVerified || isInvoiced || isCancelled || ['DISPATCHED', 'DELIVERED', 'PO_GENERATED'].includes(ord.status);
-            const isPendingVerification = !isVerified && !isCancelled && !isInvoiced && !['DISPATCHED', 'DELIVERED'].includes(ord.status);
-            const isUnassigned = isOrderUnassignedToAnyBE(ord, users, distributors);
+        <div className="space-y-3">
+          <div className={`${THEME_CLASSES.card} overflow-hidden divide-y divide-border`}>
+            {paginatedOrders.map((ord, idx) => {
+              const retailer = retailers.find((r) => r.id === ord.retailer_id);
+              const distributorObj = distributors.find((d) => d.id === ord.retailer_id);
+              const resolvedDpId = resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints);
+              const dp = resolvedDpId !== UNMAPPED_DISPATCH_POINT_ID
+                ? dispatchPoints.find((d) => d.id === resolvedDpId)
+                : undefined;
+              const assignedBE = users.find((u) => u.id === ord.billing_executive_id);
+              const exposure = resolveOrderCreditExposure({
+                order: ord,
+                retailers,
+                distributors,
+                users,
+                orders,
+                invoices,
+                payments,
+                defaultCreditLimit: activeTenantSettings?.credit_limit_default,
+              });
+              const isConfirmed = ord.status === 'CONFIRMED' || ord.status === 'PUNCHED_TO_PRINCIPAL' || ord.status === 'APPROVED';
+              const isPrePoEditable = resolveOrderPrePoEditable(ord.status);
+              const isVerified = ['VERIFIED', 'VERIFIED_BY_BILLING', 'CONFIRMED', 'APPROVED', 'PO_GENERATED', 'PUNCHED_TO_PRINCIPAL', 'PRINCIPAL_DISPATCHED'].includes(ord.status) || Boolean(ord.verified_at);
+              const isCancelled = ord.status === 'CANCELLED';
+              const isInvoiced = ord.status === 'INVOICED';
+              const isNonCancellable = !isPrePoEditable || isVerified || isInvoiced || isCancelled || ['DISPATCHED', 'DELIVERED', 'PO_GENERATED'].includes(ord.status);
+              const isPendingVerification = isPrePoEditable && !isVerified && !isCancelled && !isInvoiced && !['DISPATCHED', 'DELIVERED'].includes(ord.status);
+              const isUnassigned = isOrderUnassignedToAnyBE(ord, users, distributors);
+              const raiserRole = resolveEffectiveOrderSourceRole(ord, users, distributors);
+              const raiserCreatorUser = users.find(
+                (u) =>
+                  u.id === ord.created_by_user_id ||
+                  (raiserRole === 'COMMISSION_AGENT' && u.id === ord.commission_agent_id)
+              );
+              const partyUser =
+                users.find((u) => u.id === ord.retailer_id || u.distributor_id === ord.retailer_id) ||
+                raiserCreatorUser;
+              const displayUserCode = partyUser
+                ? resolveDisplayUserCode(partyUser, '')
+                : distributorObj?.code || retailer?.code || '';
+              const resolvedRaiserName =
+                ord.order_raiser_name ||
+                (raiserRole === 'COMMISSION_AGENT' ? ord.commission_agent_name : undefined) ||
+                raiserCreatorUser?.name ||
+                (raiserRole === 'SALES_EXECUTIVE' ? 'Sales Rep' : raiserRole === 'DISTRIBUTOR' ? ord.retailer_name_raw : 'Raiser');
+              const isOverCredit = exposure.creditTracked !== false && exposure.isExceeded;
+              const isExpanded = Boolean(expandedOrderIds[ord.id]);
 
-            return (
-              <div
-                key={`${ord.id || ord.order_number}_${idx}`}
-                className={`p-4 rounded-2xl border transition-all space-y-3.5 bg-slate-900 ${
-                  exposure.isExceeded && !isVerified && !isCancelled
-                    ? 'border-rose-500/50 shadow-rose-950/20 shadow-lg'
-                    : isVerified
-                    ? 'border-emerald-500/40 bg-slate-900/90'
-                    : isCancelled
-                    ? 'border-slate-800 opacity-60'
-                    : isInvoiced
-                    ? 'border-blue-500/40'
-                    : 'border-slate-800 hover:border-purple-500/30'
-                }`}
-              >
-                {/* Card Header */}
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-white text-sm">{ord.order_number}</span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
-                          isVerified
-                            ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                            : isCancelled
-                            ? 'bg-rose-500/10 text-rose-300 border-rose-500/30'
-                            : isInvoiced
-                            ? 'bg-blue-500/10 text-blue-300 border-blue-500/30'
-                            : exposure.isExceeded
-                            ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 animate-pulse'
-                            : 'bg-purple-500/10 text-purple-300 border-purple-500/30'
-                        }`}
-                      >
-                        {ord.status}
-                      </span>
-                      {ord.order_invoicing_type && (
-                        <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold border flex items-center gap-1 ${
-                            ord.order_invoicing_type === 'REGISTERED_GST'
-                              ? 'bg-blue-500/10 text-blue-300 border-blue-500/30'
-                              : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
-                          }`}
-                        >
-                          {ord.order_invoicing_type === 'REGISTERED_GST' ? (
-                            <>
-                              <FileSpreadsheet size={10} /> Registered GST
-                            </>
-                          ) : (
-                            <>
-                              <Coins size={10} /> Unregistered Cash
-                            </>
-                          )}
-                        </span>
-                      )}
-                      {ord.is_locked && (
-                        <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-400 text-[10px] flex items-center gap-1">
-                          <Lock size={10} className="text-emerald-400" /> Locked
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-xs text-slate-300 font-semibold mt-1 flex items-center gap-1.5">
-                      <Building size={13} className="text-blue-400" />
-                      {ord.retailer_name_raw}
-                      <span className="text-slate-500 font-normal">({ord.beat_name || 'General Beat'})</span>
-                    </div>
-                  </div>
+              const orderCompanyIds = Array.from(
+                new Set([
+                  ...(ord.lines || []).map((l) => getEffectiveLineCompanyId(l, ord, skus)).filter(Boolean),
+                  ...(ord.company_id ? [ord.company_id] : []),
+                ])
+              );
+              const companyNames = orderCompanyIds
+                .map((cid) => companies.find((c) => c.id === cid)?.name || companies.find((c) => c.id === cid)?.code)
+                .filter((n): n is string => Boolean(n));
+              const companyLabel =
+                companyNames.length === 0
+                  ? 'Unmapped Company'
+                  : companyNames.length === 1
+                    ? companyNames[0]
+                    : `${companyNames[0]} +${companyNames.length - 1}`;
 
-                  <div className="text-right">
-                    <div className="text-base font-mono font-bold text-white">
-                      ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
-                    </div>
-                    <div className="text-[10px] text-emerald-400 font-medium">
-                      Incl. ₹{(ord.tax_amount || 0).toLocaleString('en-IN')} GST
-                    </div>
-                    {ord.original_total_amount && ord.original_total_amount !== ord.total_amount && (
-                      <div className="text-[10px] text-amber-400 line-through">
-                        Orig: ₹{(ord.original_total_amount || 0).toLocaleString('en-IN')}
-                      </div>
-                    )}
-                    <div className="text-[10px] text-slate-500">{ord.order_date}</div>
-                  </div>
-                </div>
+              const totalUnits = (ord.lines || []).reduce(
+                (sum, l) => sum + (Number(l.verified_quantity ?? l.quantity) || 0),
+                0
+              );
+              const skuCount = (ord.lines || []).length;
 
-                {/* Routing & Assignment Info Bar */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 bg-slate-950 p-2.5 rounded-xl border border-slate-800 text-[11px]">
-                  <div>
-                    <span className="text-slate-500 block text-[10px]">Order Raiser / Source</span>
-                    <div className="font-semibold text-slate-200 truncate flex items-center gap-1.5 mt-0.5">
-                      {ord.order_source_role === 'DISTRIBUTOR' || ord.channel === 'DISTRIBUTOR' ? (
-                        <span className="px-1.5 py-0.5 rounded text-[9px] bg-amber-950/90 text-amber-300 border border-amber-800/80 font-bold shrink-0">
-                          Distributor
-                        </span>
-                      ) : ord.order_source_role === 'SALES_EXECUTIVE' ? (
-                        <span className="px-1.5 py-0.5 rounded text-[9px] bg-sky-950/90 text-sky-300 border border-sky-800/80 font-bold shrink-0">
-                          Sales Exec
-                        </span>
-                      ) : (
-                        <span className="px-1.5 py-0.5 rounded text-[9px] bg-purple-950/90 text-purple-300 border border-purple-800/80 font-bold shrink-0">
-                          CFS (CA)
-                        </span>
-                      )}
-                      <span className="truncate">{ord.order_raiser_name || ord.commission_agent_name || 'Raiser'}</span>
-                    </div>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block text-[10px]">Assigned BE</span>
-                    <span className="font-semibold text-purple-300 truncate block">
-                      {assignedBE?.name || (isUnassigned ? 'Unassigned (Exception Queue)' : 'Unassigned')}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block text-[10px]">Dispatch Point</span>
-                    <span
-                      className={`font-semibold truncate block ${
-                        dp ? 'text-blue-300' : 'text-amber-300'
-                      }`}
-                    >
-                      {dp ? getDispatchPointDisplayLabel(dp.id, dispatchPoints) : UNMAPPED_DISPATCH_POINT_LABEL}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Live Real-Time Credit Exposure & Fund Shortage Box */}
+              return (
                 <div
-                  className={`p-3 rounded-xl border text-xs space-y-2 ${
-                    exposure.isExceeded
-                      ? 'bg-rose-950/30 border-rose-500/40 text-rose-200'
-                      : 'bg-emerald-950/20 border-emerald-500/30 text-emerald-200'
+                  key={`${ord.id || ord.order_number}_${idx}`}
+                  className={`transition-colors ${
+                    isCancelled ? 'opacity-65 bg-surface' : 'bg-surface'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-bold">
-                      {exposure.isExceeded ? (
-                        <>
-                          <AlertTriangle size={15} className="text-rose-400 shrink-0" />
-                          <span className="text-rose-300">Over-Limit Exposure • Fund Shortage</span>
-                        </>
-                      ) : (
-                        <>
-                          <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
-                          <span className="text-emerald-300">Credit Limit Safe</span>
-                        </>
-                      )}
-                    </div>
-                    {exposure.fundShortage > 0 && (
-                      <span className="font-mono font-bold text-rose-200 bg-rose-500/25 border border-rose-500/40 px-2 py-0.5 rounded text-[11px]">
-                        Shortage: ₹{exposure.fundShortage.toLocaleString('en-IN')}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2 text-[11px] pt-1.5 border-t border-slate-800/60 font-mono">
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">Credit Limit</span>
-                      <strong className="text-white">₹{exposure.creditLimit.toLocaleString('en-IN')}</strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">Prior Unpaid Orders</span>
-                      <strong className="text-amber-300">₹{exposure.priorUnpaidOrders.toLocaleString('en-IN')}</strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">New Order Value</span>
-                      <strong className="text-blue-300">₹{exposure.newOrderValue.toLocaleString('en-IN')}</strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">Total Liability</span>
-                      <strong className={exposure.isExceeded ? 'text-rose-300' : 'text-white'}>
-                        ₹{exposure.totalLiability.toLocaleString('en-IN')}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">Remaining Credit</span>
-                      <strong className={exposure.remainingCredit === 0 && exposure.totalLiability > 0 ? 'text-amber-400' : 'text-emerald-300'}>
-                        ₹{exposure.remainingCredit.toLocaleString('en-IN')}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">Fund Shortage</span>
-                      <strong className={exposure.fundShortage > 0 ? 'text-rose-400' : 'text-slate-400'}>
-                        ₹{exposure.fundShortage.toLocaleString('en-IN')}
-                      </strong>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Line Items Preview */}
-                <div className="space-y-1 bg-slate-950/60 p-2 rounded-xl border border-slate-800/80 text-xs font-mono">
-                  <div className="text-[10px] uppercase text-slate-500 font-bold tracking-wider mb-1">
-                    Ordered SKU Line Items ({(ord.lines || []).length}):
-                  </div>
-                  {(ord.lines || []).map((line) => {
-                    const matchedSku = skus.find((s) => s.id === line.sku_id);
-                    const taxRate = matchedSku?.tax_rate !== undefined ? Number(matchedSku.tax_rate) : 18;
-
-                    return (
-                      <div key={line.id} className="flex justify-between items-center text-slate-300 py-0.5">
-                        <div className="flex items-center gap-1.5 truncate max-w-[240px]">
-                          <span className="truncate text-[11px] text-slate-200">{line.sku_name}</span>
-                          <span className="shrink-0 text-[9px] font-mono px-1.5 py-0.2 rounded bg-blue-950 text-blue-300 border border-blue-800/60 font-semibold">
-                            GST {taxRate}%
-                          </span>
-                        </div>
-                      <div className="flex items-center gap-2">
-                        {line.is_amended && (
-                          <span className="text-[9px] bg-amber-500/20 text-amber-300 px-1 rounded">Amended</span>
-                        )}
-                        <span className="text-[11px]">
-                          {line.verified_quantity !== undefined && line.verified_quantity !== line.quantity ? (
-                            <>
-                              <span className="text-slate-500 line-through mr-1">{line.quantity}</span>
-                              <span className="text-emerald-400 font-bold">{line.verified_quantity}</span>
-                            </>
-                          ) : (
-                            <span>{line.quantity}</span>
-                          )}{' '}
-                          x ₹{line.unit_price} = <strong className="text-white">₹{line.total}</strong>
-                        </span>
-                      </div>
-                    </div>
-                    );
-                  })}
-                </div>
-
-                {/* BE Invoicing Type Selection (Mandatory before Approval) */}
-                {!isVerified && !isCancelled && (
-                  <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
-                        <FileCheck size={13} className="text-purple-400" />
-                        Order Invoicing Type <span className="text-rose-400 font-bold">*</span>
-                      </span>
-                      {retailer?.gstin ? (
-                        <span className="text-[10px] text-blue-400 font-mono">GSTIN: {retailer.gstin}</span>
-                      ) : (
-                        <span className="text-[10px] text-amber-400">Retailer: No GSTIN on file</span>
-                      )}
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setOrderInvoicingType(ord.id, 'UNREGISTERED_CASH')}
-                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 border transition-all ${
-                          ord.order_invoicing_type === 'UNREGISTERED_CASH'
-                            ? 'bg-amber-500/20 text-amber-300 border-amber-500 shadow-sm ring-1 ring-amber-500'
-                            : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200 hover:border-slate-700'
-                        }`}
-                      >
-                        <Coins size={13} className={ord.order_invoicing_type === 'UNREGISTERED_CASH' ? 'text-amber-400' : 'text-slate-500'} />
-                        Unregistered Cash
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setOrderInvoicingType(ord.id, 'REGISTERED_GST')}
-                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 border transition-all ${
-                          ord.order_invoicing_type === 'REGISTERED_GST'
-                            ? 'bg-blue-500/20 text-blue-300 border-blue-500 shadow-sm ring-1 ring-blue-500'
-                            : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200 hover:border-slate-700'
-                        }`}
-                      >
-                        <FileSpreadsheet size={13} className={ord.order_invoicing_type === 'REGISTERED_GST' ? 'text-blue-400' : 'text-slate-500'} />
-                        Registered GST
-                      </button>
-                    </div>
-
-                    {!ord.order_invoicing_type && (
-                      <div className="text-[10px] text-amber-400/90 flex items-center gap-1 bg-amber-500/10 px-2 py-1 rounded border border-amber-500/20">
-                        <AlertCircle size={10} className="shrink-0 text-amber-400" />
-                        BE must mark invoicing classification before approving
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* BE Action Panel */}
-                {isPendingVerification && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800 text-xs">
-                    {/* Action 1: Cancel Order (Red) - Strictly Gated to Pending Verification */}
-                    {!isNonCancellable ? (
-                      <button
-                        onClick={() => {
-                          setActiveCancellingOrder(ord);
-                          setCancellationReason(
-                            exposure.fundShortage > 0
-                              ? `Credit limit exceeded — Fund Shortage of ₹${exposure.fundShortage.toLocaleString('en-IN')}`
-                              : 'Order cancelled by Billing Executive'
-                          );
-                        }}
-                        className="px-3 py-1.5 bg-rose-950/40 hover:bg-rose-900/50 text-rose-300 border border-rose-500/30 rounded-xl font-bold flex items-center gap-1.5 transition-all"
-                      >
-                        <XCircle size={13} /> Cancel Order
-                      </button>
-                    ) : (
-                      <div />
-                    )}
-
-                    <div className="flex items-center gap-2 ml-auto">
-                      {/* Action 2: Partial Approval / Amend Quantities (Amber) */}
-                      <button
-                        onClick={() => handleOpenAmendmentModal(ord)}
-                        className="px-3 py-1.5 bg-amber-950/40 hover:bg-amber-900/50 text-amber-300 border border-amber-500/30 rounded-xl font-bold flex items-center gap-1.5 transition-all"
-                      >
-                        <Edit3 size={13} /> Amend & Approve
-                      </button>
-
-                      {/* Action 3: Direct Full Approval (Emerald) */}
-                      <button
-                        onClick={() => handleDirectFullApproval(ord)}
-                        className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold flex items-center gap-1.5 shadow-sm transition-all"
-                      >
-                        <CheckCircle2 size={13} /> Approve Full
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Supervisor Inline BE Resolution for Unassigned Exception Orders */}
-                {isSupervisorRole && isUnassigned && (
-                  <div className="p-2.5 bg-amber-950/30 border border-amber-500/40 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="text-amber-300 font-semibold flex items-center gap-1.5">
-                      <AlertTriangle size={13} className="text-amber-400 shrink-0" />
-                      Unmapped Order — Assign Billing Executive:
-                    </span>
-                    <select
-                      defaultValue=""
-                      onChange={(e) => {
-                        if (!e.target.value) return;
-                        updateOrder(ord.id, { billing_executive_id: e.target.value });
+                  {/* Default-Collapsed Summary Row (Click Row or Toggle to Expand) */}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => toggleOrderExpanded(ord.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        toggleOrderExpanded(ord.id);
+                      }
+                    }}
+                    className={`px-4 py-3 flex flex-wrap xl:flex-nowrap items-center gap-3 cursor-pointer hover:bg-muted/50 transition-colors ${
+                      isExpanded ? 'bg-muted/40 border-b border-border' : ''
+                    }`}
+                  >
+                    {/* Expand/Collapse Caret */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleOrderExpanded(ord.id);
                       }}
-                      className="bg-slate-950 border border-amber-500/50 rounded-lg px-2 py-1 text-xs text-white font-semibold cursor-pointer"
+                      className="p-1.5 rounded-lg border border-border bg-muted text-fg-muted hover:text-fg-emphasized hover:border-border-strong transition-colors shrink-0 cursor-pointer"
+                      title={isExpanded ? 'Collapse items' : 'Expand / View Items'}
+                      aria-expanded={isExpanded}
                     >
-                      <option value="">Select BE Desk...</option>
-                      {billingExecutives.map((be) => (
-                        <option key={be.id} value={be.id}>
-                          {be.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
+                      {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </button>
 
-                {/* Audit notes if already verified, confirmed, invoiced, or cancelled */}
-                {isVerified && (
-                  <div className={`p-2.5 rounded-xl text-[11px] flex flex-wrap items-center justify-between gap-2 border ${
-                    isConfirmed
-                      ? 'bg-blue-950/25 border-blue-500/35 text-blue-300'
-                      : 'bg-emerald-950/20 border-emerald-500/30 text-emerald-300'
-                  }`}>
-                    <div className="flex items-center gap-1.5">
-                      <CheckCircle2 size={13} className={isConfirmed ? 'text-blue-400 shrink-0' : 'text-emerald-400 shrink-0'} />
-                      <span>
-                        {isConfirmed ? 'Confirmed' : 'Verified & Locked'} as{' '}
-                        <strong className="text-white underline decoration-emerald-500/50">
-                          {ord.order_invoicing_type === 'REGISTERED_GST' ? 'Registered GST' : 'Unregistered Cash'}
-                        </strong>{' '}
-                        by BE {ord.verified_by_user_id || 'Desk'}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {ord.be_approval_reason && (
-                        <span className="italic text-slate-400 max-w-[200px] truncate">
-                          "{ord.be_approval_reason}"
+                    {/* Left Section: Order # + Status on Line 1, Party / Raiser + Code + Date on Line 2 */}
+                    <div className="min-w-[260px] flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono font-bold text-fg-emphasized text-xs whitespace-nowrap shrink-0">
+                          {ord.order_number}
                         </span>
-                      )}
-                      {isConfirmed ? (
-                        <span className="text-[10px] text-blue-300 font-mono bg-blue-950/70 px-2 py-0.5 rounded border border-blue-700/50">
-                          {ord.fulfillment_source === 'DEPOT_STOCK' ? 'Depot Stock' : 'Principal PO'} • Dispatch & Invoicing Ready
+                        <span
+                          className={`${
+                            isOverCredit && !isVerified && !isCancelled
+                              ? THEME_CLASSES.badgeAlert
+                              : getStatusBadgeClasses(ord.status)
+                          } text-[10px] px-1.5 py-0.5 leading-tight whitespace-nowrap shrink-0`}
+                        >
+                          {ord.status === 'PENDING_VERIFICATION' ? 'PENDING VERIFICATION' : ord.status.replace(/_/g, ' ')}
                         </span>
-                      ) : (
-                        <span className="text-[10px] text-amber-300 font-mono bg-amber-950/60 px-2 py-0.5 rounded border border-amber-700/50">
-                          Awaiting Principal PO / Depot Stock • Cancel Locked
+                        {ord.is_locked && (
+                          <Lock size={11} className="text-success-fg shrink-0" />
+                        )}
+                      </div>
+                      <div className="text-[11px] text-fg-muted flex items-center gap-1.5 mt-1 min-w-0 flex-wrap">
+                        <span className="font-semibold text-fg-emphasized truncate max-w-[180px]" title={ord.retailer_name_raw}>
+                          {ord.retailer_name_raw}
                         </span>
-                      )}
+                        {resolvedRaiserName && resolvedRaiserName !== ord.retailer_name_raw && (
+                          <>
+                            <span className="text-fg-subtle shrink-0">•</span>
+                            <span className="truncate max-w-[120px]" title={resolvedRaiserName}>
+                              {resolvedRaiserName}
+                            </span>
+                          </>
+                        )}
+                        {displayUserCode && (
+                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-brand-subtle text-brand-fg border border-brand-border whitespace-nowrap shrink-0">
+                            {displayUserCode}
+                          </span>
+                        )}
+                        <span className="text-fg-subtle shrink-0">•</span>
+                        <span className="whitespace-nowrap shrink-0 tabular-nums">{ord.order_date}</span>
+                        {ord.order_invoicing_type && (
+                          <span
+                            className={`font-semibold whitespace-nowrap shrink-0 ${
+                              ord.order_invoicing_type === 'REGISTERED_GST' ? 'text-brand-fg' : 'text-warning-fg'
+                            }`}
+                          >
+                            • {ord.order_invoicing_type === 'REGISTERED_GST' ? 'GST' : 'Cash'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Middle Section: Principal Company & Single-Line Amount + SKU/Pcs */}
+                    <div className="min-w-[230px] xl:w-[270px] shrink-0">
+                      <div className="text-xs font-medium text-fg-emphasized flex items-center gap-1.5 min-w-0">
+                        <Building size={12} className="text-info-fg shrink-0" />
+                        <span className="truncate" title={companyLabel}>{companyLabel}</span>
+                      </div>
+                      <div className="text-[11px] font-mono tabular-nums mt-1 flex items-center gap-1.5 whitespace-nowrap">
+                        <span className="font-bold text-fg-emphasized">
+                          ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
+                        </span>
+                        <span className="text-fg-subtle">•</span>
+                        <span className="text-fg-muted">
+                          {skuCount} SKUs • {totalUnits} pcs
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Right Section: Credit Status & Compact Action Buttons */}
+                    <div
+                      className="ml-auto flex items-center gap-2 shrink-0 flex-wrap sm:flex-nowrap"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="shrink-0">
+                        {exposure.creditTracked === false ? (
+                          <span className={`${THEME_CLASSES.badgeInfo} whitespace-nowrap`}>No Credit Gate</span>
+                        ) : isOverCredit ? (
+                          <span className={`${THEME_CLASSES.badgeAlert} whitespace-nowrap`}>
+                            Over Limit (-₹{exposure.fundShortage.toLocaleString('en-IN')})
+                          </span>
+                        ) : (
+                          <span className={`${THEME_CLASSES.badgeSuccess} whitespace-nowrap`}>
+                            Credit Safe
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => toggleOrderExpanded(ord.id)}
+                          className={`${THEME_CLASSES.buttonSecondary} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
+                        >
+                          {isExpanded ? `Hide (${skuCount})` : `View (${skuCount})`}
+                        </button>
+
+                        {isPendingVerification ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAmendmentModal(ord)}
+                              className="inline-flex items-center justify-center gap-1 bg-warning-subtle hover:bg-warning-emph text-warning-fg border border-warning-border font-semibold rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <Edit3 size={12} /> Amend
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDirectFullApproval(ord)}
+                              className={`${THEME_CLASSES.buttonSuccess} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
+                            >
+                              <CheckCircle2 size={12} /> Approve
+                            </button>
+
+                            {!isNonCancellable && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActiveCancellingOrder(ord);
+                                  setCancellationReason(
+                                    exposure.creditTracked !== false && exposure.fundShortage > 0
+                                      ? `Credit limit exceeded — Fund Shortage of ₹${exposure.fundShortage.toLocaleString('en-IN')}`
+                                      : 'Order cancelled by Billing Executive'
+                                  );
+                                }}
+                                className={`${THEME_CLASSES.buttonDestructiveSubtle} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
+                                title="Cancel Order"
+                              >
+                                <XCircle size={12} /> Cancel
+                              </button>
+                            )}
+                          </>
+                        ) : !isCancelled && (
+                          <span
+                            className={`${THEME_CLASSES.badgeInfo} whitespace-nowrap shrink-0`}
+                            title="Stage 2 Pre-PO Lock: Quantities & SKU lines permanently locked after BE verification"
+                          >
+                            <Lock size={11} /> Pre-PO Locked
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
-                )}
 
-                {isInvoiced && (
-                  <div className="p-2.5 bg-blue-950/20 border border-blue-500/30 rounded-xl text-[11px] text-blue-300 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <FileSpreadsheet size={13} className="text-blue-400 shrink-0" />
-                      <span>
-                        Invoiced & Locked — Final Tax Invoice Generated. Cancellation Strictly Restricted.
-                      </span>
-                    </div>
-                    <span className="text-[10px] text-blue-400 font-mono bg-blue-950 px-2 py-0.5 rounded border border-blue-800/40">
-                      Invoiced
-                    </span>
-                  </div>
-                )}
-
-                {isCancelled && (
-                  <div className="p-2 bg-rose-950/20 border border-rose-500/30 rounded-xl text-[11px] text-rose-300 flex items-center justify-between">
-                    <span>✕ Cancelled by Billing Executive</span>
-                    {ord.cancelled_reason && (
-                      <span className="italic text-slate-400 max-w-[200px] truncate">
-                        "{ord.cancelled_reason}"
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* ------------------------------------------------------------- */}
-      {/* MODAL 1: PARTIAL APPROVAL & LINE-ITEM QUANTITY AMENDMENT */}
-      {/* ------------------------------------------------------------- */}
-      {activeAmendingOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-xl w-full p-6 text-slate-200 shadow-2xl space-y-4 my-8">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <Edit3 size={18} className="text-amber-400" />
-                  Amend Line Items & Partial Approval
-                </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Order #{activeAmendingOrder.order_number} for {activeAmendingOrder.retailer_name_raw}
-                </p>
-              </div>
-              <button
-                onClick={() => setActiveAmendingOrder(null)}
-                className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
-              >
-                <XCircle size={20} />
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmitApproval} className="space-y-4 text-xs">
-              {/* Product SKU adjustment table */}
-              <div className="space-y-2">
-                <div className="text-slate-300 font-semibold">Adjust quantities to fit retailer credit limit:</div>
-                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                  {(activeAmendingOrder.lines || []).map((line) => {
-                    const currentVal = amendedQuantities[line.sku_id] ?? line.quantity;
-                    const lineTot = currentVal * line.unit_price;
-
-                    return (
-                      <div
-                        key={line.id}
-                        className="p-3 bg-slate-950 rounded-2xl border border-slate-800 flex items-center justify-between gap-3"
-                      >
-                        <div className="flex-1">
-                          <div className="font-bold text-white flex items-center gap-1.5">
-                            <span>{line.sku_name}</span>
-                            <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-blue-950 text-blue-300 border border-blue-800/60 font-semibold">
-                              GST {skus.find((s) => s.id === line.sku_id)?.tax_rate ?? 18}%
+                  {/* Expanded Detail Drawer (SKU Breakdown, Routing, Credit & Invoicing Controls) */}
+                  {isExpanded && (
+                    <div className="p-4 bg-muted/25 space-y-3 border-t border-border/50">
+                      {/* Routing & Credit Summary Strip */}
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+                        <div className="grid grid-cols-3 gap-2 bg-surface p-2.5 rounded-xl border border-border text-[11px]">
+                          <div>
+                            <span className="text-fg-subtle block text-[10px]">Raiser / Source</span>
+                            <span className="font-semibold text-fg-emphasized truncate block mt-0.5">
+                              {resolvedRaiserName}
                             </span>
                           </div>
-                          <div className="text-[11px] text-slate-400">
-                            Unit Price: ₹{line.unit_price} | Original: {line.quantity} units
+                          <div>
+                            <span className="text-fg-subtle block text-[10px]">Assigned BE</span>
+                            <span className="font-semibold text-brand-fg truncate block mt-0.5">
+                              {assignedBE?.name || (isUnassigned ? 'Unassigned (Exception)' : 'Unassigned')}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-fg-subtle block text-[10px]">Dispatch Point</span>
+                            <span
+                              className={`font-semibold truncate block mt-0.5 ${
+                                dp ? 'text-info-fg' : 'text-warning-fg'
+                              }`}
+                            >
+                              {dp ? getDispatchPointDisplayLabel(dp.id, dispatchPoints) : UNMAPPED_DISPATCH_POINT_LABEL}
+                            </span>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-3">
-                          <div className="w-24">
-                            <label className="text-[10px] text-slate-500 block">Verified Qty</label>
-                            <input
-                              type="number"
-                              min="0"
-                              max={line.quantity}
-                              value={currentVal}
-                              onChange={(e) => {
-                                const val = Math.max(0, parseInt(e.target.value) || 0);
-                                setAmendedQuantities((prev) => ({
-                                  ...prev,
-                                  [line.sku_id]: val,
-                                }));
-                              }}
-                              className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-white font-mono font-bold focus:outline-none focus:border-amber-500"
-                            />
+                        {exposure.creditTracked === false ? (
+                          <div className="p-2.5 rounded-xl border border-info-border bg-info-subtle text-xs flex items-center justify-between gap-2 text-info-fg">
+                            <div className="flex items-center gap-2 font-semibold">
+                              <UserCheck size={14} className="shrink-0" />
+                              <span>Field Sales Executive Order • No Credit Limit Applied</span>
+                            </div>
+                            <span className="text-[11px] font-mono opacity-80">No Party Ledger</span>
                           </div>
+                        ) : (
+                          <div
+                            className={`p-2.5 rounded-xl border text-[11px] font-mono tabular-nums grid grid-cols-3 sm:grid-cols-6 gap-2 items-center ${
+                              isOverCredit
+                                ? 'bg-destructive-subtle border-destructive-border text-destructive-fg'
+                                : 'bg-success-subtle border-success-border text-success-fg'
+                            }`}
+                          >
+                            <div>
+                              <span className="text-fg-muted block text-[10px] font-sans">Limit</span>
+                              <strong className="text-fg-emphasized">₹{exposure.creditLimit.toLocaleString('en-IN')}</strong>
+                            </div>
+                            <div>
+                              <span className="text-fg-muted block text-[10px] font-sans">Prior Unpaid</span>
+                              <strong className="text-warning-fg">₹{exposure.priorUnpaidOrders.toLocaleString('en-IN')}</strong>
+                            </div>
+                            <div>
+                              <span className="text-fg-muted block text-[10px] font-sans">Order Value</span>
+                              <strong className="text-info-fg">₹{exposure.newOrderValue.toLocaleString('en-IN')}</strong>
+                            </div>
+                            <div>
+                              <span className="text-fg-muted block text-[10px] font-sans">Liability</span>
+                              <strong className={isOverCredit ? 'text-destructive-fg' : 'text-fg-emphasized'}>
+                                ₹{exposure.totalLiability.toLocaleString('en-IN')}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="text-fg-muted block text-[10px] font-sans">Remaining</span>
+                              <strong className="text-success-fg">₹{exposure.remainingCredit.toLocaleString('en-IN')}</strong>
+                            </div>
+                            <div>
+                              <span className="text-fg-muted block text-[10px] font-sans">Shortage</span>
+                              <strong className={exposure.fundShortage > 0 ? 'text-destructive-fg' : 'text-fg-muted'}>
+                                ₹{exposure.fundShortage.toLocaleString('en-IN')}
+                              </strong>
+                            </div>
+                          </div>
+                        )}
+                      </div>
 
-                          <div className="w-20 text-right font-mono">
-                            <span className="text-[10px] text-slate-500 block">Total</span>
-                            <strong className="text-white">₹{(lineTot || 0).toLocaleString('en-IN')}</strong>
+                      {/* Ordered SKU Line-Item Breakdown Table */}
+                      <div className="border border-border rounded-xl overflow-hidden bg-surface">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-muted border-b border-border text-[10px] uppercase tracking-wider text-fg-subtle font-bold">
+                            <tr>
+                              <th className="py-2 px-3">SKU Name</th>
+                              <th className="py-2 px-3 text-center">GST %</th>
+                              <th className="py-2 px-3 text-right">PTR (₹)</th>
+                              <th className="py-2 px-3 text-right">Qty</th>
+                              <th className="py-2 px-3 text-right">Line Total (₹)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border font-mono tabular-nums">
+                            {(ord.lines || []).map((line) => {
+                              const matchedSku = skus.find((s) => s.id === line.sku_id);
+                              const taxRate = resolveLineTaxRate(line, matchedSku) ?? 0;
+                              const effectiveQty = line.verified_quantity ?? line.quantity;
+
+                              return (
+                                <tr key={line.id} className="hover:bg-muted/30">
+                                  <td className="py-2 px-3 font-sans font-medium text-fg-emphasized">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span>{line.sku_name}</span>
+                                      {line.is_amended && (
+                                        <span className={THEME_CLASSES.badgePending}>Amended</span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 text-center">
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-info-subtle text-info-fg border border-info-border font-semibold">
+                                      {taxRate}%
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 text-right text-fg-muted">
+                                    ₹{(Number(line.unit_price) || 0).toLocaleString('en-IN')}
+                                  </td>
+                                  <td className="py-2 px-3 text-right">
+                                    {line.verified_quantity !== undefined && line.verified_quantity !== line.quantity ? (
+                                      <>
+                                        <span className="text-fg-subtle line-through mr-1.5">{line.quantity}</span>
+                                        <span className="text-success-fg font-bold">{line.verified_quantity}</span>
+                                      </>
+                                    ) : (
+                                      <span className="text-fg-emphasized font-semibold">{effectiveQty}</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 text-right font-bold text-fg-emphasized">
+                                    ₹{(Number(line.total) || 0).toLocaleString('en-IN')}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {/* Quick Invoicing Classification Toggle & Status Banner */}
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        {!isVerified && !isCancelled ? (
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="text-[11px] font-semibold text-fg-muted flex items-center gap-1">
+                              <FileCheck size={13} className="text-brand-fg" />
+                              Sale Mode:
+                            </span>
+                            <div className="inline-flex rounded-lg border border-border bg-surface p-0.5">
+                              <button
+                                type="button"
+                                onClick={() => setOrderInvoicingType(ord.id, 'REGISTERED_GST')}
+                                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer ${
+                                  ord.order_invoicing_type === 'REGISTERED_GST'
+                                    ? 'bg-brand-solid text-white'
+                                    : 'text-fg-muted hover:text-fg'
+                                }`}
+                              >
+                                <FileSpreadsheet size={12} /> Registered GST
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setOrderInvoicingType(ord.id, 'UNREGISTERED_CASH')}
+                                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer ${
+                                  ord.order_invoicing_type === 'UNREGISTERED_CASH'
+                                    ? 'bg-warning-solid text-white'
+                                    : 'text-fg-muted hover:text-fg'
+                                }`}
+                              >
+                                <Coins size={12} /> Cash / Unregistered
+                              </button>
+                            </div>
+                            {retailer?.gstin ? (
+                              <span className="text-[11px] text-info-fg font-mono">GSTIN: {retailer.gstin}</span>
+                            ) : (
+                              <span className="text-[11px] text-fg-subtle">No GSTIN on file</span>
+                            )}
                           </div>
+                        ) : (
+                          <div />
+                        )}
+
+                        <div className="text-[11px] text-fg-muted font-mono tabular-nums">
+                          Excl. GST: ₹{(ord.taxable_subtotal ?? Math.max(0, (ord.total_amount || 0) - (ord.tax_amount || 0))).toLocaleString('en-IN')} • Incl. GST: ₹{(ord.tax_amount || 0).toLocaleString('en-IN')}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
 
-              {/* Live revised totals & credit utilization recalculation */}
-              <div className="p-3 bg-slate-950 rounded-2xl border border-slate-800 space-y-1.5 font-mono text-xs">
-                <div className="flex justify-between text-slate-400">
-                  <span>Original Order Value (Incl. GST):</span>
-                  <span>₹{(activeAmendingOrder?.total_amount || 0).toLocaleString('en-IN')}</span>
-                </div>
-                <div className="flex justify-between text-slate-400 text-[11px]">
-                  <span>Revised Product Subtotal:</span>
-                  <span>₹{amendmentStats.newProductValue.toLocaleString('en-IN')}</span>
-                </div>
-                <div className="flex justify-between text-slate-400 text-[11px]">
-                  <span>Revised GST (Itemized):</span>
-                  <span>+₹{amendmentStats.newTaxAmount.toLocaleString('en-IN')}</span>
-                </div>
-                <div className="flex justify-between text-amber-300 font-bold pt-1 border-t border-slate-800">
-                  <span>Revised Order Total (GST Included):</span>
-                  <span>₹{amendmentStats.newTotal.toLocaleString('en-IN')}</span>
-                </div>
-                {amendmentStats.difference > 0 && (
-                  <div className="flex justify-between text-emerald-400 text-[11px]">
-                    <span>Reserved Credit Released By:</span>
-                    <span>-₹{amendmentStats.difference.toLocaleString('en-IN')}</span>
-                  </div>
-                )}
-                {amendmentStats.revisedExposure && (
-                  <div className="grid grid-cols-3 gap-2 pt-2 mt-1 border-t border-slate-800/80 text-[11px]">
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">Projected Total Liability</span>
-                      <strong className={amendmentStats.revisedExposure.isExceeded ? 'text-rose-300' : 'text-white'}>
-                        ₹{amendmentStats.revisedExposure.totalLiability.toLocaleString('en-IN')}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">Remaining Credit</span>
-                      <strong className="text-emerald-400">
-                        ₹{amendmentStats.revisedExposure.remainingCredit.toLocaleString('en-IN')}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 block text-[10px] font-sans">Fund Shortage</span>
-                      <strong className={amendmentStats.revisedExposure.fundShortage > 0 ? 'text-rose-400' : 'text-slate-400'}>
-                        ₹{amendmentStats.revisedExposure.fundShortage.toLocaleString('en-IN')}
-                      </strong>
-                    </div>
-                  </div>
-                )}
-              </div>
+                      {/* Supervisor Inline BE Resolution for Unassigned Exception Orders */}
+                      {isSupervisorRole && isUnassigned && (
+                        <div className="p-2.5 bg-warning-subtle border border-warning-border rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="text-warning-fg font-semibold flex items-center gap-1.5">
+                            <AlertTriangle size={13} className="shrink-0" />
+                            Unmapped Order — Assign Billing Executive:
+                          </span>
+                          <select
+                            defaultValue=""
+                            onChange={(e) => {
+                              if (!e.target.value) return;
+                              updateOrder(ord.id, { billing_executive_id: e.target.value });
+                            }}
+                            className={`${THEME_CLASSES.select} py-1 font-semibold cursor-pointer`}
+                          >
+                            <option value="">Select BE Desk...</option>
+                            {billingExecutives.map((be) => (
+                              <option key={be.id} value={be.id}>
+                                {be.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
 
-              {/* Invoicing Classification Selection (Mandatory for BE) */}
-              <div className="p-3 bg-slate-950 rounded-2xl border border-slate-800 space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-slate-200 font-semibold text-xs flex items-center gap-1.5">
-                    <FileCheck size={14} className="text-purple-400" />
-                    Invoicing Classification *
-                  </label>
-                  <span className="text-[10px] text-slate-400">Mandatory for BE Approval</span>
+                      {/* Audit notes if already verified, confirmed, invoiced, or cancelled */}
+                      {isVerified && (
+                        <div className={`p-2.5 rounded-xl text-[11px] flex flex-wrap items-center justify-between gap-2 border ${
+                          isConfirmed
+                            ? 'bg-info-subtle border-info-border text-info-fg'
+                            : 'bg-success-subtle border-success-border text-success-fg'
+                        }`}>
+                          <div className="flex items-center gap-1.5">
+                            <CheckCircle2 size={13} className="shrink-0" />
+                            <span>
+                              {isConfirmed ? 'Confirmed' : 'Verified & Locked'} as{' '}
+                              <strong className="text-fg-emphasized underline">
+                                {ord.order_invoicing_type === 'REGISTERED_GST' ? 'Registered GST' : 'Unregistered Cash'}
+                              </strong>{' '}
+                              by BE {ord.verified_by_user_id || 'Desk'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {ord.be_approval_reason && (
+                              <span className="italic text-fg-muted max-w-[240px] truncate">
+                                "{ord.be_approval_reason}"
+                              </span>
+                            )}
+                            {isConfirmed ? (
+                              <span className={THEME_CLASSES.badgeInfo}>
+                                {ord.fulfillment_source === 'DEPOT_STOCK' ? 'Depot Stock' : 'Principal PO'} • Dispatch Ready
+                              </span>
+                            ) : (
+                              <span className={THEME_CLASSES.badgePending}>
+                                Awaiting Principal PO / Depot Stock • Cancel Locked
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {Array.isArray(ord.be_amended_items) && ord.be_amended_items.length > 0 && (
+                        <div className="p-2.5 bg-warning-subtle/50 border border-warning-border rounded-xl text-[11px] space-y-1.5">
+                          <div className="font-bold text-warning-fg flex items-center gap-1.5">
+                            <Edit3 size={12} /> Pre-PO BE Amendment Audit Log ({ord.be_amended_items.length} change{ord.be_amended_items.length > 1 ? 's' : ''})
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {ord.be_amended_items.map((am, amIdx) => (
+                              <span key={`${am.sku_id}_${amIdx}`} className="px-2 py-0.5 rounded bg-surface border border-border font-mono text-[10px] text-fg-emphasized tabular-nums">
+                                <strong className="text-warning-fg">{am.action}</strong> {am.sku_name}: {am.original_qty} &rarr; {am.verified_qty}
+                                {am.amendment_reason ? ` (${am.amendment_reason})` : ''}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {isInvoiced && (
+                        <div className="p-2.5 bg-info-subtle border border-info-border rounded-xl text-[11px] text-info-fg flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <FileSpreadsheet size={13} className="shrink-0" />
+                            <span>Invoiced &amp; Locked — Final Tax Invoice Generated.</span>
+                          </div>
+                          <span className={THEME_CLASSES.badgeInfo}>Invoiced</span>
+                        </div>
+                      )}
+
+                      {isCancelled && (
+                        <div className="p-2 bg-destructive-subtle border border-destructive-border rounded-xl text-[11px] text-destructive-fg flex items-center justify-between">
+                          <span>✕ Cancelled by Billing Executive</span>
+                          {ord.cancelled_reason && (
+                            <span className="italic text-fg-muted max-w-[240px] truncate">
+                              "{ord.cancelled_reason}"
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setAmendingInvoicingType('UNREGISTERED_CASH')}
-                    className={`p-2.5 rounded-xl text-left border transition-all ${
-                      amendingInvoicingType === 'UNREGISTERED_CASH'
-                        ? 'bg-amber-500/20 border-amber-500 text-amber-200 shadow-sm ring-1 ring-amber-500'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 font-bold text-xs">
-                      <Coins size={14} className={amendingInvoicingType === 'UNREGISTERED_CASH' ? 'text-amber-400' : 'text-slate-500'} />
-                      Unregistered Cash
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-1">
-                      Cash retail sale. No B2B tax credit.
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAmendingInvoicingType('REGISTERED_GST')}
-                    className={`p-2.5 rounded-xl text-left border transition-all ${
-                      amendingInvoicingType === 'REGISTERED_GST'
-                        ? 'bg-blue-500/20 border-blue-500 text-blue-200 shadow-sm ring-1 ring-blue-500'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 font-bold text-xs">
-                      <FileSpreadsheet size={14} className={amendingInvoicingType === 'REGISTERED_GST' ? 'text-blue-400' : 'text-slate-500'} />
-                      Registered GST
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-1">
-                      B2B Tax Invoice with 18% GST credit pass-through.
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Approval Reason */}
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">
-                  Reason for Amendment / Approval Note *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={approvalReason}
-                  onChange={(e) => setApprovalReason(e.target.value)}
-                  placeholder="e.g. Reduced quantity to match available credit limit"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
-                />
-              </div>
-
-              {/* Notice */}
-              <div className="p-2.5 bg-blue-950/40 border border-blue-500/30 rounded-xl text-[11px] text-blue-200 flex items-start gap-2">
-                <Send size={14} className="text-blue-400 shrink-0 mt-0.5" />
-                <span>
-                  Approving with amended quantities will automatically trigger a push notification to Commission Agent{' '}
-                  <strong>{activeAmendingOrder.commission_agent_name}</strong> and lock the order for Dispatch Point consolidation.
-                </span>
-              </div>
-
-              {/* Actions */}
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setActiveAmendingOrder(null)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-bold text-xs"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5"
-                >
-                  <Check size={14} /> Confirm & Approve Amended Order
-                </button>
-              </div>
-            </form>
+              );
+            })}
+          </div>
+          <div className={`${THEME_CLASSES.card} overflow-hidden`}>
+            <TablePagination
+              totalItems={filteredOrders.length}
+              currentPage={safeOrdersPage}
+              pageSize={ordersPageSize}
+              onPageChange={setOrdersPage}
+              onPageSizeChange={(nextSize) => {
+                setOrdersPageSize(nextSize);
+                setOrdersPage(1);
+              }}
+              itemLabel="orders"
+              className="border-t-0 bg-surface"
+            />
           </div>
         </div>
       )}
+
+      {/* ------------------------------------------------------------- */}
+      {/* MODAL 1: COMPACT FIXED-HEIGHT AMEND & APPROVE ORDER MODAL     */}
+      {/* ------------------------------------------------------------- */}
+      {activeAmendingOrder && (() => {
+        const ret = retailers.find((r) => r.id === activeAmendingOrder.retailer_id);
+        const partyUser = users.find(
+          (u) => u.id === activeAmendingOrder.retailer_id || u.distributor_id === activeAmendingOrder.retailer_id
+        );
+        const modalPartyCode = partyUser ? resolveDisplayUserCode(partyUser, '') : ret?.code || '';
+        const origTotal = Number(activeAmendingOrder.total_amount || 0);
+        const totalDelta = Math.round((amendmentStats.newTotal - origTotal) * 100) / 100;
+
+        return (
+          <div className={THEME_CLASSES.modalBackdrop}>
+            <form
+              onSubmit={handleSubmitApproval}
+              className={`${THEME_CLASSES.modalPanel} max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden text-fg`}
+            >
+              {/* Sticky Header */}
+              <div className="shrink-0 px-5 py-3.5 border-b border-border flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Edit3 size={16} className="text-warning-fg shrink-0" />
+                    <h3 className={THEME_CLASSES.heading2}>
+                      Amend &amp; Approve — {activeAmendingOrder.order_number}
+                    </h3>
+                    {modalPartyCode && (
+                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-brand-subtle text-brand-fg border border-brand-border">
+                        {modalPartyCode}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-fg-muted truncate mt-0.5">
+                    {activeAmendingOrder.retailer_name_raw} • {amendedDraftLines.length} SKU(s) • {amendmentStats.totalUnits} total pcs
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveAmendingOrder(null)}
+                  className="p-1.5 rounded-lg hover:bg-muted text-fg-muted hover:text-fg-emphasized cursor-pointer shrink-0"
+                  title="Close"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              {/* Compact Top Controls: Minimal Sale-Mode Toggle + Add SKU Bar */}
+              <div className="shrink-0 px-5 py-3 border-b border-border bg-muted/40 space-y-2.5 text-xs">
+                {/* Compact Segmented Sale-Mode Toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-fg-emphasized">Sale Mode:</span>
+                    {ret?.gstin && (
+                      <span className="text-[10px] font-mono text-info-fg bg-info-subtle border border-info-border px-1.5 py-0.5 rounded">
+                        GSTIN: {ret.gstin}
+                      </span>
+                    )}
+                  </div>
+                  <div className="inline-flex rounded-lg border border-border bg-surface p-0.5" role="radiogroup" aria-label="Sale Mode">
+                    <button
+                      type="button"
+                      onClick={() => setAmendingInvoicingType('REGISTERED_GST')}
+                      className={`px-3 py-1 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                        amendingInvoicingType === 'REGISTERED_GST'
+                          ? 'bg-brand-solid text-white shadow-xs'
+                          : 'text-fg-muted hover:text-fg'
+                      }`}
+                    >
+                      <FileSpreadsheet size={13} />
+                      Registered GST
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAmendingInvoicingType('UNREGISTERED_CASH')}
+                      className={`px-3 py-1 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                        amendingInvoicingType === 'UNREGISTERED_CASH'
+                          ? 'bg-warning-solid text-white shadow-xs'
+                          : 'text-fg-muted hover:text-fg'
+                      }`}
+                    >
+                      <Coins size={13} />
+                      Cash / Unregistered
+                    </button>
+                  </div>
+                </div>
+
+                {/* Add New SKU from Principal Company Catalog */}
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <div className="relative w-full sm:w-44 shrink-0">
+                    <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-subtle" />
+                    <input
+                      type="text"
+                      value={skuSearchQuery}
+                      onChange={(e) => setSkuSearchQuery(e.target.value)}
+                      placeholder="Filter SKU..."
+                      className={`w-full pl-8 pr-2.5 py-1.5 ${THEME_CLASSES.input}`}
+                    />
+                  </div>
+                  <select
+                    value={selectedAddSkuId}
+                    onChange={(e) => setSelectedAddSkuId(e.target.value)}
+                    disabled={availableCompanySkusForAmendment.length === 0}
+                    className={`flex-1 min-w-0 py-1.5 ${THEME_CLASSES.select}`}
+                    aria-label="Select SKU to add"
+                  >
+                    {availableCompanySkusForAmendment.length === 0 ? (
+                      <option value="">No additional company SKUs available</option>
+                    ) : (
+                      availableCompanySkusForAmendment.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.code}) — PTR ₹{s.selling_price} (GST {s.tax_rate}%)
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleAddSkuToAmendment}
+                    disabled={!selectedAddSkuId}
+                    className={`${THEME_CLASSES.buttonSecondary} shrink-0 py-1.5`}
+                  >
+                    <Plus size={13} /> Add SKU
+                  </button>
+                </div>
+              </div>
+
+              {/* Scrollable High-Density SKU Table (Sticky Headers) */}
+              <div className="flex-1 min-h-0 px-5 py-3 flex flex-col gap-2 overflow-hidden">
+                <div className="max-h-60 overflow-y-auto border border-border rounded-xl bg-surface">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="sticky top-0 z-10 bg-muted border-b border-border text-[10px] uppercase tracking-wider text-fg-subtle font-bold">
+                      <tr>
+                        <th className="py-2 px-3">SKU Name</th>
+                        <th className="py-2 px-2.5 text-right">
+                          <span className="inline-flex items-center gap-1" title="Locked to Admin SKU Master GST-Inclusive PTR">
+                            <Lock size={10} /> Master PTR
+                          </span>
+                        </th>
+                        <th className="py-2 px-2.5 text-center">Orig Qty</th>
+                        <th className="py-2 px-2.5 text-center">New Qty</th>
+                        <th className="py-2 px-2.5 text-right">Total</th>
+                        <th className="py-2 px-2.5 text-center w-12">Del</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {amendedDraftLines.map((line) => {
+                        const matchedSku = skus.find((s) => s.id === line.sku_id);
+                        const taxRate = resolveLineTaxRate(line, matchedSku) ?? 0;
+                        const currentQty = Number(line.verified_quantity ?? line.quantity) || 1;
+                        const origLine = (activeAmendingOrder.lines || []).find((o) => o.sku_id === line.sku_id);
+                        const origQty = origLine ? Number(origLine.ordered_qty ?? origLine.quantity) || 0 : 0;
+                        const unitPrice = resolveMasterInclusivePtr(line, skus);
+                        const lineTotal = Math.round(currentQty * unitPrice * 100) / 100;
+                        const isNewLine = !origLine;
+
+                        return (
+                          <tr key={line.id || line.sku_id} className="hover:bg-muted/35">
+                            <td className="py-2 px-3">
+                              <div className="font-semibold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                                <span>{line.sku_name}</span>
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-info-subtle text-info-fg border border-info-border">
+                                  {taxRate}%
+                                </span>
+                                {isNewLine && (
+                                  <span className={THEME_CLASSES.badgeSuccess}>Added</span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2 px-2.5 text-right font-mono tabular-nums text-fg-muted whitespace-nowrap">
+                              ₹{unitPrice.toLocaleString('en-IN')}
+                            </td>
+                            <td className="py-2 px-2.5 text-center font-mono tabular-nums text-fg-muted whitespace-nowrap">
+                              {isNewLine ? '0' : origQty}
+                            </td>
+                            <td className="py-2 px-2.5 text-center">
+                              <input
+                                type="number"
+                                min={1}
+                                step={1}
+                                value={currentQty}
+                                onChange={(e) => handleUpdateAmendmentQty(line.sku_id, e.target.value)}
+                                className={`w-16 px-2 py-1 text-center font-mono tabular-nums font-bold ${THEME_CLASSES.input}`}
+                                aria-label={`Quantity for ${line.sku_name}`}
+                              />
+                            </td>
+                            <td className="py-2 px-2.5 text-right font-mono tabular-nums font-bold text-fg-emphasized whitespace-nowrap">
+                              ₹{lineTotal.toLocaleString('en-IN')}
+                            </td>
+                            <td className="py-2 px-2.5 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveSkuFromAmendment(line.sku_id)}
+                                disabled={amendedDraftLines.length <= 1}
+                                title={
+                                  amendedDraftLines.length <= 1
+                                    ? 'At least 1 SKU item is required'
+                                    : `Remove ${line.sku_name}`
+                                }
+                                className={`p-1.5 rounded-lg transition-colors ${
+                                  amendedDraftLines.length <= 1
+                                    ? 'text-fg-subtle/40 cursor-not-allowed'
+                                    : 'text-destructive-fg hover:bg-destructive-subtle cursor-pointer'
+                                }`}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {amendValidationError && (
+                  <div className="px-3 py-1.5 rounded-lg bg-destructive-subtle border border-destructive-border text-destructive-fg text-[11px] font-semibold flex items-center gap-1.5">
+                    <AlertCircle size={13} className="shrink-0" />
+                    <span>{amendValidationError}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Compact Totals, Credit Exposure & Reason Strip */}
+              <div className="shrink-0 px-5 py-2.5 border-t border-border bg-muted/30 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-[11px]">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-fg-muted">
+                    <span>Orig: ₹{origTotal.toLocaleString('en-IN')}</span>
+                    <span>Excl. GST: ₹{amendmentStats.newProductValue.toLocaleString('en-IN')}</span>
+                    <span>Incl. GST: ₹{amendmentStats.newTaxAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                  {amendmentStats.revisedExposure && amendmentStats.revisedExposure.creditTracked !== false && (
+                    <div className="flex items-center gap-2.5">
+                      <span>
+                        Liability:{' '}
+                        <strong className={amendmentStats.revisedExposure.isExceeded ? 'text-destructive-fg' : 'text-fg-emphasized'}>
+                          ₹{amendmentStats.revisedExposure.totalLiability.toLocaleString('en-IN')}
+                        </strong>
+                      </span>
+                      <span>
+                        {amendmentStats.revisedExposure.fundShortage > 0 ? (
+                          <strong className="text-destructive-fg">
+                            Shortage: ₹{amendmentStats.revisedExposure.fundShortage.toLocaleString('en-IN')}
+                          </strong>
+                        ) : (
+                          <strong className="text-success-fg">
+                            Avail: ₹{amendmentStats.revisedExposure.remainingCredit.toLocaleString('en-IN')}
+                          </strong>
+                        )}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label className="text-[11px] font-semibold text-fg-muted shrink-0">
+                    {hasDraftAmendments ? (
+                      <span className="text-warning-fg font-bold">Amendment Reason*:</span>
+                    ) : (
+                      'Note:'
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    required={hasDraftAmendments}
+                    value={approvalReason}
+                    onChange={(e) => {
+                      setApprovalReason(e.target.value);
+                      if (amendValidationError) setAmendValidationError(null);
+                    }}
+                    placeholder={
+                      hasDraftAmendments
+                        ? 'Mandatory reason for adding/removing/changing SKU quantities...'
+                        : 'Optional approval note (default applied if unchanged)...'
+                    }
+                    className={`flex-1 py-1.5 ${THEME_CLASSES.input}`}
+                  />
+                </div>
+              </div>
+
+              {/* Sticky Footer */}
+              <div className="shrink-0 px-5 py-3 border-t border-border bg-surface flex flex-wrap items-center justify-between gap-3">
+                <div className="font-mono tabular-nums">
+                  <span className="text-[10px] uppercase tracking-wider text-fg-muted block font-sans">
+                    Recalculated Order Total (GST-Incl.)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-base font-bold text-fg-emphasized">
+                      ₹{amendmentStats.newTotal.toLocaleString('en-IN')}
+                    </span>
+                    {totalDelta !== 0 && (
+                      <span
+                        className={`text-[11px] font-semibold px-1.5 py-0.5 rounded ${
+                          totalDelta < 0
+                            ? 'bg-success-subtle text-success-fg'
+                            : 'bg-warning-subtle text-warning-fg'
+                        }`}
+                      >
+                        {totalDelta > 0 ? `+₹${totalDelta.toLocaleString('en-IN')}` : `-₹${Math.abs(totalDelta).toLocaleString('en-IN')}`}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setActiveAmendingOrder(null)}
+                    className={THEME_CLASSES.buttonSecondary}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={amendedDraftLines.length === 0}
+                    className={THEME_CLASSES.buttonPrimary}
+                  >
+                    <Check size={14} /> Approve Amended Order
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
 
       {/* ------------------------------------------------------------- */}
       {/* MODAL 2: ORDER CANCELLATION WITH CA ALERT */}
       {/* ------------------------------------------------------------- */}
       {activeCancellingOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-rose-500/40 rounded-3xl max-w-md w-full p-6 text-slate-200 shadow-2xl space-y-4">
-            <div className="flex items-center gap-3 text-rose-400 pb-3 border-b border-slate-800">
-              <div className="p-2 bg-rose-500/20 rounded-xl border border-rose-500/30">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} border-destructive-border max-w-md w-full p-6 text-fg space-y-4`}>
+            <div className="flex items-center gap-3 text-destructive-fg pb-3 border-b border-border">
+              <div className="p-2 bg-destructive-subtle rounded-xl border border-destructive-border">
                 <XCircle size={20} />
               </div>
               <div>
-                <h3 className="text-base font-bold text-white">Cancel Order #{activeCancellingOrder.order_number}</h3>
-                <p className="text-xs text-rose-300">Credit Limit & Exposure Rejection</p>
+                <h3 className={THEME_CLASSES.heading2}>Cancel Order #{activeCancellingOrder.order_number}</h3>
+                <p className="text-xs text-destructive-fg">Credit Limit & Exposure Rejection</p>
               </div>
             </div>
 
             <form onSubmit={handleSubmitCancellation} className="space-y-4 text-xs">
-              <p className="text-slate-300">
+              <p className="text-fg">
                 Are you sure you want to cancel the order for <strong>{activeCancellingOrder.retailer_name_raw}</strong> (Gross: ₹{(activeCancellingOrder?.total_amount || 0).toLocaleString('en-IN')})?
               </p>
 
               <div>
-                <label className="block text-slate-300 font-semibold mb-1">
+                <label className="block text-fg-emphasized font-semibold mb-1">
                   Cancellation Reason (Mandatory)*
                 </label>
                 <textarea
@@ -1237,10 +1778,10 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                   value={cancellationReason}
                   onChange={(e) => setCancellationReason(e.target.value)}
                   placeholder="Enter the specific reason for order cancellation..."
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-rose-500"
+                  className={`w-full p-2.5 ${THEME_CLASSES.input}`}
                 />
                 {!cancellationReason.trim() && (
-                  <p className="text-[11px] text-rose-400 mt-1 font-medium">
+                  <p className="text-[11px] text-destructive-fg mt-1 font-medium">
                     A cancellation reason must be provided before cancelling this order.
                   </p>
                 )}
@@ -1250,14 +1791,14 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                 <button
                   type="button"
                   onClick={() => setActiveCancellingOrder(null)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-bold text-xs cursor-pointer"
+                  className={THEME_CLASSES.buttonSecondary}
                 >
                   Dismiss
                 </button>
                 <button
                   type="submit"
                   disabled={!cancellationReason.trim()}
-                  className="px-4 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5 cursor-pointer"
+                  className={THEME_CLASSES.buttonDestructiveSolid}
                 >
                   <XCircle size={14} /> Cancel Order & Send Alert
                 </button>
@@ -1271,68 +1812,68 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
       {/* MODAL 2.5: MARK INVOICING TYPE & FULL APPROVAL */}
       {/* ------------------------------------------------------------- */}
       {activeApprovingOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-emerald-500/40 rounded-3xl max-w-lg w-full p-6 text-slate-200 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div className="flex items-center gap-2.5 text-emerald-400 font-bold text-base">
-                <div className="p-2 bg-emerald-500/20 rounded-xl border border-emerald-500/30">
-                  <CheckCircle2 size={20} className="text-emerald-400" />
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} border-success-border max-w-lg w-full p-6 text-fg space-y-4`}>
+            <div className="flex items-center justify-between pb-3 border-b border-border">
+              <div className="flex items-center gap-2.5 text-success-fg font-bold text-base">
+                <div className="p-2 bg-success-subtle rounded-xl border border-success-border">
+                  <CheckCircle2 size={20} />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">Mark Invoicing Type & Approve</h3>
-                  <p className="text-xs text-slate-400 font-normal">
+                  <h3 className={THEME_CLASSES.heading2}>Mark Invoicing Type & Approve</h3>
+                  <p className="text-xs text-fg-muted font-normal">
                     Order #{activeApprovingOrder.order_number} • {activeApprovingOrder.retailer_name_raw}
                   </p>
                 </div>
               </div>
               <button
                 onClick={() => setActiveApprovingOrder(null)}
-                className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
+                className="p-1 rounded-lg hover:bg-muted text-fg-muted hover:text-fg-emphasized cursor-pointer"
               >
                 <XCircle size={20} />
               </button>
             </div>
 
-            <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 space-y-2">
+            <div className="p-3 bg-muted rounded-xl border border-border space-y-2">
               <div className="flex justify-between items-center text-xs">
-                <span className="text-slate-400">Order Amount:</span>
-                <span className="font-mono font-bold text-white text-sm">
+                <span className="text-fg-muted">Order Amount:</span>
+                <span className="font-mono tabular-nums font-bold text-fg-emphasized text-sm">
                   ₹{(activeApprovingOrder?.total_amount || 0).toLocaleString('en-IN')}
                 </span>
               </div>
               <div className="flex justify-between items-center text-xs">
-                <span className="text-slate-400">Customer GSTIN:</span>
+                <span className="text-fg-muted">Customer GSTIN:</span>
                 {(() => {
                   const ret = retailers.find((r) => r.id === activeApprovingOrder.retailer_id);
                   return ret?.gstin ? (
-                    <span className="font-mono text-emerald-400 font-semibold">{ret.gstin} (Registered)</span>
+                    <span className="font-mono text-success-fg font-semibold">{ret.gstin} (Registered)</span>
                   ) : (
-                    <span className="text-amber-400 font-semibold">Not Registered / No GSTIN</span>
+                    <span className="text-warning-fg font-semibold">Not Registered / No GSTIN</span>
                   );
                 })()}
               </div>
             </div>
 
             <div className="space-y-2">
-              <label className="block text-xs font-semibold text-slate-200">
-                Select Invoicing Type <span className="text-rose-400">*</span>
+              <label className="block text-xs font-semibold text-fg-emphasized">
+                Select Invoicing Type <span className="text-destructive-fg">*</span>
               </label>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
                   type="button"
                   onClick={() => setSelectedInvoicingTypeForApproval('UNREGISTERED_CASH')}
-                  className={`p-3 rounded-2xl text-left border transition-all ${
+                  className={`p-3 rounded-xl text-left border transition-colors cursor-pointer ${
                     selectedInvoicingTypeForApproval === 'UNREGISTERED_CASH'
-                      ? 'bg-amber-500/20 border-amber-500 text-amber-200 ring-2 ring-amber-500/50 shadow-md'
-                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      ? 'bg-warning-subtle border-warning-border text-warning-fg ring-2 ring-warning-border/50'
+                      : 'bg-muted border-border text-fg-muted hover:text-fg hover:border-border-strong'
                   }`}
                 >
-                  <div className="flex items-center gap-2 font-bold text-sm text-amber-300">
+                  <div className="flex items-center gap-2 font-bold text-sm">
                     <Coins size={16} />
                     Unregistered Cash
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+                  <p className="text-[11px] text-fg-muted mt-1.5 leading-relaxed">
                     Commercial / Form-08 bill. For un-registered or cash retail accounts.
                   </p>
                 </button>
@@ -1340,28 +1881,28 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                 <button
                   type="button"
                   onClick={() => setSelectedInvoicingTypeForApproval('REGISTERED_GST')}
-                  className={`p-3 rounded-2xl text-left border transition-all ${
+                  className={`p-3 rounded-xl text-left border transition-colors cursor-pointer ${
                     selectedInvoicingTypeForApproval === 'REGISTERED_GST'
-                      ? 'bg-blue-500/20 border-blue-500 text-blue-200 ring-2 ring-blue-500/50 shadow-md'
-                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      ? 'bg-brand-subtle border-brand-border text-brand-fg ring-2 ring-brand-border/50'
+                      : 'bg-muted border-border text-fg-muted hover:text-fg hover:border-border-strong'
                   }`}
                 >
-                  <div className="flex items-center gap-2 font-bold text-sm text-blue-300">
+                  <div className="flex items-center gap-2 font-bold text-sm">
                     <FileSpreadsheet size={16} />
                     Registered GST
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
-                    Standard B2B Tax Invoice. Generates tax breakup with 18% GST credit.
+                  <p className="text-[11px] text-fg-muted mt-1.5 leading-relaxed">
+                    Standard B2B Tax Invoice. Generates SKU-wise itemized GST tax breakup.
                   </p>
                 </button>
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
+            <div className="flex justify-end gap-2 pt-3 border-t border-border">
               <button
                 type="button"
                 onClick={() => setActiveApprovingOrder(null)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-bold text-xs"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 Cancel
               </button>
@@ -1369,7 +1910,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                 type="button"
                 disabled={!selectedInvoicingTypeForApproval}
                 onClick={handleConfirmApprovalWithInvoicingType}
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5"
+                className={THEME_CLASSES.buttonSuccess}
               >
                 <CheckCircle2 size={15} />
                 Approve as {selectedInvoicingTypeForApproval === 'UNREGISTERED_CASH' ? 'Unregistered Cash' : 'Registered GST'}
@@ -1383,21 +1924,21 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
       {/* MODAL 3: BULK CA RE-ASSIGNMENT (BE ABSENCE / ROSTER MAPPING) */}
       {/* ------------------------------------------------------------- */}
       {isReassignmentModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-xl w-full p-6 text-slate-200 shadow-2xl space-y-4 my-8">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+        <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-xl w-full p-6 text-fg space-y-4 my-8`}>
+            <div className="flex items-center justify-between pb-3 border-b border-border">
               <div>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <Users size={18} className="text-purple-400" />
+                <h3 className={`${THEME_CLASSES.heading2} flex items-center gap-2`}>
+                  <Users size={18} className="text-brand-fg" />
                   Commission Agent Mapping & BE Absence Re-routing
                 </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
+                <p className="text-xs text-fg-muted mt-0.5">
                   Many-to-one mapping: Assign Commission Agents to specific Billing Executives and Dispatch Points.
                 </p>
               </div>
               <button
                 onClick={() => setIsReassignmentModalOpen(false)}
-                className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
+                className="p-1 rounded-lg hover:bg-muted text-fg-muted hover:text-fg-emphasized cursor-pointer"
               >
                 <XCircle size={20} />
               </button>
@@ -1407,7 +1948,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
               {/* Select CAs */}
               <div className="space-y-2">
                 <div className="flex justify-between items-center">
-                  <label className="text-slate-300 font-semibold">Select Commission Agents to Re-route:</label>
+                  <label className="text-fg-emphasized font-semibold">Select Commission Agents to Re-route:</label>
                   <button
                     type="button"
                     onClick={() => {
@@ -1417,7 +1958,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                         setSelectedAgentsForReassign(commissionAgents.map((a) => a.id));
                       }
                     }}
-                    className="text-[11px] text-purple-400 hover:underline"
+                    className="text-[11px] text-brand-fg hover:underline cursor-pointer"
                   >
                     {selectedAgentsForReassign.length === commissionAgents.length ? 'Deselect All' : 'Select All'}
                   </button>
@@ -1437,29 +1978,29 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                             isSelected ? prev.filter((id) => id !== agent.id) : [...prev, agent.id]
                           );
                         }}
-                        className={`p-2.5 rounded-xl border cursor-pointer flex items-center justify-between transition-all ${
+                        className={`p-2.5 rounded-xl border cursor-pointer flex items-center justify-between transition-colors ${
                           isSelected
-                            ? 'bg-purple-950/40 border-purple-500/50 text-white'
-                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                            ? 'bg-brand-subtle border-brand-border text-fg-emphasized'
+                            : 'bg-muted border-border text-fg hover:border-border-strong'
                         }`}
                       >
                         <div className="flex items-center gap-2.5">
                           <input
                             type="checkbox"
                             checked={isSelected}
-                            onChange={() => {}} // Controlled by parent div click
-                            className="rounded border-slate-700 text-purple-600 focus:ring-0"
+                            onChange={() => {}}
+                            className="rounded border-border-strong text-brand-solid focus:ring-0"
                           />
                           <div>
                             <div className="font-bold">{agent.name}</div>
-                            <div className="text-[10px] text-slate-400">{agent.mobile_number || 'No mobile'}</div>
+                            <div className="text-[11px] text-fg-muted">{agent.mobile_number || 'No mobile'}</div>
                           </div>
                         </div>
 
-                        <div className="text-right text-[10px]">
-                          <span className="text-slate-500 block">Current Mapping:</span>
-                          <span className="text-purple-300 font-semibold">{currentBE?.name || 'Default BE'}</span>
-                          <span className="text-slate-400"> | {currentDP?.name || 'Central DP'}</span>
+                        <div className="text-right text-[11px]">
+                          <span className="text-fg-subtle block">Current Mapping:</span>
+                          <span className="text-brand-fg font-semibold">{currentBE?.name || 'Default BE'}</span>
+                          <span className="text-fg-muted"> | {currentDP?.name || 'Central DP'}</span>
                         </div>
                       </div>
                     );
@@ -1468,15 +2009,15 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
               </div>
 
               {/* Target BE & DP */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border">
                 <div>
-                  <label className="block text-slate-300 font-semibold mb-1">
+                  <label className="block text-fg-emphasized font-semibold mb-1">
                     Assign to Billing Executive:
                   </label>
                   <select
                     value={targetBEForReassign}
                     onChange={(e) => setTargetBEForReassign(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-xs text-white focus:outline-none focus:border-purple-500"
+                    className={`w-full ${THEME_CLASSES.select}`}
                   >
                     <option value="">-- Leave Unchanged --</option>
                     {billingExecutives.map((be) => (
@@ -1488,13 +2029,13 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                 </div>
 
                 <div>
-                  <label className="block text-slate-300 font-semibold mb-1">
+                  <label className="block text-fg-emphasized font-semibold mb-1">
                     Assign to Dispatch Point:
                   </label>
                   <select
                     value={targetDPForReassign}
                     onChange={(e) => setTargetDPForReassign(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-xs text-white focus:outline-none focus:border-purple-500"
+                    className={`w-full ${THEME_CLASSES.select}`}
                   >
                     <option value="">-- Leave Unchanged --</option>
                     {dispatchPoints.map((dp) => (
@@ -1511,14 +2052,14 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                 <button
                   type="button"
                   onClick={() => setIsReassignmentModalOpen(false)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-bold text-xs"
+                  className={THEME_CLASSES.buttonSecondary}
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={selectedAgentsForReassign.length === 0}
-                  className="px-5 py-2 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5"
+                  className={THEME_CLASSES.buttonPrimary}
                 >
                   <RefreshCw size={14} /> Update Mapping for {selectedAgentsForReassign.length} Agent(s)
                 </button>

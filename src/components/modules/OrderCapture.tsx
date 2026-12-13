@@ -1,10 +1,20 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
 import { Order, OrderChannel, OrderLine, OrderStatus, Retailer } from '../../types';
 import { KPICard } from '../common/KPICard';
+import { CompanyLogo } from '../common/CompanyLogo';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
 import { BEDistributorOrdersView } from './BEDistributorOrdersView';
-import { getOrderFinancialSummary } from '../../utils/caRoutingLogic';
+import { TablePagination, AllowedPageSize } from '../common/TablePagination';
+import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
+import { resolveDisplayUserCode } from '../../utils/userCode';
+import {
+  getOrderFinancialSummary,
+  recalculateOrderInclusiveTax,
+  resolveEffectiveOrderSourceRole,
+  resolveLineTaxRate,
+  resolveOrderPrePoEditable,
+} from '../../utils/caRoutingLogic';
 import {
   getDepotAvailableStockMap,
   evaluateOrdersAgainstDepotStock,
@@ -76,6 +86,7 @@ export const OrderCapture: React.FC = () => {
     dispatchPoints,
     skus,
     retailers,
+    distributors = [],
     beats,
     orders,
     purchaseOrders,
@@ -95,6 +106,8 @@ export const OrderCapture: React.FC = () => {
     addRetailer,
     activeRole
   } = useAppStore();
+
+  const isOrderPuncher = activeRole === 'ORDER_PUNCHER';
 
   // Active Sub-Tab
   const [activeTab, setActiveTab] = useState<'REVIEW_QUEUE' | 'COMPANY_COMPILATION' | 'PRINCIPLE_POS' | 'AUDIT_LOGS' | 'MANUAL_ENTRY' | 'DISTRIBUTORS_INSTITUTIONS'>(
@@ -132,6 +145,12 @@ export const OrderCapture: React.FC = () => {
 
   // Expanded Company Accordion State
   const [expandedCompanyId, setExpandedCompanyId] = useState<string | null>(null);
+  const [poActionBanner, setPoActionBanner] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    showPoTabLink?: boolean;
+  } | null>(null);
+  const [modalFormError, setModalFormError] = useState<string | null>(null);
 
   // Filters
   const [filterChannel, setFilterChannel] = useState<string>('ALL');
@@ -140,6 +159,8 @@ export const OrderCapture: React.FC = () => {
   const [filterStatus, setFilterStatus] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [compilationDate, setCompilationDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [reviewQueuePage, setReviewQueuePage] = useState<number>(1);
+  const [reviewQueuePageSize, setReviewQueuePageSize] = useState<AllowedPageSize>(20);
 
   // Modal States
   const [isAddRetailerOpen, setIsAddRetailerOpen] = useState(false);
@@ -244,6 +265,19 @@ export const OrderCapture: React.FC = () => {
     return true;
   });
 
+  const totalReviewQueuePages = Math.max(1, Math.ceil(filteredOrders.length / reviewQueuePageSize));
+  const safeReviewQueuePage = Math.min(reviewQueuePage, totalReviewQueuePages);
+  const paginatedReviewOrders = filteredOrders.slice(
+    (safeReviewQueuePage - 1) * reviewQueuePageSize,
+    safeReviewQueuePage * reviewQueuePageSize
+  );
+
+  useEffect(() => {
+    if (reviewQueuePage > totalReviewQueuePages) {
+      setReviewQueuePage(1);
+    }
+  }, [reviewQueuePage, totalReviewQueuePages]);
+
   // KPI Calculations
   const totalCapturedCount = orders.length;
   const pendingReviewCount = orders.filter((o) => o.status === 'PUNCHED' || o.status === 'PENDING_VERIFICATION').length;
@@ -294,7 +328,7 @@ export const OrderCapture: React.FC = () => {
   // 1. EXPORT CONSOLIDATED SKU PRIMARY PO CSV FOR A COMPANY
   const handleExportCompanyCsv = (comp: typeof companies[0], companyOrders: Order[]) => {
     if (companyOrders.length === 0) {
-      alert(`No verified orders available to export for ${comp.name}`);
+      setPoActionBanner({ type: 'error', text: `No verified orders available to export for ${comp.name}.` });
       return;
     }
 
@@ -387,13 +421,16 @@ export const OrderCapture: React.FC = () => {
     };
     setAuditLogs([newLog, ...auditLogs]);
 
-    alert(`Successfully generated and downloaded ${filename} (${companyOrders.length} store orders) for ${comp.name}.\nClick "Submit Principle PO" to transition orders to CONFIRMED.`);
+    setPoActionBanner({
+      type: 'success',
+      text: `Generated and downloaded ${filename} (${companyOrders.length} store orders) for ${comp.name}. Click "Submit Principal PO" to transition orders to CONFIRMED.`,
+    });
   };
 
   // 2. EXPORT STORE-WISE ITEMIZED LINES CSV FOR A COMPANY
   const handleExportStoreWiseCsv = (comp: typeof companies[0], companyOrders: Order[]) => {
     if (companyOrders.length === 0) {
-      alert(`No verified store orders available to export for ${comp.name}`);
+      setPoActionBanner({ type: 'error', text: `No verified store orders available to export for ${comp.name}.` });
       return;
     }
 
@@ -459,7 +496,7 @@ export const OrderCapture: React.FC = () => {
     link.click();
     document.body.removeChild(link);
 
-    alert(`Exported itemized store orders file ${filename} for ${comp.name}!`);
+    setPoActionBanner({ type: 'success', text: `Exported itemized store orders file ${filename} for ${comp.name}.` });
   };
 
   // 3. EXPORT ALL COMPANIES MASTER CONSOLIDATED SUMMARY PO CSV
@@ -469,7 +506,7 @@ export const OrderCapture: React.FC = () => {
     );
 
     if (allVerifiedOrders.length === 0) {
-      alert('No verified orders found across any principal company.');
+      setPoActionBanner({ type: 'error', text: 'No verified orders found across any principal company.' });
       return;
     }
 
@@ -550,7 +587,7 @@ export const OrderCapture: React.FC = () => {
     link.click();
     document.body.removeChild(link);
 
-    alert(`Master All-Companies Verified Orders PO (${filename}) generated successfully!`);
+    setPoActionBanner({ type: 'success', text: `Master All-Companies Verified Orders PO (${filename}) generated successfully.` });
   };
 
   // 4. EXPORT ALL COMPANIES MASTER DETAILED STORE LINES CSV
@@ -560,7 +597,7 @@ export const OrderCapture: React.FC = () => {
     );
 
     if (allVerifiedOrders.length === 0) {
-      alert('No verified store orders found across any principal company.');
+      setPoActionBanner({ type: 'error', text: 'No verified store orders found across any principal company.' });
       return;
     }
 
@@ -626,7 +663,7 @@ export const OrderCapture: React.FC = () => {
     link.click();
     document.body.removeChild(link);
 
-    alert(`Exported Master Store-Wise Verified Lines CSV (${filename}) successfully!`);
+    setPoActionBanner({ type: 'success', text: `Exported Master Store-Wise Verified Lines CSV (${filename}) successfully.` });
   };
 
   // 6. SUBMIT CONSOLIDATED BATCH AS PRINCIPLE PO -> TRANSITION TO CONFIRMED
@@ -635,7 +672,7 @@ export const OrderCapture: React.FC = () => {
       (o) => o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING'
     );
     if (eligibleOrders.length === 0) {
-      alert(`No VERIFIED orders available to submit Principal PO for ${comp.name}`);
+      setPoActionBanner({ type: 'error', text: `No VERIFIED orders available to submit Principal PO for ${comp.name}.` });
       return;
     }
 
@@ -708,7 +745,11 @@ export const OrderCapture: React.FC = () => {
     };
     setAuditLogs([newLog, ...auditLogs]);
 
-    alert(`Submitted Principle PO ${poNumber} for ${comp.name}!\n\nAll ${eligibleOrders.length} store order(s) transitioned to CONFIRMED and are now visible in Dispatch Sheet & Mobile Dispatcher App.`);
+    setPoActionBanner({
+      type: 'success',
+      showPoTabLink: true,
+      text: `Submitted Principal PO ${poNumber} for ${comp.name}. All ${eligibleOrders.length} store order(s) transitioned to CONFIRMED.`,
+    });
   };
 
   // 7. BATCH SUBMIT PRINCIPLE POs ACROSS ALL COMPANIES FOR VERIFIED ORDERS
@@ -792,16 +833,20 @@ export const OrderCapture: React.FC = () => {
     });
 
     if (totalConfirmed === 0) {
-      alert('No pending VERIFIED orders found to submit PO across any principal company.');
+      setPoActionBanner({ type: 'error', text: 'No pending VERIFIED orders found to submit PO across any principal company.' });
     } else {
-      alert(`Successfully submitted Principal POs for ${totalConfirmed} VERIFIED order(s)!\n\nAll linked orders transitioned to CONFIRMED and auto-published to Dispatch Sheet, Dispatcher App & Invoicing.`);
+      setPoActionBanner({
+        type: 'success',
+        showPoTabLink: true,
+        text: `Submitted Principal POs for ${totalConfirmed} VERIFIED order(s). All linked orders transitioned to CONFIRMED.`,
+      });
     }
   };
 
   // 5. COPY SUMMARY TEXT TO CLIPBOARD FOR QUICK PORTAL PASTE
   const handleCopyCompanySummaryText = (comp: typeof companies[0], companyOrders: Order[]) => {
     if (companyOrders.length === 0) {
-      alert(`No verified orders to copy for ${comp.name}`);
+      setPoActionBanner({ type: 'error', text: `No verified orders to copy for ${comp.name}.` });
       return;
     }
 
@@ -836,21 +881,25 @@ export const OrderCapture: React.FC = () => {
     const fullText = `=== PRINCIPAL PURCHASE ORDER FOR ${comp.name.toUpperCase()} (${comp.code}) ===\nDate: ${compilationDate}\nGSTIN: ${comp.gstin}\nVerified Store Orders Included: ${companyOrders.length}\n------------------------------------------------\n${linesText}\n------------------------------------------------\nTOTAL CONSOLIDATED QUANTITY: ${totalQty} pcs\nTOTAL PRIMARY PO GROSS VALUE: ₹${totalVal.toLocaleString('en-IN')}\n================================================`;
 
     navigator.clipboard.writeText(fullText);
-    alert(`Copied ${comp.name} primary purchase order summary text to clipboard!\nYou can paste this directly into the ${comp.name} portal.`);
+    setPoActionBanner({
+      type: 'success',
+      text: `Copied ${comp.name} primary purchase order summary text to clipboard.`,
+    });
   };
 
   const handleCreateRetailer = (e: React.FormEvent) => {
     e.preventDefault();
+    setModalFormError(null);
 
     const nameVal = validateStoreName(newRetName);
     if (!nameVal.isValid) {
-      alert(`Outlet Name Error:\n\n${nameVal.error}`);
+      setModalFormError(`Outlet Name Error: ${nameVal.error}`);
       return;
     }
 
     const phoneVal = validatePhoneNumber(newRetPhone);
     if (!phoneVal.isValid) {
-      alert(`Contact Number Error:\n\n${phoneVal.error}`);
+      setModalFormError(`Contact Number Error: ${phoneVal.error}`);
       return;
     }
 
@@ -867,8 +916,8 @@ export const OrderCapture: React.FC = () => {
 
     const gstinVal = validateGSTIN(newRetGstin, false);
     if (!gstinVal.isValid) {
-      alert(
-        `GSTIN Validation Error:\n\n${gstinVal.error}\n\n• If this retailer is unregistered under GST or is a composition dealer, please leave the GSTIN field empty.\n• If registered, enter the complete 15-character GSTIN (e.g., 27AAAAA0000A1Z5).`
+      setModalFormError(
+        `GSTIN Validation Error: ${gstinVal.error} (Leave empty if unregistered / composition dealer.)`
       );
       return;
     }
@@ -909,23 +958,26 @@ export const OrderCapture: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Role Banner Callout */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-900 border border-slate-800 p-4 rounded-2xl">
+      <div className={`flex flex-wrap items-center justify-between gap-4 ${THEME_CLASSES.card} p-4`}>
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-blue-400 uppercase tracking-wider mb-1">
+          <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
             <ShoppingCart size={16} /> Order Puncher Control Hub — Sanity Check & Principal Portal Compilation
           </div>
-          <h1 className="text-lg font-bold text-white flex items-center gap-2">
+          <h1 className={`${THEME_CLASSES.heading1} flex items-center gap-2`}>
             Order Review, Sanity-Check & Company-Wise Portal Compilation
           </h1>
-          <p className="text-xs text-slate-400 mt-0.5 max-w-3xl">
+          <p className={`${THEME_CLASSES.bodyMuted} mt-0.5 max-w-3xl`}>
             Order Puncher owns review and exception-handling for all system-captured orders across General Trade (Agents), MT/HoReCa, Institutional, and 5 PM App Direct Imports. Export clean, company-wise SKU files for principal portal upload without re-typing.
           </p>
         </div>
 
         <div className="flex items-center gap-2">
           <button
-            onClick={() => setIsAddRetailerOpen(true)}
-            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center gap-1.5 shadow-md shadow-emerald-900/30"
+            onClick={() => {
+              setModalFormError(null);
+              setIsAddRetailerOpen(true);
+            }}
+            className={THEME_CLASSES.buttonSuccess}
             title="Onboard new retailer / sub-distributor outlet"
           >
             <UserCheck size={15} /> Onboard New Store
@@ -970,14 +1022,13 @@ export const OrderCapture: React.FC = () => {
 
       {/* Parallel Notifications Banner for Order Puncher */}
       {workflowNotifications && workflowNotifications.filter((n) => !n.is_read && n.target_roles.includes('ORDER_PUNCHER')).length > 0 && (
-        <div className="bg-indigo-950/60 border border-indigo-500/40 p-3.5 rounded-2xl space-y-2 shadow-md">
-          <div className="flex items-center justify-between text-xs font-bold text-indigo-300">
+        <div className="bg-info-subtle border border-info-border p-3.5 rounded-xl space-y-2">
+          <div className="flex items-center justify-between text-xs font-bold text-info-fg">
             <span className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-              <AlertCircle size={15} className="text-indigo-400" />
+              <AlertCircle size={15} />
               Parallel Alerts Feed: Verified Orders & Principal Shipments
             </span>
-            <span className="text-[11px] text-indigo-400 font-mono">
+            <span className="text-[11px] font-mono tabular-nums">
               {workflowNotifications.filter((n) => !n.is_read && n.target_roles.includes('ORDER_PUNCHER')).length} Active Alert(s)
             </span>
           </div>
@@ -986,20 +1037,20 @@ export const OrderCapture: React.FC = () => {
               .filter((n) => !n.is_read && n.target_roles.includes('ORDER_PUNCHER'))
               .slice(0, 4)
               .map((notif) => (
-                <div key={notif.id} className="bg-slate-950/80 border border-indigo-900/60 p-2.5 rounded-xl flex items-start justify-between gap-2">
+                <div key={notif.id} className="bg-surface border border-border p-2.5 rounded-xl flex items-start justify-between gap-2">
                   <div>
-                    <div className="font-bold text-white text-[11px] flex items-center gap-1.5">
-                      <span className="px-1.5 py-0.2 rounded bg-indigo-600/30 text-indigo-300 text-[9px] border border-indigo-500/30 font-mono">
+                    <div className="font-bold text-fg-emphasized text-[11px] flex items-center gap-1.5">
+                      <span className={THEME_CLASSES.badgeInfo}>
                         {notif.type}
                       </span>
                       {notif.title}
                     </div>
-                    <p className="text-slate-300 text-[11px] mt-0.5">{notif.message}</p>
-                    <div className="text-[10px] text-slate-500 mt-1 font-mono">{new Date(notif.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+                    <p className="text-fg-muted text-[11px] mt-0.5">{notif.message}</p>
+                    <div className="text-[10px] text-fg-subtle mt-1 font-mono tabular-nums">{new Date(notif.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
                   </div>
                   <button
                     onClick={() => markNotificationAsRead(notif.id)}
-                    className="text-[10px] text-indigo-400 hover:text-white px-2 py-1 rounded bg-indigo-900/40 border border-indigo-700/40 shrink-0 font-medium"
+                    className={THEME_CLASSES.buttonSecondary}
                   >
                     Acknowledge
                   </button>
@@ -1010,13 +1061,13 @@ export const OrderCapture: React.FC = () => {
       )}
 
       {/* Primary Sub-Navigation Tabs (Streamlined 3-Tab PO & B2B Desk) */}
-      <div className="flex items-center gap-2 border-b border-slate-800 pb-2 overflow-x-auto text-xs font-semibold">
+      <div className="flex items-center gap-2 border-b border-border pb-2 overflow-x-auto text-xs font-semibold">
         <button
           onClick={() => setActiveTab('COMPANY_COMPILATION')}
-          className={`px-4 py-2 rounded-xl flex items-center gap-2 transition-colors whitespace-nowrap ${
+          className={`px-4 py-2 rounded-lg flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer border ${
             activeTab === 'COMPANY_COMPILATION'
-              ? 'bg-blue-600 text-white font-bold'
-              : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+              ? 'bg-brand-solid text-white border-brand-solid font-bold'
+              : 'bg-surface text-fg-muted hover:text-fg border-border'
           }`}
         >
           <FileSpreadsheet size={15} />
@@ -1025,10 +1076,10 @@ export const OrderCapture: React.FC = () => {
 
         <button
           onClick={() => setActiveTab('PRINCIPLE_POS')}
-          className={`px-4 py-2 rounded-xl flex items-center gap-2 transition-colors whitespace-nowrap ${
+          className={`px-4 py-2 rounded-lg flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer border ${
             activeTab === 'PRINCIPLE_POS'
-              ? 'bg-blue-600 text-white font-bold'
-              : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+              ? 'bg-brand-solid text-white border-brand-solid font-bold'
+              : 'bg-surface text-fg-muted hover:text-fg border-border'
           }`}
         >
           <Building size={15} />
@@ -1037,10 +1088,10 @@ export const OrderCapture: React.FC = () => {
 
         <button
           onClick={() => setActiveTab('DISTRIBUTORS_INSTITUTIONS')}
-          className={`px-4 py-2 rounded-xl flex items-center gap-2 transition-colors whitespace-nowrap ${
+          className={`px-4 py-2 rounded-lg flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer border ${
             activeTab === 'DISTRIBUTORS_INSTITUTIONS'
-              ? 'bg-purple-600 text-white font-bold'
-              : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+              ? 'bg-brand-solid text-white border-brand-solid font-bold'
+              : 'bg-surface text-fg-muted hover:text-fg border-border'
           }`}
         >
           <Building2 size={15} />
@@ -1048,20 +1099,60 @@ export const OrderCapture: React.FC = () => {
         </button>
       </div>
 
+      {poActionBanner && (
+        <div
+          className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
+            poActionBanner.type === 'success'
+              ? 'bg-success-subtle border-success-border text-success-fg'
+              : 'bg-warning-subtle border-warning-border text-warning-fg'
+          }`}
+        >
+          <div className="flex items-center gap-2 font-semibold">
+            {poActionBanner.type === 'success' ? (
+              <CheckCircle2 size={16} className="shrink-0" />
+            ) : (
+              <AlertTriangle size={16} className="shrink-0" />
+            )}
+            <span>{poActionBanner.text}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {poActionBanner.showPoTabLink && activeTab !== 'PRINCIPLE_POS' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('PRINCIPLE_POS')}
+                className={THEME_CLASSES.buttonSuccess}
+              >
+                View Submitted POs →
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setPoActionBanner(null)}
+              className={THEME_CLASSES.buttonSecondary}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* TAB 1 LEGACY REVIEW QUEUE REMOVED (BE Verifies in Billing Desk; Delivery managed in Dispatch & Depot) */}
       {false && activeTab === 'REVIEW_QUEUE' && (
         <div className="space-y-4">
           {/* Filters & Search Bar */}
-          <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className={`${THEME_CLASSES.card} p-3 flex flex-wrap items-center justify-between gap-3 text-xs`}>
             <div className="flex items-center gap-3 flex-wrap">
               {/* Channel Filter */}
               <div className="flex items-center gap-1.5">
-                <Filter size={14} className="text-slate-400" />
-                <span className="text-slate-400 font-medium">Channel:</span>
+                <Filter size={14} className="text-fg-muted" />
+                <span className="text-fg-muted font-medium">Channel:</span>
                 <select
                   value={filterChannel}
-                  onChange={(e) => setFilterChannel(e.target.value)}
-                  className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-white"
+                  onChange={(e) => {
+                    setFilterChannel(e.target.value);
+                    setReviewQueuePage(1);
+                  }}
+                  className={THEME_CLASSES.select}
                 >
                   <option value="ALL">All Channels (GT, MT, Inst, Dist, App)</option>
                   <option value="DISTRIBUTOR">Distributor / Super Stockist</option>
@@ -1074,11 +1165,14 @@ export const OrderCapture: React.FC = () => {
 
               {/* Company Filter */}
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-400 font-medium">Principal Company:</span>
+                <span className="text-fg-muted font-medium">Principal Company:</span>
                 <select
                   value={filterCompany}
-                  onChange={(e) => setFilterCompany(e.target.value)}
-                  className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-white"
+                  onChange={(e) => {
+                    setFilterCompany(e.target.value);
+                    setReviewQueuePage(1);
+                  }}
+                  className={THEME_CLASSES.select}
                 >
                   <option value="ALL">All Companies</option>
                   {companies.map((c) => (
@@ -1091,18 +1185,21 @@ export const OrderCapture: React.FC = () => {
 
               {/* Commission Agent / Puncher Filter */}
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-400 font-medium">Agent / Creator:</span>
+                <span className="text-fg-muted font-medium">Agent / Creator:</span>
                 <select
                   value={filterAgent}
-                  onChange={(e) => setFilterAgent(e.target.value)}
-                  className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-white"
+                  onChange={(e) => {
+                    setFilterAgent(e.target.value);
+                    setReviewQueuePage(1);
+                  }}
+                  className={THEME_CLASSES.select}
                 >
                   <option value="ALL">All Agents / Punchers</option>
                   {users
                     .filter((u) => u.tenant_id === activeTenant?.id)
                     .map((u) => (
                       <option key={u.id} value={u.id}>
-                        {u.name} ({u.role})
+                        {u.name} ({resolveDisplayUserCode(u)} • {u.role})
                       </option>
                     ))}
                 </select>
@@ -1110,11 +1207,14 @@ export const OrderCapture: React.FC = () => {
 
               {/* Status Filter */}
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-400 font-medium">Sanity Status:</span>
+                <span className="text-fg-muted font-medium">Sanity Status:</span>
                 <select
                   value={filterStatus}
-                  onChange={(e) => setFilterStatus(e.target.value)}
-                  className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-white font-semibold"
+                  onChange={(e) => {
+                    setFilterStatus(e.target.value);
+                    setReviewQueuePage(1);
+                  }}
+                  className={`${THEME_CLASSES.select} font-semibold`}
                 >
                   <option value="ALL">All Statuses</option>
                   <option value="PENDING_VERIFICATION">PENDING_VERIFICATION (Awaiting BE)</option>
@@ -1130,33 +1230,39 @@ export const OrderCapture: React.FC = () => {
 
             {/* Search Bar */}
             <div className="relative w-full sm:w-64">
-              <Search size={14} className="absolute left-2.5 top-2.5 text-slate-500" />
+              <Search size={14} className="absolute left-2.5 top-2.5 text-fg-subtle" />
               <input
                 type="text"
                 placeholder="Search order #, retailer, beat, agent..."
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setReviewQueuePage(1);
+                }}
+                className={`${THEME_CLASSES.input} w-full pl-8`}
               />
             </div>
           </div>
 
           {/* Active Filter Criteria Summary Bar */}
           {(filterCompany !== 'ALL' || filterAgent !== 'ALL' || filterChannel !== 'ALL' || filterStatus !== 'ALL') && (
-            <div className="bg-blue-950/40 border border-blue-800/60 px-4 py-2 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 text-slate-300">
-                <span className="text-blue-400 font-bold">Filtered View:</span>
+            <div className="bg-brand-subtle border border-brand-border px-4 py-2 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-fg">
+                <span className="text-brand-fg font-bold">Filtered View:</span>
                 <span>
-                  Showing <strong className="text-white">{filteredOrders.length}</strong> of {orders.length} orders
+                  Showing <strong className="text-fg-emphasized tabular-nums">{filteredOrders.length}</strong> of {orders.length} orders
                 </span>
                 {filterCompany !== 'ALL' && (
-                  <span className="bg-blue-900/60 text-blue-200 px-2 py-0.5 rounded text-[11px] border border-blue-700/50">
+                  <span className={THEME_CLASSES.badgeBrand}>
                     Company: {companies.find((c) => c.id === filterCompany)?.name || filterCompany} (Portion: ₹{filteredValueSum.toLocaleString('en-IN')})
                   </span>
                 )}
                 {filterAgent !== 'ALL' && (
-                  <span className="bg-indigo-900/60 text-indigo-200 px-2 py-0.5 rounded text-[11px] border border-indigo-700/50">
-                    Agent: {users.find((u) => u.id === filterAgent)?.name || filterAgent}
+                  <span className={THEME_CLASSES.badgeInfo}>
+                    Agent: {(() => {
+                      const fu = users.find((u) => u.id === filterAgent);
+                      return fu ? `${fu.name} (${resolveDisplayUserCode(fu)})` : 'Selected Agent';
+                    })()}
                   </span>
                 )}
               </div>
@@ -1168,7 +1274,7 @@ export const OrderCapture: React.FC = () => {
                   setFilterStatus('ALL');
                   setSearchQuery('');
                 }}
-                className="text-xs text-blue-400 hover:text-blue-300 underline font-semibold"
+                className="text-xs text-brand-fg hover:underline font-semibold"
               >
                 Reset Filters
               </button>
@@ -1176,11 +1282,11 @@ export const OrderCapture: React.FC = () => {
           )}
 
           {/* Review Queue Table */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
+          <div className={THEME_CLASSES.tableWrapper}>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-950/80 border-b border-slate-800 text-slate-400 uppercase tracking-wider font-semibold">
+                  <tr className={THEME_CLASSES.tableHeadRow}>
                     <th className="py-3 px-4">Order # & Source</th>
                     <th className="py-3 px-4">Agent / Creator</th>
                     <th className="py-3 px-4">Channel & Beat</th>
@@ -1192,18 +1298,17 @@ export const OrderCapture: React.FC = () => {
                     <th className="py-3 px-4 text-right">Sanity Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/80 text-slate-200">
+                <tbody className="divide-y divide-border text-fg">
                   {filteredOrders.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-8 text-center text-slate-500">
+                      <td colSpan={9} className="py-8 text-center text-fg-subtle">
                         No orders match the selected filters in tenant "{activeTenant?.name || 'Active Tenant'}".
                       </td>
                     </tr>
                   ) : (
-                    filteredOrders.map((o) => {
+                    paginatedReviewOrders.map((o) => {
                       const isFlagged = o.status === 'FLAGGED' || Boolean(o.exception_comment);
 
-                      // Distinct companies in this order
                       const distinctCompIds = Array.from(
                         new Set([
                           ...(o.company_ids || []),
@@ -1213,7 +1318,6 @@ export const OrderCapture: React.FC = () => {
                       ) as string[];
                       const distinctComps = distinctCompIds.map((cid) => companies.find((c) => c.id === cid)).filter(Boolean);
 
-                      // Filtered company share if company filter is active
                       const compShare =
                         filterCompany !== 'ALL'
                           ? (o.lines || [])
@@ -1221,51 +1325,70 @@ export const OrderCapture: React.FC = () => {
                               .reduce((s, l) => s + l.total, 0)
                           : null;
 
-                      // Agent name
+                      const raiserRole = resolveEffectiveOrderSourceRole(o, users, distributors);
+                      const creatorUser = users.find(
+                        (u) => u.id === o.created_by_user_id || u.id === o.commission_agent_id
+                      );
                       const agentName =
-                        o.commission_agent_name ||
-                        users.find((u) => u.id === o.commission_agent_id || u.id === o.created_by_user_id)?.name ||
+                        o.order_raiser_name ||
+                        (raiserRole === 'COMMISSION_AGENT' ? o.commission_agent_name : undefined) ||
+                        creatorUser?.name ||
                         'Direct Office';
+                      const raiserRoleLabel =
+                        raiserRole === 'SALES_EXECUTIVE'
+                          ? 'Sales Executive'
+                          : raiserRole === 'DISTRIBUTOR'
+                            ? 'Distributor'
+                            : raiserRole === 'BE_DIRECT'
+                              ? 'Direct / BE'
+                              : o.source_type || 'Commission Agent (CFS)';
 
                       return (
                         <tr
                           key={o.id}
-                          className={`hover:bg-slate-800/60 transition-colors ${
-                            isFlagged ? 'bg-rose-950/20' : ''
+                          className={`${THEME_CLASSES.tableRow} ${
+                            isFlagged ? 'bg-destructive-subtle/40' : ''
                           }`}
                         >
-                          <td className="py-3 px-4 font-mono font-semibold text-white">
+                          <td className="py-3 px-4 font-mono font-semibold text-fg-emphasized">
                             <div className="flex items-center gap-1.5">
                               {o.order_number}
                               {o.source_type === 'APP_DIRECT_IMPORT' && (
-                                <span className="text-[9px] px-1.5 py-0.2 rounded bg-purple-500/20 text-purple-300 font-bold border border-purple-500/30">
+                                <span className={THEME_CLASSES.badgeInfo}>
                                   APP 5PM
                                 </span>
                               )}
                             </div>
-                            <div className="text-[10px] text-slate-500 font-sans">{o.order_date}</div>
+                            <div className="text-[10px] text-fg-subtle font-sans">{o.order_date}</div>
                           </td>
                           <td className="py-3 px-4">
-                            <div className="font-semibold text-slate-200">{agentName}</div>
-                            <div className="text-[10px] text-slate-500">{o.source_type || 'Commission Agent'}</div>
+                            <div className="font-semibold text-fg flex items-center gap-1.5 flex-wrap">
+                              <span>{agentName}</span>
+                              {creatorUser && (
+                                <span className="text-[10px] font-mono font-bold text-brand-fg">
+                                  {resolveDisplayUserCode(creatorUser)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-fg-subtle">{raiserRoleLabel}</div>
                           </td>
                           <td className="py-3 px-4">
-                            <span className="font-semibold text-slate-300">{o.channel}</span>
-                            <div className="text-[10px] text-slate-500">{o.beat_name}</div>
+                            <span className="font-semibold text-fg">{o.channel}</span>
+                            <div className="text-[10px] text-fg-subtle">{o.beat_name}</div>
                           </td>
-                          <td className="py-3 px-4 font-medium text-slate-200">
+                          <td className="py-3 px-4 font-medium text-fg">
                             {o.retailer_name_raw}
                             {o.retailer_id ? (
-                              <span className="ml-1 text-[9px] text-emerald-400 font-mono">(Verified)</span>
+                              <span className="ml-1 text-[9px] text-success-fg font-mono">(Verified)</span>
                             ) : (
-                              <span className="ml-1 text-[9px] text-amber-400 font-mono">(Unverified)</span>
+                              <span className="ml-1 text-[9px] text-warning-fg font-mono">(Unverified)</span>
                             )}
                           </td>
                           <td className="py-3 px-4">
                             {distinctComps.length > 1 ? (
                               <div className="flex flex-col gap-1">
                                 <div className="flex items-center gap-1">
-                                  <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 font-bold text-[10px]">
+                                  <span className={THEME_CLASSES.badgeInfo}>
                                     Multi ({distinctComps.length})
                                   </span>
                                 </div>
@@ -1273,10 +1396,10 @@ export const OrderCapture: React.FC = () => {
                                   {distinctComps.map((c) => (
                                     <span
                                       key={c.id}
-                                      className={`text-[9px] px-1.5 py-0.5 rounded font-mono font-bold border ${
+                                      className={`text-[9px] px-1.5 py-0.5 rounded-md font-mono font-bold border ${
                                         filterCompany === c.id
-                                          ? 'bg-blue-600 text-white border-blue-500'
-                                          : 'bg-slate-800 text-slate-300 border-slate-700'
+                                          ? 'bg-brand-solid text-white border-brand-solid'
+                                          : 'bg-muted text-fg border-border'
                                       }`}
                                     >
                                       {c.code}
@@ -1285,45 +1408,31 @@ export const OrderCapture: React.FC = () => {
                                 </div>
                               </div>
                             ) : (
-                              <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-[11px] text-slate-300 font-bold">
+                              <span className={THEME_CLASSES.badgeNeutral}>
                                 {distinctComps[0]?.code || 'N/A'}
                               </span>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-emerald-400">
+                          <td className="py-3 px-4 text-right font-mono font-bold text-success-fg tabular-nums">
                             ₹{o.total_amount.toLocaleString('en-IN')}
                             {compShare !== null && compShare !== o.total_amount && (
-                              <div className="text-[10px] text-amber-300 font-sans font-medium">
+                              <div className="text-[10px] text-warning-fg font-sans font-medium tabular-nums">
                                 Filtered: ₹{compShare.toLocaleString('en-IN')}
                               </div>
                             )}
                           </td>
                           <td className="py-3 px-4 text-center">
                             {o.has_below_cost_lines ? (
-                              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-bold text-[10px]">
+                              <span className={THEME_CLASSES.badgePending}>
                                 YES
                               </span>
                             ) : (
-                              <span className="text-slate-500 text-[10px]">NO</span>
+                              <span className="text-fg-subtle text-[10px]">NO</span>
                             )}
                           </td>
                           <td className="py-3 px-4">
                             <div className="flex flex-col gap-0.5">
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold inline-block w-max ${
-                                  o.status === 'CONFIRMED' || o.status === 'PUNCHED_TO_PRINCIPAL'
-                                    ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
-                                    : o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING'
-                                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
-                                    : o.status === 'CLEARED'
-                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                    : o.status === 'FLAGGED' || o.status === 'CANCELLED'
-                                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                                    : o.status === 'APPROVED' || o.status === 'INVOICED' || o.status === 'DISPATCHED'
-                                    ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
-                                    : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                                }`}
-                              >
+                              <span className={`${getStatusBadgeClasses(o.status)} w-max`}>
                                 {o.status === 'CONFIRMED'
                                   ? o.fulfillment_source === 'DEPOT_STOCK'
                                     ? 'CONFIRMED (DEPOT STOCK)'
@@ -1335,7 +1444,7 @@ export const OrderCapture: React.FC = () => {
                                   : o.status}
                               </span>
                               {o.exception_comment && (
-                                <span className="text-[10px] text-rose-400 italic max-w-xs truncate">
+                                <span className="text-[10px] text-destructive-fg italic max-w-xs truncate">
                                   {o.exception_comment}
                                 </span>
                               )}
@@ -1344,39 +1453,38 @@ export const OrderCapture: React.FC = () => {
                           <td className="py-3 px-4 text-right space-x-1">
                             <button
                               onClick={() => handleOpenOrderDetail(o)}
-                              className="px-2 py-1 rounded bg-slate-800 text-slate-300 border border-slate-700 hover:text-white text-[10px] font-semibold"
+                              className={`${THEME_CLASSES.buttonSecondary} !px-2 !py-1 !text-[10px]`}
                             >
                               View/Edit
                             </button>
 
-                            {/* Delivery Action depending on verification status */}
-                            {o.status === 'DELIVERED' ? (
-                              <span className="px-2 py-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold text-[10px] inline-flex items-center gap-1">
-                                <CheckCircle2 size={11} className="text-emerald-400" /> Delivered
+                            {o.status === 'DELIVERED' || o.status === 'INVOICED' || o.status === 'VERIFIED_AND_INVOICED' ? (
+                              <span className={THEME_CLASSES.badgeSuccess}>
+                                <CheckCircle2 size={11} /> {o.status === 'DELIVERED' ? 'Delivered' : 'Invoiced'}
+                              </span>
+                            ) : o.status === 'DISPATCHED' ? (
+                              <span className={THEME_CLASSES.badgeInfo}>
+                                <Truck size={11} /> Dispatched
                               </span>
                             ) : o.status === 'PENDING_VERIFICATION' || o.status === 'PUNCHED' || o.status === 'CLEARED' || o.status === 'FLAGGED' ? (
                               <span
                                 title="Delivery Locked: Billing Executive must verify this order before downstream processing"
-                                className="px-2 py-1 rounded bg-slate-800/80 text-slate-500 border border-slate-700 text-[10px] font-semibold cursor-not-allowed inline-flex items-center gap-1"
+                                className={`${THEME_CLASSES.badgeNeutral} cursor-not-allowed`}
                               >
                                 <Lock size={10} /> Pending Verification
                               </span>
                             ) : (
-                              <button
-                                onClick={() => {
-                                  updateOrderStatus(o.id, 'DELIVERED');
-                                  alert(`Order ${o.order_number} marked as DELIVERED!\nRetailer outstanding balance updated.`);
-                                }}
-                                className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold shadow-sm inline-flex items-center gap-1"
-                                title="Click to mark order delivered to retailer outlet"
+                              <span
+                                title="Delivery confirmation is handled by Depot Dispatcher or Billing Office Dispatch Sheet"
+                                className={THEME_CLASSES.badgeInfo}
                               >
-                                <Truck size={10} /> Mark Delivered
-                              </button>
+                                <Truck size={10} /> Depot Dispatch
+                              </span>
                             )}
 
                             {o.status === 'CONFIRMED' || o.status === 'PUNCHED_TO_PRINCIPAL' ? (
-                              <span className="px-2 py-1 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-bold text-[10px] inline-flex items-center gap-1">
-                                <CheckCircle2 size={11} className="text-indigo-400" /> Confirmed
+                              <span className={THEME_CLASSES.badgeInfo}>
+                                <CheckCircle2 size={11} /> Confirmed
                               </span>
                             ) : (
                               <button
@@ -1384,7 +1492,7 @@ export const OrderCapture: React.FC = () => {
                                   setActiveTab('COMPANY_COMPILATION');
                                   setExpandedCompanyId(distinctCompIds[0] || o.company_id);
                                 }}
-                                className="px-2 py-1 rounded bg-indigo-900/40 hover:bg-indigo-800/60 text-indigo-200 border border-indigo-700/50 text-[10px] font-bold"
+                                className={`${THEME_CLASSES.buttonSecondary} !px-2 !py-1 !text-[10px]`}
                                 title="Consolidate for Principal PO or confirm from Depot Stock."
                               >
                                 Compile / Confirm →
@@ -1394,7 +1502,7 @@ export const OrderCapture: React.FC = () => {
                             {(o.status === 'PUNCHED' || o.status === 'PENDING_VERIFICATION') && (
                               <button
                                 onClick={() => setFlaggingOrder(o)}
-                                className="px-2 py-1 rounded bg-rose-900/60 hover:bg-rose-800 text-rose-200 border border-rose-700 text-[10px] font-semibold"
+                                className={`${THEME_CLASSES.buttonDestructiveSubtle} !px-2 !py-1 !text-[10px]`}
                               >
                                 Flag
                               </button>
@@ -1403,7 +1511,7 @@ export const OrderCapture: React.FC = () => {
                             {o.status === 'FLAGGED' && (
                               <button
                                 onClick={() => updateOrderStatus(o.id, 'PENDING_VERIFICATION')}
-                                className="px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[10px] font-bold"
+                                className={`${THEME_CLASSES.buttonPrimary} !px-2 !py-1 !text-[10px]`}
                               >
                                 Return to Pending
                               </button>
@@ -1416,6 +1524,17 @@ export const OrderCapture: React.FC = () => {
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              totalItems={filteredOrders.length}
+              currentPage={safeReviewQueuePage}
+              pageSize={reviewQueuePageSize}
+              onPageChange={setReviewQueuePage}
+              onPageSizeChange={(nextSize) => {
+                setReviewQueuePageSize(nextSize);
+                setReviewQueuePage(1);
+              }}
+              itemLabel="orders"
+            />
           </div>
         </div>
       )}
@@ -1424,19 +1543,19 @@ export const OrderCapture: React.FC = () => {
       {activeTab === 'COMPANY_COMPILATION' && (
         <div className="space-y-6">
           {/* Top Operational Workflow Callout Banner */}
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-wrap items-center justify-between gap-4 shadow-sm">
+          <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
             <div className="flex items-start gap-3 max-w-3xl">
-              <div className="p-2.5 bg-blue-600/20 text-blue-400 rounded-xl border border-blue-500/30 mt-0.5">
+              <div className="p-2.5 bg-brand-subtle text-brand-fg rounded-xl border border-brand-border mt-0.5">
                 <FileCheck size={20} />
               </div>
               <div>
-                <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-blue-400">
+                <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-brand-fg">
                   Principal Company Portal Export Engine
                 </div>
-                <h3 className="text-sm font-bold text-white mt-0.5">
+                <h3 className="text-sm font-bold text-fg-emphasized mt-0.5">
                   Company-Wise Order Compilation for Manual Principal Portal Upload
                 </h3>
-                <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                <p className="text-xs text-fg-muted mt-1 leading-relaxed">
                   Orders verified by billing executives or cleared by sanity checks are aggregated SKU-wise for each principal company (e.g., Britannia, Marico, Parle, ITC, Dabur). Export consolidated primary PO CSVs or copy formatted order text to manually place orders on principal portals without re-keying data.
                 </p>
               </div>
@@ -1445,14 +1564,14 @@ export const OrderCapture: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={handleExportAllCompaniesMasterCsv}
-                className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-blue-900/30"
+                className={THEME_CLASSES.buttonPrimary}
                 title="Export single CSV containing primary POs for all companies & update statuses"
               >
                 <Download size={14} /> Export All Companies Master PO (CSV)
               </button>
               <button
                 onClick={handleExportAllCompaniesDetailedCsv}
-                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold text-xs flex items-center gap-1.5"
+                className={THEME_CLASSES.buttonSecondary}
                 title="Export itemized store-level line items for all companies"
               >
                 <FileSpreadsheet size={14} /> Export Master Store Lines (CSV)
@@ -1461,39 +1580,39 @@ export const OrderCapture: React.FC = () => {
           </div>
 
           {/* Compilation Scope Controls & Date Picker Bar */}
-          <div className="bg-slate-900 border border-slate-800 p-3.5 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className={`${THEME_CLASSES.card} p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs`}>
             <div className="flex items-center gap-3 flex-wrap">
-              <span className="text-slate-400 font-semibold flex items-center gap-1">
-                <Filter size={13} className="text-blue-400" /> Filter Scope:
+              <span className="text-fg-muted font-semibold flex items-center gap-1">
+                <Filter size={13} className="text-brand-fg" /> Filter Scope:
               </span>
-              <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800">
+              <div className="flex flex-wrap items-center gap-1.5 bg-muted p-1 rounded-lg border border-border">
                 <button
                   onClick={() => setCompilationStatusScope('VERIFIED_ONLY')}
-                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors flex items-center gap-1 ${
+                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors flex items-center gap-1 cursor-pointer ${
                     compilationStatusScope === 'VERIFIED_ONLY'
-                      ? 'bg-blue-600 text-white shadow-sm font-bold'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-brand-solid text-white font-bold'
+                      : 'text-fg-muted hover:text-fg'
                   }`}
                 >
-                  <CheckCircle2 size={12} className="text-emerald-400" />
+                  <CheckCircle2 size={12} />
                   Verified by Billing Executives ({verifiedByBillingCount})
                 </button>
                 <button
                   onClick={() => setCompilationStatusScope('ALL_CLEARED')}
-                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors ${
+                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors cursor-pointer ${
                     compilationStatusScope === 'ALL_CLEARED'
-                      ? 'bg-blue-600 text-white shadow-sm font-bold'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-brand-solid text-white font-bold'
+                      : 'text-fg-muted hover:text-fg'
                   }`}
                 >
                   All Cleared & Invoiced Orders ({clearedCount})
                 </button>
                 <button
                   onClick={() => setCompilationStatusScope('ALL_INCL_PUNCHED')}
-                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors ${
+                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors cursor-pointer ${
                     compilationStatusScope === 'ALL_INCL_PUNCHED'
-                      ? 'bg-blue-600 text-white shadow-sm font-bold'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-brand-solid text-white font-bold'
+                      : 'text-fg-muted hover:text-fg'
                   }`}
                 >
                   All Non-Flagged System Orders ({orders.filter((o) => o.status !== 'FLAGGED').length})
@@ -1502,12 +1621,12 @@ export const OrderCapture: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-2">
-              <span className="text-slate-400 font-medium">Batch Date:</span>
+              <span className="text-fg-muted font-medium">Batch Date:</span>
               <input
                 type="date"
                 value={compilationDate}
                 onChange={(e) => setCompilationDate(e.target.value)}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white"
+                className={THEME_CLASSES.input}
               />
             </div>
           </div>
@@ -1531,13 +1650,11 @@ export const OrderCapture: React.FC = () => {
               const partialStockOrderCount = Object.values(depotEvals).filter((e) => e.status === 'PARTIAL_STOCK').length;
               const hasAnyDepotStock = fullStockOrderCount > 0 || partialStockOrderCount > 0;
 
-              // Build SKU aggregation (strictly filtered for this company's lines)
               const skuAggMap: Record<
                 string,
                 { skuId: string; code: string; name: string; pack: string; quantity: number; unit_price: number; total: number; depotAvail: number }
               > = {};
 
-              // Pre-compute combined available depot stock across depots represented in companyOrders / comp.dispatch_point_id
               const representedDepots = Array.from(
                 new Set(
                   [
@@ -1586,24 +1703,25 @@ export const OrderCapture: React.FC = () => {
               const isExpanded = expandedCompanyId === comp.id;
 
               return (
-                <div key={comp.id} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-sm">
+                <div key={comp.id} className={`${THEME_CLASSES.card} p-5 space-y-4`}>
                   {/* Company Header */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-border">
                     <div className="flex items-center gap-3">
-                      <div className="p-2.5 rounded-xl bg-blue-600/20 text-blue-400 font-mono font-bold text-sm border border-blue-500/30">
-                        {comp.code}
-                      </div>
+                      <CompanyLogo logoUrl={comp.logo_url} name={comp.name} code={comp.code} size="md" />
                       <div>
-                        <h3 className="text-base font-bold text-white flex items-center gap-2">
+                        <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
                           {comp.name}
-                          <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
+                          <span className={`${THEME_CLASSES.badgeBrand} font-mono`}>
+                            {comp.code}
+                          </span>
+                          <span className={THEME_CLASSES.badgeNeutral}>
                             GST: {comp.gstin}
                           </span>
                         </h3>
-                        <p className="text-xs text-slate-400 mt-0.5">
-                          <span className="text-emerald-400 font-bold">{companyOrders.length} Store Orders</span> ({verifiedCompanyOrders.length} Ready for Confirmation) | {skuList.length} Unique SKUs | Total Value: <span className="text-white font-semibold">₹{totalCompanyVal.toLocaleString('en-IN')}</span>
+                        <p className="text-xs text-fg-muted mt-0.5 tabular-nums">
+                          <span className="text-success-fg font-bold">{companyOrders.length} Store Orders</span> ({verifiedCompanyOrders.length} Ready for Confirmation) | {skuList.length} Unique SKUs | Total Value: <span className="text-fg-emphasized font-semibold">₹{totalCompanyVal.toLocaleString('en-IN')}</span>
                           {hasAnyDepotStock && (
-                            <span className="ml-2 text-emerald-300 font-semibold">
+                            <span className="ml-2 text-success-fg font-semibold">
                               • Depot Stock Ready: {fullStockOrderCount} Full{partialStockOrderCount > 0 ? `, ${partialStockOrderCount} Partial` : ''}
                             </span>
                           )}
@@ -1616,7 +1734,10 @@ export const OrderCapture: React.FC = () => {
                       <button
                         onClick={() => {
                           if (verifiedCompanyOrders.length === 0) {
-                            alert('No VERIFIED orders available to confirm from Depot Stock.');
+                            setPoActionBanner({
+                              type: 'error',
+                              text: `No VERIFIED orders available to confirm from Depot Stock for ${comp.name}.`,
+                            });
                             return;
                           }
                           setDepotStockModal({
@@ -1626,11 +1747,11 @@ export const OrderCapture: React.FC = () => {
                           });
                         }}
                         disabled={!hasAnyDepotStock || verifiedCompanyOrders.length === 0}
-                        className={`px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-md transition-all ${
+                        className={
                           hasAnyDepotStock && verifiedCompanyOrders.length > 0
-                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-900/30'
-                            : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
-                        }`}
+                            ? THEME_CLASSES.buttonSuccess
+                            : `${THEME_CLASSES.buttonSecondary} opacity-50 cursor-not-allowed`
+                        }
                         title={
                           hasAnyDepotStock
                             ? 'Fast-track VERIFIED orders to CONFIRMED directly from available depot stock (supports partial split)'
@@ -1639,43 +1760,71 @@ export const OrderCapture: React.FC = () => {
                       >
                         <Warehouse size={14} /> Confirm from Depot Stock
                         {hasAnyDepotStock && (
-                          <span className="px-1.5 py-0.2 rounded bg-emerald-950/60 text-emerald-200 text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded bg-surface/20 text-[10px] font-bold tabular-nums">
                             {fullStockOrderCount + partialStockOrderCount}
                           </span>
                         )}
                       </button>
 
                       <button
+                        type="button"
                         onClick={() => {
-                          const targetOrders = verifiedCompanyOrders.length > 0 ? verifiedCompanyOrders : companyOrders;
-                          if (targetOrders.length === 0) {
-                            alert('No verified store orders to generate PO.');
+                          if (verifiedCompanyOrders.length === 0) {
+                            setPoActionBanner({
+                              type: 'error',
+                              text: `No VERIFIED orders ready to submit Principal PO for ${comp.name}. Billing Executive must verify pending orders in Billing → Verify Orders first.`,
+                            });
+                            return;
+                          }
+                          const poSkuMap: Record<
+                            string,
+                            { sku_id: string; code: string; name: string; pack: string; qty: number; landing: number }
+                          > = {};
+                          verifiedCompanyOrders.forEach((o) => {
+                            (o.lines || [])
+                              .filter((l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id)
+                              .forEach((l) => {
+                                const skuObj = skus.find((s) => s.id === l.sku_id);
+                                if (!poSkuMap[l.sku_id]) {
+                                  poSkuMap[l.sku_id] = {
+                                    sku_id: l.sku_id,
+                                    code: skuObj?.code || 'SKU-00',
+                                    name: l.sku_name,
+                                    pack: skuObj?.pack_size || '1x12',
+                                    qty: 0,
+                                    landing: skuObj?.landing_price || l.unit_price * 0.85,
+                                  };
+                                }
+                                poSkuMap[l.sku_id].qty += l.verified_quantity ?? l.quantity;
+                              });
+                          });
+                          const items = Object.values(poSkuMap).map((it) => ({
+                            sku_id: it.sku_id,
+                            sku_code: it.code,
+                            sku_name: it.name,
+                            pack_size: it.pack,
+                            total_quantity: it.qty,
+                            demanded_quantity: it.qty,
+                            purchase_price: it.landing,
+                            master_landing_price: it.landing,
+                            total_amount: it.qty * it.landing,
+                            verified_rate: true,
+                            is_rate_verified: true,
+                          }));
+                          if (items.length === 0) {
+                            setPoActionBanner({
+                              type: 'error',
+                              text: `Verified orders for ${comp.name} have no matching SKU lines to build a Principal PO.`,
+                            });
                             return;
                           }
                           const poNumber = `PO-${comp.code}-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
-                          const items = skuList.map((item) => {
-                            const skuObj = skus.find((s) => s.name === item.name || s.code === item.code);
-                            const landing = skuObj?.landing_price || item.unit_price * 0.85;
-                            return {
-                              sku_id: skuObj?.id || item.code,
-                              sku_code: item.code,
-                              sku_name: item.name,
-                              pack_size: item.pack,
-                              total_quantity: item.quantity,
-                              demanded_quantity: item.quantity,
-                              purchase_price: landing,
-                              master_landing_price: landing,
-                              total_amount: item.quantity * landing,
-                              verified_rate: true,
-                              is_rate_verified: true,
-                            };
-                          });
                           const totalPOVal = items.reduce((s, i) => s + i.total_amount, 0);
                           const totalPOUnits = items.reduce((s, i) => s + i.total_quantity, 0);
 
                           addPurchaseOrder({
                             id: `po_${Date.now()}_${comp.code.toLowerCase()}`,
-                            tenant_id: activeTenant?.id || 't1',
+                            tenant_id: activeTenant?.id || 'tenant_ms_enterprises',
                             po_number: poNumber,
                             company_id: comp.id,
                             company_name: comp.name,
@@ -1687,34 +1836,51 @@ export const OrderCapture: React.FC = () => {
                             total_amount: totalPOVal,
                             created_at: new Date().toISOString(),
                             submitted_at: new Date().toISOString(),
-                            linked_order_ids: targetOrders.map((o) => o.id),
-                            notes: `Generated from ${targetOrders.length} verified store orders. Sent to ${comp.name} ERP portal.`,
+                            linked_order_ids: verifiedCompanyOrders.map((o) => o.id),
+                            notes: `Generated from ${verifiedCompanyOrders.length} verified store orders. Sent to ${comp.name} ERP portal.`,
                           });
 
-                          alert(`Principle Purchase Order ${poNumber} submitted to ${comp.name}!\n\n• ${items.length} SKUs\n• ${totalPOUnits.toLocaleString()} units\n• ₹${totalPOVal.toLocaleString('en-IN')} Landing Value\n\nAll ${targetOrders.length} linked order(s) updated to CONFIRMED and synced to Dispatch & Invoicing.`);
+                          setPoActionBanner({
+                            type: 'success',
+                            showPoTabLink: true,
+                            text: `Principal PO ${poNumber} submitted for ${comp.name} (${items.length} SKUs, ${totalPOUnits.toLocaleString()} units, ₹${totalPOVal.toLocaleString('en-IN')}). ${verifiedCompanyOrders.length} order(s) transitioned to CONFIRMED and queued on Tomorrow's Dispatch Sheet.`,
+                          });
                         }}
-                        className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-blue-900/30"
-                        title="Generate and submit PO to Principle Company"
+                        className={
+                          verifiedCompanyOrders.length > 0
+                            ? THEME_CLASSES.buttonPrimary
+                            : THEME_CLASSES.buttonSecondary
+                        }
+                        title={
+                          verifiedCompanyOrders.length > 0
+                            ? `Generate and submit PO for ${verifiedCompanyOrders.length} verified order(s)`
+                            : 'No VERIFIED orders ready for this company yet'
+                        }
                       >
-                        <Building size={14} /> Submit Principle PO
+                        <Building size={14} /> Submit Principal PO
+                        {verifiedCompanyOrders.length > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-surface/20 text-[10px] font-bold tabular-nums">
+                            {verifiedCompanyOrders.length}
+                          </span>
+                        )}
                       </button>
                       <button
                         onClick={() => handleExportCompanyCsv(comp, companyOrders)}
-                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30 font-semibold text-xs flex items-center gap-1.5"
+                        className={THEME_CLASSES.buttonSecondary}
                         title="Download primary purchase order CSV aggregated SKU-wise"
                       >
                         <Download size={14} /> Export PO (CSV)
                       </button>
                       <button
                         onClick={() => handleCopyCompanySummaryText(comp, companyOrders)}
-                        className="px-3 py-1.5 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/30 font-semibold text-xs flex items-center gap-1.5"
+                        className={THEME_CLASSES.buttonSecondary}
                         title="Copy text summary to paste in manufacturer portal"
                       >
                         <Copy size={13} /> Copy Text
                       </button>
                       <button
                         onClick={() => setExpandedCompanyId(isExpanded ? null : comp.id)}
-                        className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white text-xs font-semibold flex items-center gap-1"
+                        className={THEME_CLASSES.buttonSecondary}
                       >
                         {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                         {isExpanded ? 'Hide Stores' : `Store Orders (${companyOrders.length})`}
@@ -1722,77 +1888,79 @@ export const OrderCapture: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Aggregated SKU Table */}
+                  {/* SKU Aggregation Table */}
                   {skuList.length === 0 ? (
-                    <div className="p-6 text-center text-slate-500 text-xs italic bg-slate-950/40 rounded-xl border border-dashed border-slate-800">
+                    <div className="p-6 text-center text-fg-subtle text-xs italic bg-muted rounded-xl border border-dashed border-border">
                       No verified store orders captured for {comp.name} under current filter scope.
                     </div>
                   ) : (
                     <div className="space-y-4">
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse text-xs">
-                          <thead>
-                            <tr className="bg-slate-950/80 border-b border-slate-800 text-slate-400 uppercase tracking-wider font-semibold">
-                              <th className="py-2.5 px-3">SKU Code</th>
-                              <th className="py-2.5 px-3">Product Description</th>
-                              <th className="py-2.5 px-3">Pack Size</th>
-                              <th className="py-2.5 px-3 text-right">Consolidated Qty (pcs)</th>
-                              <th className="py-2.5 px-3 text-right">Depot Avail (Live)</th>
-                              <th className="py-2.5 px-3 text-right">Rate (₹)</th>
-                              <th className="py-2.5 px-3 text-right">Total Gross Value (₹)</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/60 text-slate-200">
-                            {skuList.map((item, idx) => (
-                              <tr key={idx} className="hover:bg-slate-800/40 font-mono text-[11px]">
-                                <td className="py-2 px-3 font-bold text-blue-400">{item.code}</td>
-                                <td className="py-2 px-3 font-sans font-semibold text-white">{item.name}</td>
-                                <td className="py-2 px-3 font-sans text-slate-400">{item.pack}</td>
-                                <td className="py-2 px-3 text-right font-bold text-amber-300">{item.quantity.toLocaleString()}</td>
-                                <td className="py-2 px-3 text-right font-bold">
-                                  <span
-                                    className={`px-2 py-0.5 rounded text-[10px] border ${
-                                      item.depotAvail >= item.quantity
-                                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                                        : item.depotAvail > 0
-                                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                                        : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
-                                    }`}
-                                  >
-                                    {item.depotAvail.toLocaleString()} pcs
-                                  </span>
-                                </td>
-                                <td className="py-2 px-3 text-right text-slate-300">₹{item.unit_price}</td>
-                                <td className="py-2 px-3 text-right font-bold text-emerald-400">₹{item.total.toLocaleString('en-IN')}</td>
+                      <div className={THEME_CLASSES.tableWrapper}>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className={THEME_CLASSES.tableHeadRow}>
+                                <th className="py-2.5 px-3">SKU Code</th>
+                                <th className="py-2.5 px-3">Product Description</th>
+                                <th className="py-2.5 px-3">Pack Size</th>
+                                <th className="py-2.5 px-3 text-right">Consolidated Qty (pcs)</th>
+                                <th className="py-2.5 px-3 text-right">Depot Avail (Live)</th>
+                                <th className="py-2.5 px-3 text-right">Rate (₹)</th>
+                                <th className="py-2.5 px-3 text-right">Total Gross Value (₹)</th>
                               </tr>
-                            ))}
-                            <tr className="bg-slate-950 font-bold border-t-2 border-slate-700 text-xs">
-                              <td colSpan={3} className="py-3 px-3 text-slate-300 uppercase font-sans">
-                                Total Consolidated Primary Order for {comp.name}:
-                              </td>
-                              <td className="py-3 px-3 text-right font-mono text-amber-300 text-sm">
-                                {totalCompanyQty.toLocaleString()} pcs
-                              </td>
-                              <td className="py-3 px-3"></td>
-                              <td className="py-3 px-3"></td>
-                              <td className="py-3 px-3 text-right font-mono text-emerald-400 text-sm">
-                                ₹{totalCompanyVal.toLocaleString('en-IN')}
-                              </td>
-                            </tr>
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody className="divide-y divide-border text-fg">
+                              {skuList.map((item, idx) => (
+                                <tr key={idx} className={`${THEME_CLASSES.tableRow} font-mono text-[11px]`}>
+                                  <td className="py-2 px-3 font-bold text-brand-fg">{item.code}</td>
+                                  <td className="py-2 px-3 font-sans font-semibold text-fg-emphasized">{item.name}</td>
+                                  <td className="py-2 px-3 font-sans text-fg-muted">{item.pack}</td>
+                                  <td className="py-2 px-3 text-right font-bold text-warning-fg tabular-nums">{item.quantity.toLocaleString()}</td>
+                                  <td className="py-2 px-3 text-right font-bold tabular-nums">
+                                    <span
+                                      className={
+                                        item.depotAvail >= item.quantity
+                                          ? THEME_CLASSES.badgeSuccess
+                                          : item.depotAvail > 0
+                                          ? THEME_CLASSES.badgePending
+                                          : THEME_CLASSES.badgeAlert
+                                      }
+                                    >
+                                      {item.depotAvail.toLocaleString()} pcs
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 text-right text-fg-muted tabular-nums">₹{item.unit_price}</td>
+                                  <td className="py-2 px-3 text-right font-bold text-success-fg tabular-nums">₹{item.total.toLocaleString('en-IN')}</td>
+                                </tr>
+                              ))}
+                              <tr className="bg-muted font-bold border-t border-border-strong text-xs">
+                                <td colSpan={3} className="py-3 px-3 text-fg uppercase font-sans">
+                                  Total Consolidated Primary Order for {comp.name}:
+                                </td>
+                                <td className="py-3 px-3 text-right font-mono text-warning-fg text-sm tabular-nums">
+                                  {totalCompanyQty.toLocaleString()} pcs
+                                </td>
+                                <td className="py-3 px-3"></td>
+                                <td className="py-3 px-3"></td>
+                                <td className="py-3 px-3 text-right font-mono text-success-fg text-sm tabular-nums">
+                                  ₹{totalCompanyVal.toLocaleString('en-IN')}
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
                       </div>
 
                       {/* Expandable Store Orders Breakdown Drawer */}
                       {isExpanded && (
-                        <div className="bg-slate-950/90 border border-slate-800 p-4 rounded-xl space-y-3">
-                          <div className="flex items-center justify-between text-xs font-semibold border-b border-slate-800 pb-2">
-                            <span className="text-slate-300 flex items-center gap-1.5 font-bold">
-                              <Building size={14} className="text-blue-400" />
+                        <div className="bg-muted border border-border p-4 rounded-xl space-y-3">
+                          <div className="flex items-center justify-between text-xs font-semibold border-b border-border pb-2">
+                            <span className="text-fg flex items-center gap-1.5 font-bold">
+                              <Building size={14} className="text-brand-fg" />
                               Underlying Store Orders with {comp.code} SKUs ({companyOrders.length})
                             </span>
-                            <span className="text-[11px] text-slate-400">
-                              {comp.code} Order Portion Total: <strong className="text-emerald-400 font-mono">₹{totalCompanyVal.toLocaleString('en-IN')}</strong>
+                            <span className="text-[11px] text-fg-muted tabular-nums">
+                              {comp.code} Order Portion Total: <strong className="text-success-fg font-mono">₹{totalCompanyVal.toLocaleString('en-IN')}</strong>
                             </span>
                           </div>
 
@@ -1809,24 +1977,24 @@ export const OrderCapture: React.FC = () => {
                               return (
                                 <div
                                   key={ord.id}
-                                  className="bg-slate-900 border border-slate-800 p-3 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs"
+                                  className="bg-surface border border-border p-3 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs"
                                 >
                                   <div>
                                     <div className="flex items-center gap-2 flex-wrap">
-                                      <span className="font-mono font-bold text-blue-400">{ord.order_number}</span>
-                                      <span className="text-slate-400">({ord.order_date})</span>
-                                      <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-bold text-[10px]">
+                                      <span className="font-mono font-bold text-brand-fg">{ord.order_number}</span>
+                                      <span className="text-fg-subtle">({ord.order_date})</span>
+                                      <span className={getStatusBadgeClasses(ord.status)}>
                                         {ord.status}
                                       </span>
                                       {isVerStatus && stockEval && (
                                         <span
-                                          className={`px-2 py-0.5 rounded font-bold text-[10px] border ${
+                                          className={
                                             stockEval.status === 'FULL_STOCK'
-                                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                              ? THEME_CLASSES.badgeSuccess
                                               : stockEval.status === 'PARTIAL_STOCK'
-                                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                                              : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
-                                          }`}
+                                              ? THEME_CLASSES.badgePending
+                                              : THEME_CLASSES.badgeAlert
+                                          }
                                         >
                                           {stockEval.status === 'FULL_STOCK'
                                             ? 'Depot: Full Stock'
@@ -1836,22 +2004,22 @@ export const OrderCapture: React.FC = () => {
                                         </span>
                                       )}
                                       {ord.commission_agent_name && (
-                                        <span className="text-[10px] text-slate-400">
+                                        <span className="text-[10px] text-fg-subtle">
                                           Agent: {ord.commission_agent_name}
                                         </span>
                                       )}
                                     </div>
-                                    <p className="text-slate-200 font-semibold mt-0.5">
-                                      {ord.retailer_name_raw} <span className="text-slate-400 font-normal">| {ord.beat_name}</span>
+                                    <p className="text-fg font-semibold mt-0.5">
+                                      {ord.retailer_name_raw} <span className="text-fg-muted font-normal">| {ord.beat_name}</span>
                                     </p>
                                   </div>
 
                                   <div className="flex items-center gap-2">
-                                    <div className="text-right">
-                                      <div className="text-slate-400 text-[11px]">
+                                    <div className="text-right tabular-nums">
+                                      <div className="text-fg-subtle text-[11px]">
                                         {compLines.length} {comp.code} SKUs | {compQty} Pcs
                                       </div>
-                                      <div className="font-bold text-emerald-400 font-mono">
+                                      <div className="font-bold text-success-fg font-mono">
                                         ₹{compVal.toLocaleString('en-IN')}
                                       </div>
                                     </div>
@@ -1859,9 +2027,12 @@ export const OrderCapture: React.FC = () => {
                                       <button
                                         onClick={() => {
                                           const res = confirmOrdersFromDepotStock([ord.id], currentUser?.name || 'Order Puncher');
-                                          alert(res.message);
+                                          setPoActionBanner({
+                                            type: res.success ? 'success' : 'error',
+                                            text: res.message,
+                                          });
                                         }}
-                                        className="px-2 py-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-200 border border-emerald-500/40 text-[10px] font-bold flex items-center gap-1"
+                                        className={`${THEME_CLASSES.buttonSuccess} !px-2.5 !py-1 !text-[10px]`}
                                         title="Confirm directly from Depot Stock without Principal PO"
                                       >
                                         <Warehouse size={11} /> Confirm Stock
@@ -1876,7 +2047,7 @@ export const OrderCapture: React.FC = () => {
                                             evaluations: { [ord.id]: stockEval },
                                           });
                                         }}
-                                        className="px-2 py-1 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/40 text-[10px] font-bold flex items-center gap-1"
+                                        className="px-2.5 py-1 rounded-lg bg-warning-subtle hover:bg-warning-muted text-warning-fg border border-warning-border text-[10px] font-bold flex items-center gap-1 cursor-pointer"
                                         title="Split available depot stock & route shortage to Principal PO"
                                       >
                                         <GitBranch size={11} /> Split Stock / PO
@@ -1884,7 +2055,7 @@ export const OrderCapture: React.FC = () => {
                                     )}
                                     <button
                                       onClick={() => handleOpenOrderDetail(ord)}
-                                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                                      className={`${THEME_CLASSES.buttonSecondary} !p-1.5`}
                                       title="View full order line details"
                                     >
                                       <Eye size={14} />
@@ -1909,19 +2080,19 @@ export const OrderCapture: React.FC = () => {
       {activeTab === 'PRINCIPLE_POS' && (
         <div className="space-y-6">
           {/* Top Banner */}
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-wrap items-center justify-between gap-4 shadow-sm">
+          <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
             <div className="flex items-start gap-3 max-w-3xl">
-              <div className="p-2.5 bg-indigo-600/20 text-indigo-400 rounded-xl border border-indigo-500/30 mt-0.5">
+              <div className="p-2.5 bg-info-subtle text-info-fg rounded-xl border border-info-border mt-0.5">
                 <Building size={20} />
               </div>
               <div>
-                <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-indigo-400">
+                <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-info-fg">
                   Principle Company Fulfillment Pipeline
                 </div>
-                <h3 className="text-sm font-bold text-white mt-0.5">
+                <h3 className="text-sm font-bold text-fg-emphasized mt-0.5">
                   Consolidated Principle Purchase Orders & In-Transit Factory Shipments
                 </h3>
-                <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                <p className="text-xs text-fg-muted mt-1 leading-relaxed">
                   Track all aggregated Purchase Orders submitted to Principal Companies (Britannia, Marico, Parle, etc.). Once the manufacturer confirms dispatch, mark as "Dispatched by Principle" to alert the Dispatcher for Inward Docking.
                 </p>
               </div>
@@ -1930,7 +2101,7 @@ export const OrderCapture: React.FC = () => {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => setActiveTab('COMPANY_COMPILATION')}
-                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-blue-900/30"
+                className={THEME_CLASSES.buttonPrimary}
               >
                 <Plus size={15} /> Consolidate New Principle PO
               </button>
@@ -1938,16 +2109,16 @@ export const OrderCapture: React.FC = () => {
           </div>
 
           {/* Filter Bar */}
-          <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2">
-              <span className="text-slate-400 font-semibold">Status Filter:</span>
-              <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800">
+          <div className={`${THEME_CLASSES.card} p-3 flex items-center justify-between gap-3 text-xs`}>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-fg-muted font-semibold">Status Filter:</span>
+              <div className="flex flex-wrap items-center gap-1.5 bg-muted p-1 rounded-lg border border-border">
                 {(['ALL', 'SUBMITTED_TO_PRINCIPLE', 'DISPATCHED_BY_PRINCIPLE', 'INWARDED_AT_DEPOT'] as const).map((st) => (
                   <button
                     key={st}
                     onClick={() => setPoStatusFilter(st)}
-                    className={`px-3 py-1 rounded-md font-semibold text-xs transition-colors ${
-                      poStatusFilter === st ? 'bg-indigo-600 text-white shadow-sm font-bold' : 'text-slate-400 hover:text-white'
+                    className={`px-3 py-1 rounded-md font-semibold text-xs transition-colors cursor-pointer ${
+                      poStatusFilter === st ? 'bg-brand-solid text-white font-bold' : 'text-fg-muted hover:text-fg'
                     }`}
                   >
                     {st === 'ALL'
@@ -1966,71 +2137,72 @@ export const OrderCapture: React.FC = () => {
           {/* PO List */}
           <div className="space-y-4">
             {purchaseOrders.filter((po) => poStatusFilter === 'ALL' || po.status === poStatusFilter).length === 0 ? (
-              <div className="p-12 text-center bg-slate-900 border border-slate-800 rounded-2xl space-y-2">
-                <Building size={32} className="mx-auto text-slate-600" />
-                <p className="text-slate-400 font-medium text-sm">No Principle Purchase Orders match this filter.</p>
-                <p className="text-slate-500 text-xs">Go to "SKU-Wise Principle PO Consolidation" to aggregate verified orders into a new PO.</p>
+              <div className={`${THEME_CLASSES.card} p-12 text-center space-y-2`}>
+                <Building size={32} className="mx-auto text-fg-subtle" />
+                <p className="text-fg-muted font-medium text-sm">No Principle Purchase Orders match this filter.</p>
+                <p className="text-fg-subtle text-xs">Go to "SKU-Wise Principle PO Consolidation" to aggregate verified orders into a new PO.</p>
               </div>
             ) : (
               purchaseOrders
                 .filter((po) => poStatusFilter === 'ALL' || po.status === poStatusFilter)
                 .map((po) => {
-                  const statusColors: Record<string, { bg: string; text: string; border: string; label: string }> = {
+                  const statusMeta: Record<string, { badgeClass: string; label: string }> = {
                     SUBMITTED_TO_PRINCIPLE: {
-                      bg: 'bg-amber-500/10',
-                      text: 'text-amber-400',
-                      border: 'border-amber-500/30',
+                      badgeClass: THEME_CLASSES.badgePending,
                       label: 'Submitted to Principle (Awaiting Factory Truck)',
                     },
                     DISPATCHED_BY_PRINCIPLE: {
-                      bg: 'bg-indigo-500/10',
-                      text: 'text-indigo-400',
-                      border: 'border-indigo-500/30',
+                      badgeClass: THEME_CLASSES.badgeInfo,
                       label: 'Factory Dispatched — In-Transit to Depot',
                     },
                     INWARDED_AT_DEPOT: {
-                      bg: 'bg-emerald-500/10',
-                      text: 'text-emerald-400',
-                      border: 'border-emerald-500/30',
+                      badgeClass: THEME_CLASSES.badgeSuccess,
                       label: 'Stock Inwarded & Docked at Depot',
                     },
                   };
 
-                  const currentSt = statusColors[po.status] || statusColors.SUBMITTED_TO_PRINCIPLE;
+                  const currentSt = statusMeta[po.status] || statusMeta.SUBMITTED_TO_PRINCIPLE;
+                  const poComp = companies.find((c) => c.id === po.company_id);
 
                   return (
-                    <div key={po.id} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-sm">
-                      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
+                    <div key={po.id} className={`${THEME_CLASSES.card} p-5 space-y-4`}>
+                      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-border">
                         <div className="flex items-center gap-3">
-                          <div className="p-2.5 rounded-xl bg-blue-600/20 text-blue-400 font-mono font-bold text-sm border border-blue-500/30">
-                            {po.company_code}
-                          </div>
+                          <CompanyLogo
+                            logoUrl={poComp?.logo_url}
+                            name={po.company_name}
+                            code={po.company_code}
+                            size="md"
+                          />
                           <div>
-                            <div className="flex items-center gap-2">
-                              <h3 className="text-base font-bold text-white">{po.po_number}</h3>
-                              <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${currentSt.bg} ${currentSt.text} ${currentSt.border}`}>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="text-base font-bold text-fg-emphasized">{po.po_number}</h3>
+                              <span className={`${THEME_CLASSES.badgeBrand} font-mono`}>
+                                {po.company_code}
+                              </span>
+                              <span className={currentSt.badgeClass}>
                                 {currentSt.label}
                               </span>
                             </div>
-                            <p className="text-xs text-slate-400 mt-0.5">
-                              Principal: <strong className="text-white">{po.company_name}</strong> | Rate Gate Verified By: <strong className="text-indigo-300">{po.gate_verified_by}</strong> | Created: {new Date(po.created_at).toLocaleDateString()}
+                            <p className="text-xs text-fg-muted mt-0.5">
+                              Principal: <strong className="text-fg-emphasized">{po.company_name}</strong> | Rate Gate Verified By: <strong className="text-brand-fg">{po.gate_verified_by}</strong> | Created: {new Date(po.created_at).toLocaleDateString()}
                             </p>
                           </div>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
                           {po.status === 'SUBMITTED_TO_PRINCIPLE' && (
-                            <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-950/60 border border-indigo-500/30">
+                            <span className={THEME_CLASSES.badgeInfo}>
                               <CheckCircle2 size={13} /> Queued on Dispatch Sheet (D+1) • Ready for Depot Inward
                             </span>
                           )}
                           {po.status === 'DISPATCHED_BY_PRINCIPLE' && (
-                            <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-950/60 border border-indigo-500/30">
+                            <span className={THEME_CLASSES.badgeInfo}>
                               <Clock size={13} /> In-Transit (Ready for Depot Inward)
                             </span>
                           )}
                           {po.status === 'INWARDED_AT_DEPOT' && (
-                            <span className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-950/60 border border-emerald-500/30">
+                            <span className={THEME_CLASSES.badgeSuccess}>
                               <CheckCircle2 size={13} /> Stock Docked at Depot ({new Date(po.inwarded_at || '').toLocaleDateString()})
                             </span>
                           )}
@@ -2038,46 +2210,48 @@ export const OrderCapture: React.FC = () => {
                       </div>
 
                       {/* Items table */}
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse text-xs">
-                          <thead>
-                            <tr className="bg-slate-950/80 border-b border-slate-800 text-slate-400 uppercase tracking-wider font-semibold">
-                              <th className="py-2.5 px-3">SKU Code</th>
-                              <th className="py-2.5 px-3">Description</th>
-                              <th className="py-2.5 px-3">Pack</th>
-                              <th className="py-2.5 px-3 text-right">Demanded Units</th>
-                              <th className="py-2.5 px-3 text-right">Master Landing Price (₹)</th>
-                              <th className="py-2.5 px-3 text-right">Total Amount (₹)</th>
-                              <th className="py-2.5 px-3 text-center">Rate Verified</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/60 text-slate-200">
-                            {po.items.map((item, idx) => (
-                              <tr key={idx} className="hover:bg-slate-800/40 font-mono text-[11px]">
-                                <td className="py-2 px-3 font-bold text-blue-400">{item.sku_code}</td>
-                                <td className="py-2 px-3 font-sans font-semibold text-white">{item.sku_name}</td>
-                                <td className="py-2 px-3 font-sans text-slate-400">{item.pack_size}</td>
-                                <td className="py-2 px-3 text-right font-bold text-amber-300">{(item.demanded_quantity ?? item.total_quantity ?? 0).toLocaleString()}</td>
-                                <td className="py-2 px-3 text-right text-slate-300">₹{item.master_landing_price ?? item.purchase_price ?? 0}</td>
-                                <td className="py-2 px-3 text-right font-bold text-emerald-400">₹{item.total_amount.toLocaleString('en-IN')}</td>
-                                <td className="py-2 px-3 text-center text-emerald-400 font-bold">✓ Verified</td>
+                      <div className={THEME_CLASSES.tableWrapper}>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className={THEME_CLASSES.tableHeadRow}>
+                                <th className="py-2.5 px-3">SKU Code</th>
+                                <th className="py-2.5 px-3">Description</th>
+                                <th className="py-2.5 px-3">Pack</th>
+                                <th className="py-2.5 px-3 text-right">Demanded Units</th>
+                                <th className="py-2.5 px-3 text-right">Master Landing Price (₹)</th>
+                                <th className="py-2.5 px-3 text-right">Total Amount (₹)</th>
+                                <th className="py-2.5 px-3 text-center">Rate Verified</th>
                               </tr>
-                            ))}
-                            <tr className="bg-slate-950 font-bold border-t-2 border-slate-700 text-xs">
-                              <td colSpan={3} className="py-3 px-3 text-slate-300 uppercase font-sans">
-                                Total Purchase Order Value:
-                              </td>
-                              <td className="py-3 px-3 text-right font-mono text-amber-300 text-sm">
-                                {po.total_quantity.toLocaleString()} pcs
-                              </td>
-                              <td className="py-3 px-3"></td>
-                              <td className="py-3 px-3 text-right font-mono text-emerald-400 text-sm">
-                                ₹{po.total_amount.toLocaleString('en-IN')}
-                              </td>
-                              <td className="py-3 px-3"></td>
-                            </tr>
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody className="divide-y divide-border text-fg">
+                              {po.items.map((item, idx) => (
+                                <tr key={idx} className={`${THEME_CLASSES.tableRow} font-mono text-[11px]`}>
+                                  <td className="py-2 px-3 font-bold text-brand-fg">{item.sku_code}</td>
+                                  <td className="py-2 px-3 font-sans font-semibold text-fg-emphasized">{item.sku_name}</td>
+                                  <td className="py-2 px-3 font-sans text-fg-muted">{item.pack_size}</td>
+                                  <td className="py-2 px-3 text-right font-bold text-warning-fg tabular-nums">{(item.demanded_quantity ?? item.total_quantity ?? 0).toLocaleString()}</td>
+                                  <td className="py-2 px-3 text-right text-fg-muted tabular-nums">₹{item.master_landing_price ?? item.purchase_price ?? 0}</td>
+                                  <td className="py-2 px-3 text-right font-bold text-success-fg tabular-nums">₹{item.total_amount.toLocaleString('en-IN')}</td>
+                                  <td className="py-2 px-3 text-center text-success-fg font-bold">✓ Verified</td>
+                                </tr>
+                              ))}
+                              <tr className="bg-muted font-bold border-t border-border-strong text-xs">
+                                <td colSpan={3} className="py-3 px-3 text-fg uppercase font-sans">
+                                  Total Purchase Order Value:
+                                </td>
+                                <td className="py-3 px-3 text-right font-mono text-warning-fg text-sm tabular-nums">
+                                  {po.total_quantity.toLocaleString()} pcs
+                                </td>
+                                <td className="py-3 px-3"></td>
+                                <td className="py-3 px-3 text-right font-mono text-success-fg text-sm tabular-nums">
+                                  ₹{po.total_amount.toLocaleString('en-IN')}
+                                </td>
+                                <td className="py-3 px-3"></td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
                       </div>
                     </div>
                   );
@@ -2090,21 +2264,21 @@ export const OrderCapture: React.FC = () => {
       {/* TAB 4: PORTAL SUBMISSION HISTORY */}
       {activeTab === 'AUDIT_LOGS' && (
         <div className="space-y-4">
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl flex items-center justify-between">
+          <div className={`${THEME_CLASSES.card} p-4 flex items-center justify-between`}>
             <div>
-              <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                <FileText size={16} className="text-blue-400" /> Principal Portal Compilation Audit Trail
+              <h3 className="text-sm font-bold text-fg-emphasized flex items-center gap-2">
+                <FileText size={16} className="text-brand-fg" /> Principal Portal Compilation Audit Trail
               </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
+              <p className="text-xs text-fg-muted mt-0.5">
                 Log of compiled order CSV exports generated for principal portals (Britannia, Marico, Parle, ITC, etc.).
               </p>
             </div>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
+          <div className={THEME_CLASSES.tableWrapper}>
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-slate-950/80 border-b border-slate-800 text-slate-400 uppercase tracking-wider font-semibold">
+                <tr className={THEME_CLASSES.tableHeadRow}>
                   <th className="py-3 px-4">Export Timestamp</th>
                   <th className="py-3 px-4">Principal Company</th>
                   <th className="py-3 px-4 text-center">Orders Included</th>
@@ -2114,24 +2288,24 @@ export const OrderCapture: React.FC = () => {
                   <th className="py-3 px-4">Exported File</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/80 text-slate-200">
+              <tbody className="divide-y divide-border text-fg">
                 {auditLogs.map((log) => (
-                  <tr key={log.id} className="hover:bg-slate-800/50">
-                    <td className="py-3 px-4 font-mono text-slate-400">{log.timestamp}</td>
-                    <td className="py-3 px-4 font-bold text-white">
+                  <tr key={log.id} className={THEME_CLASSES.tableRow}>
+                    <td className="py-3 px-4 font-mono text-fg-muted tabular-nums">{log.timestamp}</td>
+                    <td className="py-3 px-4 font-bold text-fg-emphasized">
                       {log.company_name} ({log.company_code})
                     </td>
-                    <td className="py-3 px-4 text-center font-mono font-bold text-blue-400">{log.order_count}</td>
-                    <td className="py-3 px-4 text-center font-mono">{log.sku_count}</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-amber-300">
+                    <td className="py-3 px-4 text-center font-mono font-bold text-brand-fg tabular-nums">{log.order_count}</td>
+                    <td className="py-3 px-4 text-center font-mono tabular-nums">{log.sku_count}</td>
+                    <td className="py-3 px-4 text-right font-mono font-bold text-warning-fg tabular-nums">
                       {log.total_quantity.toLocaleString()} pcs
                     </td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-emerald-400">
+                    <td className="py-3 px-4 text-right font-mono font-bold text-success-fg tabular-nums">
                       ₹{log.total_value.toLocaleString('en-IN')}
                     </td>
                     <td className="py-3 px-4">
-                      <span className="text-[11px] font-mono text-slate-300 flex items-center gap-1">
-                        <Download size={12} className="text-blue-400" />
+                      <span className="text-[11px] font-mono text-fg-muted flex items-center gap-1">
+                        <Download size={12} className="text-brand-fg" />
                         {log.file_name}
                       </span>
                     </td>
@@ -2150,28 +2324,37 @@ export const OrderCapture: React.FC = () => {
 
       {/* MODAL: REGISTER NEW GT RETAILER */}
       {isAddRetailerOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-6 text-slate-200 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-md p-6 space-y-4`}>
+            <div className="flex items-center justify-between pb-2 border-b border-border">
               <div>
-                <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-wider">Commission Agent Store Onboarding</span>
-                <h3 className="text-base font-bold text-white flex items-center gap-2 mt-0.5">
-                  <UserCheck size={18} className="text-emerald-400" /> Onboard Retailer Outlet
+                <span className="text-[10px] font-bold text-success-fg uppercase tracking-wider">Commission Agent Store Onboarding</span>
+                <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2 mt-0.5">
+                  <UserCheck size={18} className="text-success-fg" /> Onboard Retailer Outlet
                 </h3>
               </div>
               <button
-                onClick={() => setIsAddRetailerOpen(false)}
-                className="text-slate-400 hover:text-white font-bold text-xs"
+                onClick={() => {
+                  setIsAddRetailerOpen(false);
+                  setModalFormError(null);
+                }}
+                className="text-fg-muted hover:text-fg-emphasized font-bold text-xs cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
+            {modalFormError && (
+              <div className="p-2.5 rounded-xl bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs font-medium flex items-center justify-between gap-2">
+                <span>{modalFormError}</span>
+                <button type="button" onClick={() => setModalFormError(null)} className="font-bold cursor-pointer">✕</button>
+              </div>
+            )}
+
             {/* Validation helper variables */}
             {(() => {
               const phoneStatus = validatePhoneNumber(newRetPhone, false);
               const gstinStatus = validateGSTIN(newRetGstin, false);
-              const nameStatus = validateStoreName(newRetName);
               const cleanPhoneDigits = newRetPhone.replace(/\D/g, '');
               const existingStoreWithPhone =
                 cleanPhoneDigits.length === 10
@@ -2181,14 +2364,14 @@ export const OrderCapture: React.FC = () => {
               return (
                 <form onSubmit={handleCreateRetailer} className="space-y-3.5 text-xs">
                   <div>
-                    <label className="block text-[11px] font-bold text-slate-300 mb-1 flex items-center justify-between">
+                    <label className="block text-[11px] font-bold text-fg mb-1 flex items-center justify-between">
                       <span>Outlet / Store Name *</span>
                       {newRetName.trim().length >= 2 ? (
-                        <span className="text-[9px] text-emerald-400 font-medium flex items-center gap-0.5">
+                        <span className="text-[9px] text-success-fg font-medium flex items-center gap-0.5">
                           <CheckCircle2 size={10} /> Valid Name
                         </span>
                       ) : newRetName.length > 0 ? (
-                        <span className="text-[9px] text-amber-400 font-medium flex items-center gap-0.5">
+                        <span className="text-[9px] text-warning-fg font-medium flex items-center gap-0.5">
                           <AlertCircle size={10} /> Min 2 characters
                         </span>
                       ) : null}
@@ -2199,32 +2382,32 @@ export const OrderCapture: React.FC = () => {
                       placeholder="e.g. Laxmi General Store & Provision"
                       value={newRetName}
                       onChange={(e) => setNewRetName(e.target.value)}
-                      className={`w-full bg-slate-950 border rounded-lg p-2.5 text-white focus:outline-none ${
+                      className={`${THEME_CLASSES.input} w-full p-2.5 ${
                         newRetName.length > 0 && newRetName.trim().length < 2
-                          ? 'border-amber-500 focus:border-amber-400'
-                          : 'border-slate-700 focus:border-emerald-500'
+                          ? '!border-warning-border'
+                          : ''
                       }`}
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-bold text-slate-300 mb-1 flex items-center justify-between">
+                    <label className="block text-[11px] font-bold text-fg mb-1 flex items-center justify-between">
                       <span>Contact Number (10 Digits) *</span>
-                      <span className="text-[10px] font-mono">
+                      <span className="text-[10px] font-mono tabular-nums">
                         {existingStoreWithPhone ? (
-                          <span className="text-rose-400 font-bold flex items-center gap-0.5">
+                          <span className="text-destructive-fg font-bold flex items-center gap-0.5">
                             <AlertTriangle size={10} /> Duplicate Contact
                           </span>
                         ) : newRetPhone.length === 10 && phoneStatus.isValid ? (
-                          <span className="text-emerald-400 flex items-center gap-0.5">
+                          <span className="text-success-fg flex items-center gap-0.5">
                             <CheckCircle2 size={10} /> 10/10 Digits Valid
                           </span>
                         ) : newRetPhone.length > 0 ? (
-                          <span className="text-amber-400 flex items-center gap-0.5">
+                          <span className="text-warning-fg flex items-center gap-0.5">
                             <AlertCircle size={10} /> {newRetPhone.length}/10 digits
                           </span>
                         ) : (
-                          <span className="text-emerald-400">Unique Store Key</span>
+                          <span className="text-success-fg">Unique Store Key</span>
                         )}
                       </span>
                     </label>
@@ -2235,35 +2418,35 @@ export const OrderCapture: React.FC = () => {
                       maxLength={10}
                       value={newRetPhone}
                       onChange={(e) => setNewRetPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
-                      className={`w-full bg-slate-950 border rounded-lg p-2.5 text-white font-mono focus:outline-none ${
+                      className={`${THEME_CLASSES.input} w-full p-2.5 font-mono tabular-nums ${
                         existingStoreWithPhone
-                          ? 'border-rose-500 focus:border-rose-400'
+                          ? '!border-destructive-border'
                           : newRetPhone.length > 0 && !phoneStatus.isValid
-                          ? 'border-amber-500 focus:border-amber-400'
-                          : 'border-slate-700 focus:border-emerald-500'
+                          ? '!border-warning-border'
+                          : ''
                       }`}
                     />
 
                     {/* Prominent Duplicate Contact Number Alert Banner */}
                     {existingStoreWithPhone && (
-                      <div className="mt-2 p-2.5 rounded-xl bg-rose-950/70 border border-rose-600/80 text-rose-200 text-xs space-y-1.5 animate-in fade-in duration-200">
-                        <div className="flex items-center gap-1.5 font-bold text-rose-300">
-                          <AlertTriangle size={14} className="text-rose-400 shrink-0" />
+                      <div className="mt-2 p-2.5 rounded-xl bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs space-y-1.5">
+                        <div className="flex items-center gap-1.5 font-bold">
+                          <AlertTriangle size={14} className="shrink-0" />
                           <span>Store Onboarding Blocked (Duplicate Contact Number):</span>
                         </div>
-                        <p className="text-[11px] text-rose-200/90 leading-snug">
+                        <p className="text-[11px] leading-snug opacity-90">
                           Each retailer must have a unique 10-digit contact number.
                         </p>
-                        <div className="bg-black/40 p-2 rounded-lg text-[10px] space-y-0.5 border border-rose-900/50">
-                          <div className="text-slate-300 font-semibold">• Store: {existingStoreWithPhone.name} ({existingStoreWithPhone.code})</div>
-                          <div className="text-slate-400">• Beat Route: {existingStoreWithPhone.beat_name}</div>
-                          <div className="text-slate-400">• Registered Phone: <span className="font-mono text-emerald-400">{existingStoreWithPhone.phone}</span></div>
+                        <div className="bg-surface p-2 rounded-lg text-[10px] space-y-0.5 border border-destructive-border">
+                          <div className="text-fg-emphasized font-semibold">• Store: {existingStoreWithPhone.name} ({existingStoreWithPhone.code})</div>
+                          <div className="text-fg-muted">• Beat Route: {existingStoreWithPhone.beat_name}</div>
+                          <div className="text-fg-muted">• Registered Phone: <span className="font-mono text-success-fg tabular-nums">{existingStoreWithPhone.phone}</span></div>
                         </div>
                       </div>
                     )}
 
                     {!existingStoreWithPhone && newRetPhone.length > 0 && !phoneStatus.isValid && (
-                      <p className="text-[10px] text-amber-400 mt-1 flex items-center gap-1">
+                      <p className="text-[10px] text-warning-fg mt-1 flex items-center gap-1">
                         <AlertCircle size={11} /> {phoneStatus.error}
                       </p>
                     )}
@@ -2271,14 +2454,14 @@ export const OrderCapture: React.FC = () => {
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                      <label className="block text-[11px] font-bold text-fg mb-1">
                         Select Beat * (1:1 FMCG Primary Beat)
                       </label>
                       <select
                         required
                         value={newRetBeatId}
                         onChange={(e) => setNewRetBeatId(e.target.value)}
-                        className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-white focus:border-emerald-500 focus:outline-none text-xs"
+                        className={`${THEME_CLASSES.select} w-full p-2.5`}
                       >
                         {beats.map((b) => (
                           <option key={b.id} value={b.id}>
@@ -2289,11 +2472,11 @@ export const OrderCapture: React.FC = () => {
                     </div>
 
                     <div>
-                      <label className="block text-[11px] font-bold text-slate-300 mb-1">Trade Channel</label>
+                      <label className="block text-[11px] font-bold text-fg mb-1">Trade Channel</label>
                       <select
                         value={newRetChannel}
                         onChange={(e) => setNewRetChannel(e.target.value as any)}
-                        className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-white focus:border-emerald-500 focus:outline-none"
+                        className={`${THEME_CLASSES.select} w-full p-2.5`}
                       >
                         <option value="GT">GT (General Trade)</option>
                         <option value="MT">MT (Modern Trade)</option>
@@ -2305,20 +2488,20 @@ export const OrderCapture: React.FC = () => {
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">Owner / Contact Person</label>
+                      <label className="block text-[11px] text-fg-muted mb-1">Owner / Contact Person</label>
                       <input
                         type="text"
                         placeholder="e.g. Rajesh Sharma"
                         value={newRetOwner}
                         onChange={(e) => setNewRetOwner(e.target.value)}
-                        className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white"
+                        className={`${THEME_CLASSES.input} w-full`}
                       />
                     </div>
 
                     <div>
-                      <label className="block text-[11px] font-medium text-slate-300 mb-1 flex items-center justify-between">
+                      <label className="block text-[11px] font-medium text-fg mb-1 flex items-center justify-between">
                         <span>GSTIN Number</span>
-                        <span className="text-[9px] text-slate-500">Optional</span>
+                        <span className="text-[9px] text-fg-subtle">Optional</span>
                       </label>
                       <input
                         type="text"
@@ -2326,12 +2509,12 @@ export const OrderCapture: React.FC = () => {
                         placeholder="e.g. 27AAAAA0000A1Z5"
                         value={newRetGstin}
                         onChange={(e) => setNewRetGstin(e.target.value.toUpperCase().replace(/[\s-]/g, ''))}
-                        className={`w-full bg-slate-950 border rounded-lg p-2 text-white uppercase font-mono text-xs focus:outline-none ${
+                        className={`${THEME_CLASSES.input} w-full uppercase font-mono ${
                           newRetGstin.length > 0
                             ? gstinStatus.isValid
-                              ? 'border-emerald-500 focus:border-emerald-400'
-                              : 'border-rose-500 focus:border-rose-400'
-                            : 'border-slate-700 focus:border-emerald-500'
+                              ? '!border-success-border'
+                              : '!border-destructive-border'
+                            : ''
                         }`}
                       />
                     </div>
@@ -2340,22 +2523,22 @@ export const OrderCapture: React.FC = () => {
                   {/* Real-time GSTIN validation feedback */}
                   {newRetGstin.length > 0 && (
                     <div
-                      className={`p-2 rounded-xl text-[10px] flex items-start gap-1.5 ${
+                      className={`p-2 rounded-xl text-[10px] flex items-start gap-1.5 border ${
                         gstinStatus.isValid
-                          ? 'bg-emerald-950/50 border border-emerald-800 text-emerald-300'
-                          : 'bg-rose-950/50 border border-rose-800 text-rose-300'
+                          ? 'bg-success-subtle border-success-border text-success-fg'
+                          : 'bg-destructive-subtle border-destructive-border text-destructive-fg'
                       }`}
                     >
                       {gstinStatus.isValid ? (
                         <>
-                          <CheckCircle2 size={13} className="text-emerald-400 shrink-0 mt-0.5" />
+                          <CheckCircle2 size={13} className="shrink-0 mt-0.5" />
                           <div>
                             <strong>Valid 15-character GSTIN:</strong> State {newRetGstin.slice(0, 2)} | PAN {newRetGstin.slice(2, 12)} | Checksum {newRetGstin.slice(12)}
                           </div>
                         </>
                       ) : (
                         <>
-                          <AlertCircle size={13} className="text-rose-400 shrink-0 mt-0.5" />
+                          <AlertCircle size={13} className="shrink-0 mt-0.5" />
                           <div>
                             <strong>GSTIN Validation Notice:</strong> {gstinStatus.error}
                           </div>
@@ -2365,22 +2548,25 @@ export const OrderCapture: React.FC = () => {
                   )}
 
                   {newRetGstin.length === 0 && (
-                    <p className="text-[10px] text-slate-500 italic">
-                      💡 Tip: For unregistered / composition stores, leave the GSTIN field empty.
+                    <p className="text-[10px] text-fg-subtle italic">
+                      Tip: For unregistered / composition stores, leave the GSTIN field empty.
                     </p>
                   )}
 
-                  <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
+                  <div className="flex justify-end gap-2 pt-3 border-t border-border">
                     <button
                       type="button"
-                      onClick={() => setIsAddRetailerOpen(false)}
-                      className="px-3.5 py-2 bg-slate-800 text-slate-300 rounded-xl hover:bg-slate-700 text-xs font-semibold"
+                      onClick={() => {
+                        setIsAddRetailerOpen(false);
+                        setModalFormError(null);
+                      }}
+                      className={THEME_CLASSES.buttonSecondary}
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
-                      className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-md shadow-emerald-900/30"
+                      className={THEME_CLASSES.buttonSuccess}
                     >
                       <UserCheck size={14} /> Complete Store Onboarding
                     </button>
@@ -2394,32 +2580,32 @@ export const OrderCapture: React.FC = () => {
 
       {/* MODAL: SANITY EXCEPTION FLAGGING */}
       {flaggingOrder && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-6 text-slate-200 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <h3 className="text-sm font-bold text-rose-400 flex items-center gap-2">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-md p-6 space-y-4`}>
+            <div className="flex items-center justify-between pb-2 border-b border-border">
+              <h3 className="text-sm font-bold text-destructive-fg flex items-center gap-2">
                 <AlertOctagon size={16} /> Flag Order Sanity Exception
               </h3>
-              <button onClick={() => setFlaggingOrder(null)} className="text-slate-400 hover:text-white font-bold text-xs">
+              <button onClick={() => setFlaggingOrder(null)} className="text-fg-muted hover:text-fg-emphasized font-bold text-xs cursor-pointer">
                 ✕
               </button>
             </div>
 
             <form onSubmit={handleSaveFlag} className="space-y-3 text-xs">
-              <p className="text-slate-400">
-                Flagging order <strong className="text-white">{flaggingOrder.order_number}</strong> ({flaggingOrder.retailer_name_raw}).
+              <p className="text-fg-muted">
+                Flagging order <strong className="text-fg-emphasized">{flaggingOrder.order_number}</strong> ({flaggingOrder.retailer_name_raw}).
                 This notifies the field agent / office admin for clarification.
               </p>
 
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Exception / Flag Reason *</label>
+                <label className="block text-[11px] text-fg-muted mb-1">Exception / Flag Reason *</label>
                 <textarea
                   required
                   rows={3}
                   placeholder="e.g. SKU rate variance, missing GSTIN or suspicious order quantity..."
                   value={flagReason}
                   onChange={(e) => setFlagReason(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-white"
+                  className={`${THEME_CLASSES.input} w-full p-2.5`}
                 ></textarea>
               </div>
 
@@ -2427,11 +2613,11 @@ export const OrderCapture: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setFlaggingOrder(null)}
-                  className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg"
+                  className={THEME_CLASSES.buttonSecondary}
                 >
                   Cancel
                 </button>
-                <button type="submit" className="px-4 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-lg">
+                <button type="submit" className={THEME_CLASSES.buttonDestructiveSolid}>
                   Flag & Request Clarification
                 </button>
               </div>
@@ -2442,51 +2628,60 @@ export const OrderCapture: React.FC = () => {
 
       {/* MODAL: ORDER DETAIL & LINE EDITING */}
       {selectedOrderForDetail && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-xl p-6 text-slate-200 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+        <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-xl p-6 space-y-4 my-8`}>
+            <div className="flex items-center justify-between pb-3 border-b border-border">
               <div>
-                <span className="text-[10px] font-mono text-blue-400 uppercase font-semibold">
+                <span className="text-[10px] font-mono text-brand-fg uppercase font-semibold">
                   Order Detailed Audit & Line Verification
                 </span>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <ShoppingCart size={18} className="text-blue-400" />
+                <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
+                  <ShoppingCart size={18} className="text-brand-fg" />
                   {selectedOrderForDetail.order_number}
                 </h3>
               </div>
 
               <button
-                onClick={() => setSelectedOrderForDetail(null)}
-                className="text-slate-400 hover:text-white font-bold text-xs"
+                onClick={() => {
+                  setSelectedOrderForDetail(null);
+                  setModalFormError(null);
+                }}
+                className="text-fg-muted hover:text-fg-emphasized font-bold text-xs cursor-pointer"
               >
                 ✕ Close
               </button>
             </div>
 
+            {modalFormError && (
+              <div className="p-2.5 rounded-xl bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs font-medium flex items-center justify-between gap-2">
+                <span>{modalFormError}</span>
+                <button type="button" onClick={() => setModalFormError(null)} className="font-bold cursor-pointer">✕</button>
+              </div>
+            )}
+
             {/* Order Meta Info */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 bg-muted border border-border rounded-xl text-xs">
               <div>
-                <span className="text-slate-500 block text-[10px]">Store / Buyer</span>
-                <strong className="text-white">{selectedOrderForDetail.retailer_name_raw}</strong>
+                <span className="text-fg-subtle block text-[10px]">Store / Buyer</span>
+                <strong className="text-fg-emphasized">{selectedOrderForDetail.retailer_name_raw}</strong>
               </div>
               <div>
-                <span className="text-slate-500 block text-[10px]">Channel & Beat</span>
-                <span className="text-slate-300">{selectedOrderForDetail.channel} | {selectedOrderForDetail.beat_name}</span>
+                <span className="text-fg-subtle block text-[10px]">Channel & Beat</span>
+                <span className="text-fg">{selectedOrderForDetail.channel} | {selectedOrderForDetail.beat_name}</span>
               </div>
               <div>
-                <span className="text-slate-500 block text-[10px]">Order Date</span>
-                <span className="text-slate-300">{selectedOrderForDetail.order_date}</span>
+                <span className="text-fg-subtle block text-[10px]">Order Date</span>
+                <span className="text-fg tabular-nums">{selectedOrderForDetail.order_date}</span>
               </div>
               <div>
-                <span className="text-slate-500 block text-[10px]">Sanity Status</span>
-                <span className="font-bold text-amber-300">{selectedOrderForDetail.status}</span>
+                <span className="text-fg-subtle block text-[10px]">Sanity Status</span>
+                <span className={getStatusBadgeClasses(selectedOrderForDetail.status)}>{selectedOrderForDetail.status}</span>
               </div>
             </div>
 
-            {!isEditMode ? (
+            {!isEditMode || isOrderPuncher ? (
               /* VIEW MODE */
               <div className="space-y-4 text-xs">
-                {/* Commission Agent / Verification Status & Editing Permission */}
                 {(() => {
                   const isVerifiedByBilling = [
                     'VERIFIED',
@@ -2499,26 +2694,33 @@ export const OrderCapture: React.FC = () => {
                     'PRINCIPAL_DISPATCHED',
                     'APPROVED',
                   ].includes(selectedOrderForDetail.status);
+                  const isPrePoEditable = resolveOrderPrePoEditable(selectedOrderForDetail.status);
                   const isDelivered = selectedOrderForDetail.status === 'DELIVERED';
                   const isAgentRole = activeRole === 'COMMISSION_AGENT';
 
                   return (
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-bold text-white text-xs">Order Line Items Breakdown</span>
+                      <span className="font-bold text-fg-emphasized text-xs">Order Line Items Breakdown</span>
 
-                      {/* Rule: Once Billing Executive verifies the order, Commission agent can't edit order lines */}
-                      {isDelivered ? (
-                        <span className="px-3 py-1 rounded-xl bg-slate-800 border border-slate-700 text-slate-400 font-semibold text-xs flex items-center gap-1.5">
+                      {isOrderPuncher ? (
+                        <span className={THEME_CLASSES.badgeInfo}>
+                          <Lock size={12} /> Stage 3 PO-Only — Lines &amp; Rates Locked
+                        </span>
+                      ) : isDelivered ? (
+                        <span className={THEME_CLASSES.badgeNeutral}>
                           <Lock size={12} /> Delivered — Order Lines Locked
                         </span>
-                      ) : isAgentRole && isVerifiedByBilling ? (
-                        <span className="px-3 py-1 rounded-xl bg-emerald-950/50 border border-emerald-700/60 text-emerald-300 font-bold text-xs flex items-center gap-1.5 shadow-sm">
-                          <Lock size={12} className="text-emerald-400" /> Verified by Billing Exec — Lines Locked
+                      ) : !isPrePoEditable || (isAgentRole && isVerifiedByBilling) ? (
+                        <span className={THEME_CLASSES.badgeSuccess}>
+                          <Lock size={12} /> Verified by Billing Exec — Lines Locked
                         </span>
                       ) : (
                         <button
-                          onClick={() => setIsEditMode(true)}
-                          className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-amber-900/30"
+                          onClick={() => {
+                            setIsEditMode(true);
+                            setModalFormError(null);
+                          }}
+                          className={THEME_CLASSES.buttonSecondary}
                         >
                           <Edit3 size={13} /> Edit Order Lines
                         </button>
@@ -2531,31 +2733,31 @@ export const OrderCapture: React.FC = () => {
                   {(selectedOrderForDetail.lines || []).map((l, idx) => {
                     const comp = getCompanyForSku(l.sku_id);
                     const matchedSku = skus.find((s) => s.id === l.sku_id);
-                    const taxRate = matchedSku?.tax_rate !== undefined ? Number(matchedSku.tax_rate) : 18;
+                    const taxRate = resolveLineTaxRate(l, matchedSku) ?? 0;
 
                     return (
                       <div
                         key={idx}
-                        className="p-3 bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-between"
+                        className="p-3 bg-muted border border-border rounded-xl flex items-center justify-between"
                       >
                         <div>
-                          <div className="font-bold text-white flex items-center gap-2 flex-wrap">
+                          <div className="font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
                             <span>{l.sku_name}</span>
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-mono font-bold">
+                            <span className={THEME_CLASSES.badgeInfo}>
                               GST {taxRate}%
                             </span>
                             {comp && (
-                              <span className="text-[10px] px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 font-mono font-bold">
+                              <span className={THEME_CLASSES.badgeBrand}>
                                 {comp.code}
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] text-slate-400 mt-0.5">
-                            Quantity: <strong className="text-white">{l.quantity} pcs</strong> × Rate: <strong className="text-white">₹{l.unit_price}</strong>
+                          <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums">
+                            Quantity: <strong className="text-fg-emphasized">{l.quantity} pcs</strong> × Rate: <strong className="text-fg-emphasized">₹{l.unit_price}</strong>
                           </div>
                         </div>
 
-                        <div className="text-right font-mono font-bold text-emerald-400 text-sm">
+                        <div className="text-right font-mono font-bold text-success-fg text-sm tabular-nums">
                           ₹{l.total.toLocaleString('en-IN')}
                         </div>
                       </div>
@@ -2563,30 +2765,50 @@ export const OrderCapture: React.FC = () => {
                   })}
                 </div>
 
+                {Array.isArray(selectedOrderForDetail.be_amended_items) &&
+                  selectedOrderForDetail.be_amended_items.length > 0 && (
+                    <div className="p-3 bg-warning-subtle/50 border border-warning-border rounded-xl space-y-1.5 text-[11px]">
+                      <div className="font-bold text-warning-fg flex items-center gap-1.5">
+                        <Edit3 size={12} /> BE Pre-PO Amendment History
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedOrderForDetail.be_amended_items.map((am, idx) => (
+                          <span
+                            key={`${am.sku_id}_${idx}`}
+                            className="px-2 py-0.5 rounded bg-surface border border-border font-mono text-[10px] text-fg-emphasized tabular-nums"
+                          >
+                            <strong className="text-warning-fg">{am.action}</strong> {am.sku_name}: {am.original_qty} &rarr; {am.verified_qty}
+                            {am.amendment_reason ? ` (${am.amendment_reason})` : ''}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                 {(() => {
                   const fin = getOrderFinancialSummary(selectedOrderForDetail, skus);
                   return (
-                    <div className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-2 text-xs">
-                      <div className="flex justify-between text-slate-400">
+                    <div className="p-3.5 bg-muted border border-border rounded-xl space-y-2 text-xs tabular-nums">
+                      <div className="flex justify-between text-fg-muted">
                         <span>Product Value (Taxable Amount):</span>
-                        <span className="font-mono text-slate-200">
+                        <span className="font-mono text-fg">
                           ₹{fin.productValue.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                         </span>
                       </div>
-                      <div className="flex justify-between text-slate-400">
-                        <span>Applicable GST (Itemized):</span>
-                        <span className="font-mono text-amber-300 font-semibold">
-                          + ₹{fin.gstAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                      <div className="flex justify-between text-fg-muted">
+                        <span>Included GST (SKU Itemized):</span>
+                        <span className="font-mono text-warning-fg font-semibold">
+                          Incl. ₹{fin.gstAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                         </span>
                       </div>
-                      <div className="flex justify-between text-white font-bold text-sm pt-2 border-t border-slate-800">
+                      <div className="flex justify-between text-fg-emphasized font-bold text-sm pt-2 border-t border-border">
                         <span className="flex items-center gap-1.5">
                           <span>Total Order Amount:</span>
-                          <span className="text-[10px] text-emerald-400 bg-emerald-950/60 border border-emerald-800/80 px-1.5 py-0.5 rounded font-semibold">
+                          <span className={THEME_CLASSES.badgeSuccess}>
                             GST Included
                           </span>
                         </span>
-                        <span className="text-emerald-400 font-mono text-base font-bold">
+                        <span className="text-success-fg font-mono text-base font-bold">
                           ₹{fin.totalAmountWithGst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                         </span>
                       </div>
@@ -2601,6 +2823,7 @@ export const OrderCapture: React.FC = () => {
                     'VERIFIED_BY_BILLING',
                     'CONFIRMED',
                     'INVOICED',
+                    'VERIFIED_AND_INVOICED',
                     'DELIVERED',
                     'PO_GENERATED',
                     'PUNCHED_TO_PRINCIPAL',
@@ -2612,22 +2835,29 @@ export const OrderCapture: React.FC = () => {
                     selectedOrderForDetail.status === 'PUNCHED' ||
                     selectedOrderForDetail.status === 'CLEARED' ||
                     selectedOrderForDetail.status === 'FLAGGED';
-                  const isDelivered = selectedOrderForDetail.status === 'DELIVERED';
+                  const isCompleted =
+                    selectedOrderForDetail.status === 'DELIVERED' ||
+                    selectedOrderForDetail.status === 'INVOICED' ||
+                    selectedOrderForDetail.status === 'VERIFIED_AND_INVOICED';
 
-                  if (isDelivered) {
+                  if (isCompleted) {
                     return (
-                      <div className="p-3 bg-emerald-950/40 border border-emerald-500/40 rounded-xl flex items-center justify-between">
+                      <div className="p-3 bg-success-subtle border border-success-border rounded-xl flex items-center justify-between">
                         <div className="flex items-center gap-2">
-                          <CheckCircle2 size={16} className="text-emerald-400" />
+                          <CheckCircle2 size={16} className="text-success-fg" />
                           <div>
-                            <div className="font-bold text-emerald-300 text-xs">Order Delivered Successfully</div>
-                            <div className="text-[10px] text-slate-400">
-                              Reflected in Retailer Current Outstanding balance.
+                            <div className="font-bold text-success-fg text-xs">
+                              {selectedOrderForDetail.status === 'DELIVERED'
+                                ? 'Order Delivered Successfully'
+                                : 'Order Delivered & Invoiced'}
+                            </div>
+                            <div className="text-[10px] text-fg-muted">
+                              Reflected in Party Ledger &amp; Invoicing pipeline.
                             </div>
                           </div>
                         </div>
-                        <span className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 font-mono font-bold text-xs border border-emerald-500/30">
-                          DELIVERED
+                        <span className={THEME_CLASSES.badgeSuccess}>
+                          {selectedOrderForDetail.status === 'DELIVERED' ? 'DELIVERED' : 'INVOICED'}
                         </span>
                       </div>
                     );
@@ -2635,49 +2865,36 @@ export const OrderCapture: React.FC = () => {
 
                   if (isPendingVerification) {
                     return (
-                      <div className="p-3 bg-amber-950/30 border border-amber-500/40 rounded-xl flex flex-wrap items-center justify-between gap-2">
+                      <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <div className="font-bold text-amber-300 text-xs flex items-center gap-1.5">
-                            <Clock size={14} className="text-amber-400" /> Delivery Locked: Awaiting Billing Verification
+                          <div className="font-bold text-warning-fg text-xs flex items-center gap-1.5">
+                            <Clock size={14} /> Delivery Locked: Awaiting Billing Verification
                           </div>
-                          <div className="text-[10px] text-slate-400 mt-0.5">
-                            Commission agent can only mark the order delivered once Billing Executive verifies it.
+                          <div className="text-[10px] text-fg-muted mt-0.5">
+                            Order cannot move to PO / Dispatch / Delivery until Billing Executive verifies it.
                           </div>
                         </div>
-                        <button
-                          disabled
-                          title="Cannot mark delivered until Billing Executive verifies the order"
-                          className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-500 border border-slate-700 font-semibold text-xs cursor-not-allowed flex items-center gap-1.5"
-                        >
-                          <Lock size={12} /> Mark Delivered (Locked)
-                        </button>
+                        <span className={`${THEME_CLASSES.badgeNeutral} cursor-not-allowed`}>
+                          <Lock size={12} /> Pending Verification
+                        </span>
                       </div>
                     );
                   }
 
                   if (isVerifiedByBilling) {
                     return (
-                      <div className="p-3 bg-blue-950/40 border border-blue-500/40 rounded-xl flex flex-wrap items-center justify-between gap-2">
+                      <div className="p-3 bg-brand-subtle border border-brand-border rounded-xl flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <div className="font-bold text-blue-300 text-xs flex items-center gap-1.5">
-                            <CheckCircle2 size={14} className="text-blue-400" /> Verified by Billing Executive
+                          <div className="font-bold text-brand-fg text-xs flex items-center gap-1.5">
+                            <CheckCircle2 size={14} /> Verified — Stage 3/4 Depot Dispatch Flow
                           </div>
-                          <div className="text-[10px] text-slate-400 mt-0.5">
-                            Ready for store delivery. Marking delivered will update Retailer Current Outstanding.
+                          <div className="text-[10px] text-fg-muted mt-0.5">
+                            Compile Principal PO or allocate Depot Stock. Delivery is confirmed strictly by Depot Dispatcher or Billing Office Dispatch Sheet.
                           </div>
                         </div>
-                        <button
-                          onClick={() => {
-                            updateOrderStatus(selectedOrderForDetail.id, 'DELIVERED');
-                            setSelectedOrderForDetail({ ...selectedOrderForDetail, status: 'DELIVERED' });
-                            alert(
-                              `Order ${selectedOrderForDetail.order_number} marked as DELIVERED!\nRetailer outstanding balance updated.`
-                            );
-                          }}
-                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-emerald-900/40 transition-all transform active:scale-95"
-                        >
-                          <Truck size={14} /> Mark Order Delivered
-                        </button>
+                        <span className={THEME_CLASSES.badgeInfo}>
+                          <Truck size={12} /> {selectedOrderForDetail.status}
+                        </span>
                       </div>
                     );
                   }
@@ -2689,23 +2906,24 @@ export const OrderCapture: React.FC = () => {
               /* EDIT MODE */
               <div className="space-y-4 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-bold text-amber-300">Edit Order Items Before Principal Compilation</span>
+                  <span className="font-bold text-warning-fg">Edit Order Items Before Principal Compilation</span>
                   <button
                     type="button"
                     onClick={() => {
                       const usedSkuIds = new Set(editLines.map((l) => l.sku_id).filter(Boolean));
                       const availableSkus = skus.filter((s) => !usedSkuIds.has(s.id));
                       if (availableSkus.length === 0) {
-                        alert('All catalog products have already been added to this order.');
+                        setModalFormError('All catalog products have already been added to this order.');
                         return;
                       }
+                      setModalFormError(null);
                       const nextSku = availableSkus[0];
                       setEditLines([
                         ...editLines,
                         { sku_id: nextSku.id, quantity: 10, unit_price: nextSku.selling_price || 10 },
                       ]);
                     }}
-                    className="text-xs font-bold text-blue-400 hover:underline flex items-center gap-1 cursor-pointer"
+                    className="text-xs font-bold text-brand-fg hover:underline flex items-center gap-1 cursor-pointer"
                   >
                     + Add Product Item
                   </button>
@@ -2718,10 +2936,10 @@ export const OrderCapture: React.FC = () => {
                     return (
                       <div
                         key={idx}
-                        className="p-3 bg-slate-950 border border-slate-800 rounded-xl grid grid-cols-12 gap-2 items-center"
+                        className="p-3 bg-muted border border-border rounded-xl grid grid-cols-12 gap-2 items-center"
                       >
                         <div className="col-span-5">
-                          <label className="text-[10px] text-slate-400 block mb-0.5">
+                          <label className="text-[10px] text-fg-muted block mb-0.5">
                             Product {comp && `(${comp.code})`}
                           </label>
                           <select
@@ -2731,18 +2949,19 @@ export const OrderCapture: React.FC = () => {
                               const isDuplicate = editLines.some((l, i) => i !== idx && l.sku_id === newSkuId);
                               if (isDuplicate) {
                                 const found = skus.find((s) => s.id === newSkuId);
-                                alert(
-                                  `Cannot select "${found?.name || 'this product'}": It is already in this order.\n\nDuplicate products cannot be selected in the same order.`
+                                setModalFormError(
+                                  `Cannot select "${found?.name || 'this product'}": duplicate products cannot be selected in the same order.`
                                 );
                                 return;
                               }
+                              setModalFormError(null);
                               const copy = [...editLines];
                               copy[idx].sku_id = newSkuId;
                               const found = skus.find((s) => s.id === newSkuId);
                               if (found) copy[idx].unit_price = found.selling_price;
                               setEditLines(copy);
                             }}
-                            className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-white cursor-pointer"
+                            className={`${THEME_CLASSES.select} w-full`}
                           >
                             {skus.map((s) => {
                               const isUsed = editLines.some((l, i) => i !== idx && l.sku_id === s.id);
@@ -2756,7 +2975,7 @@ export const OrderCapture: React.FC = () => {
                         </div>
 
                         <div className="col-span-3">
-                          <label className="text-[10px] text-slate-400 block mb-0.5">Qty</label>
+                          <label className="text-[10px] text-fg-muted block mb-0.5">Qty</label>
                           <input
                             type="number"
                             min="1"
@@ -2767,12 +2986,12 @@ export const OrderCapture: React.FC = () => {
                               copy[idx].quantity = Math.max(1, Math.abs(Number(e.target.value)) || 1);
                               setEditLines(copy);
                             }}
-                            className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-white"
+                            className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                           />
                         </div>
 
                         <div className="col-span-3">
-                          <label className="text-[10px] text-slate-400 block mb-0.5">Rate (₹)</label>
+                          <label className="text-[10px] text-fg-muted block mb-0.5">Rate (₹)</label>
                           <input
                             type="number"
                             min="0"
@@ -2783,7 +3002,7 @@ export const OrderCapture: React.FC = () => {
                               copy[idx].unit_price = Math.max(0, Math.abs(Number(e.target.value)) || 0);
                               setEditLines(copy);
                             }}
-                            className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-white"
+                            className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                           />
                         </div>
 
@@ -2792,7 +3011,7 @@ export const OrderCapture: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => setEditLines(editLines.filter((_, i) => i !== idx))}
-                              className="text-rose-400 hover:text-rose-300 font-bold"
+                              className="text-destructive-fg hover:underline font-bold cursor-pointer"
                             >
                               ✕
                             </button>
@@ -2803,11 +3022,14 @@ export const OrderCapture: React.FC = () => {
                   })}
                 </div>
 
-                <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
+                <div className="flex justify-end gap-2 pt-3 border-t border-border">
                   <button
                     type="button"
-                    onClick={() => setIsEditMode(false)}
-                    className="px-4 py-2 bg-slate-800 text-slate-300 rounded-lg hover:bg-slate-700"
+                    onClick={() => {
+                      setIsEditMode(false);
+                      setModalFormError(null);
+                    }}
+                    className={THEME_CLASSES.buttonSecondary}
                   >
                     Cancel Edit
                   </button>
@@ -2816,21 +3038,20 @@ export const OrderCapture: React.FC = () => {
                     onClick={() => {
                       if (!selectedOrderForDetail) return;
 
-                      // Validate SKU uniqueness
                       const seenEditSkus = new Set<string>();
                       for (const l of editLines) {
                         if (!l.sku_id) continue;
                         if (seenEditSkus.has(l.sku_id)) {
                           const targetSku = skus.find((s) => s.id === l.sku_id);
-                          alert(
-                            `Duplicate product detected: "${targetSku?.name || l.sku_id}".\n\nDuplicate products should not be selected or added in the same order.`
+                          setModalFormError(
+                            `Duplicate product detected: "${targetSku?.name || l.sku_id}". Duplicate products cannot be selected in the same order.`
                           );
                           return;
                         }
                         seenEditSkus.add(l.sku_id);
                       }
 
-                      const compiledLines: OrderLine[] = editLines.map((l, idx) => {
+                      const draftLines: OrderLine[] = editLines.map((l, idx) => {
                         const targetSku = skus.find((s) => s.id === l.sku_id) || skus[0];
                         const qty = Math.max(1, Math.abs(Number(l.quantity)) || 1);
                         const rate = Math.max(0, Math.abs(Number(l.unit_price)) || 0);
@@ -2844,6 +3065,7 @@ export const OrderCapture: React.FC = () => {
                           sku_id: targetSku.id,
                           sku_name: targetSku.name,
                           quantity: qty,
+                          verified_quantity: qty,
                           unit_price: rate,
                           landing_price: landing,
                           total: qty * rate,
@@ -2852,23 +3074,30 @@ export const OrderCapture: React.FC = () => {
                         };
                       });
 
-                      const productSubtotal = compiledLines.reduce((sum, l) => sum + l.total, 0);
-                      const taxAmount = Math.round(productSubtotal * 0.18 * 100) / 100;
-                      const totalAmount = Math.round((productSubtotal + taxAmount) * 100) / 100;
-                      const hasBelow = compiledLines.some((l) => l.is_below_cost);
+                      const inclusive = recalculateOrderInclusiveTax(draftLines, skus, { useVerifiedQty: false });
+                      const hasBelow = inclusive.lines.some((l) => l.is_below_cost);
 
                       updateOrder(selectedOrderForDetail.id, {
-                        lines: compiledLines,
-                        total_amount: totalAmount,
-                        tax_amount: taxAmount,
+                        lines: inclusive.lines,
+                        total_amount: inclusive.totalAmount,
+                        total_payable: inclusive.totalAmount,
+                        tax_amount: inclusive.taxAmount,
+                        gst_amount: inclusive.taxAmount,
+                        taxable_subtotal: inclusive.taxableSubtotal,
+                        gross_subtotal: inclusive.taxableSubtotal,
+                        is_tax_inclusive: true,
                         has_below_cost_lines: hasBelow,
                       });
 
-                      alert(`Order ${selectedOrderForDetail.order_number} updated successfully!`);
+                      setPoActionBanner({
+                        type: 'success',
+                        text: `Order ${selectedOrderForDetail.order_number} updated successfully.`,
+                      });
+                      setModalFormError(null);
                       setSelectedOrderForDetail(null);
                       setIsEditMode(false);
                     }}
-                    className="px-5 py-2 bg-amber-600 hover:bg-amber-500 text-white font-bold rounded-lg"
+                    className={THEME_CLASSES.buttonPrimary}
                   >
                     Save & Update System Order
                   </button>
@@ -2881,34 +3110,47 @@ export const OrderCapture: React.FC = () => {
 
       {/* RATE & QUANTITY VERIFICATION GATE MODAL */}
       {rateVerifyModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-indigo-500/50 rounded-2xl w-full max-w-4xl max-h-[90vh] overflow-y-auto p-6 text-slate-200 space-y-5 shadow-2xl shadow-indigo-950/60">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-4xl max-h-[90vh] overflow-y-auto p-6 space-y-5`}>
+            <div className="flex items-center justify-between pb-3 border-b border-border">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-indigo-600/20 text-indigo-400 border border-indigo-500/30">
-                  <ShieldCheck size={22} />
-                </div>
+                <CompanyLogo
+                  logoUrl={rateVerifyModal.company.logo_url}
+                  name={rateVerifyModal.company.name}
+                  code={rateVerifyModal.company.code}
+                  size="md"
+                />
                 <div>
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    Verify Rates & Quantities Gate — {rateVerifyModal.company.name}
+                  <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
+                    Verify Rates &amp; Quantities Gate — {rateVerifyModal.company.name}
                   </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Order Puncher Mandatory Verification Gate before Primary PO generation ({rateVerifyModal.orders.length} underlying store orders)
+                  <p className="text-xs text-fg-muted mt-0.5">
+                    Stage 3 PO-Only Gate: Read-only Admin SKU Master Landing Rates &amp; BE-Verified Quantities ({rateVerifyModal.orders.length} underlying store orders)
                   </p>
                 </div>
               </div>
               <button
-                onClick={() => setRateVerifyModal(null)}
-                className="p-1.5 text-slate-400 hover:text-white rounded-lg bg-slate-800"
+                onClick={() => {
+                  setRateVerifyModal(null);
+                  setModalFormError(null);
+                }}
+                className={THEME_CLASSES.buttonSecondary}
               >
                 ✕
               </button>
             </div>
 
+            {modalFormError && (
+              <div className="p-2.5 rounded-xl bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs font-medium flex items-center justify-between gap-2">
+                <span>{modalFormError}</span>
+                <button type="button" onClick={() => setModalFormError(null)} className="font-bold cursor-pointer">✕</button>
+              </div>
+            )}
+
             {/* SKU Line Item Audit Table */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-400 font-semibold">SKU Line Items ({rateVerifyModal.items.length})</span>
+                <span className="text-fg-muted font-semibold">SKU Line Items ({rateVerifyModal.items.length})</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -2918,66 +3160,68 @@ export const OrderCapture: React.FC = () => {
                       items: rateVerifyModal.items.map((i) => ({ ...i, verified: !allTrue })),
                     });
                   }}
-                  className="text-indigo-400 hover:text-indigo-300 font-semibold text-xs flex items-center gap-1"
+                  className="text-brand-fg hover:underline font-semibold text-xs flex items-center gap-1 cursor-pointer"
                 >
                   <CheckSquare size={13} /> {rateVerifyModal.items.every((i) => i.verified) ? 'Uncheck All' : 'Verify All SKU Lines'}
                 </button>
               </div>
 
-              <div className="overflow-x-auto border border-slate-800 rounded-xl">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase tracking-wider font-semibold">
-                      <th className="py-2.5 px-3">SKU Code</th>
-                      <th className="py-2.5 px-3">Product Description</th>
-                      <th className="py-2.5 px-3">Pack</th>
-                      <th className="py-2.5 px-3 text-right">Demanded Qty</th>
-                      <th className="py-2.5 px-3 text-right">Store Selling Rate</th>
-                      <th className="py-2.5 px-3 text-right">Master Landing Price</th>
-                      <th className="py-2.5 px-3 text-right">Gross PO Value</th>
-                      <th className="py-2.5 px-3 text-center">Verify Gate</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800 text-slate-200">
-                    {rateVerifyModal.items.map((it, idx) => (
-                      <tr key={idx} className="hover:bg-slate-800/40 text-[11px] font-mono">
-                        <td className="py-2.5 px-3 font-bold text-blue-400">{it.sku_code}</td>
-                        <td className="py-2.5 px-3 font-sans font-semibold text-white">{it.sku_name}</td>
-                        <td className="py-2.5 px-3 font-sans text-slate-400">{it.pack_size}</td>
-                        <td className="py-2.5 px-3 text-right font-bold text-amber-300">{it.total_quantity.toLocaleString()} pcs</td>
-                        <td className="py-2.5 px-3 text-right text-slate-300">₹{it.store_avg_price}</td>
-                        <td className="py-2.5 px-3 text-right font-bold text-indigo-300">₹{it.master_landing_price}</td>
-                        <td className="py-2.5 px-3 text-right font-bold text-emerald-400">₹{it.total_landing_amount.toLocaleString('en-IN')}</td>
-                        <td className="py-2.5 px-3 text-center">
-                          <input
-                            type="checkbox"
-                            checked={it.verified}
-                            onChange={(e) => {
-                              const copy = [...rateVerifyModal.items];
-                              copy[idx].verified = e.target.checked;
-                              setRateVerifyModal({ ...rateVerifyModal, items: copy });
-                            }}
-                            className="w-4 h-4 rounded text-indigo-600 bg-slate-950 border-slate-700 cursor-pointer"
-                          />
-                        </td>
+              <div className={THEME_CLASSES.tableWrapper}>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className={THEME_CLASSES.tableHeadRow}>
+                        <th className="py-2.5 px-3">SKU Code</th>
+                        <th className="py-2.5 px-3">Product Description</th>
+                        <th className="py-2.5 px-3">Pack</th>
+                        <th className="py-2.5 px-3 text-right">Demanded Qty</th>
+                        <th className="py-2.5 px-3 text-right">Store Selling Rate</th>
+                        <th className="py-2.5 px-3 text-right">Master Landing Price</th>
+                        <th className="py-2.5 px-3 text-right">Gross PO Value</th>
+                        <th className="py-2.5 px-3 text-center">Verify Gate</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-border text-fg">
+                      {rateVerifyModal.items.map((it, idx) => (
+                        <tr key={idx} className={`${THEME_CLASSES.tableRow} text-[11px] font-mono`}>
+                          <td className="py-2.5 px-3 font-bold text-brand-fg">{it.sku_code}</td>
+                          <td className="py-2.5 px-3 font-sans font-semibold text-fg-emphasized">{it.sku_name}</td>
+                          <td className="py-2.5 px-3 font-sans text-fg-muted">{it.pack_size}</td>
+                          <td className="py-2.5 px-3 text-right font-bold text-warning-fg tabular-nums">{it.total_quantity.toLocaleString()} pcs</td>
+                          <td className="py-2.5 px-3 text-right text-fg-muted tabular-nums">₹{it.store_avg_price}</td>
+                          <td className="py-2.5 px-3 text-right font-bold text-info-fg tabular-nums">₹{it.master_landing_price}</td>
+                          <td className="py-2.5 px-3 text-right font-bold text-success-fg tabular-nums">₹{it.total_landing_amount.toLocaleString('en-IN')}</td>
+                          <td className="py-2.5 px-3 text-center">
+                            <input
+                              type="checkbox"
+                              checked={it.verified}
+                              onChange={(e) => {
+                                const copy = [...rateVerifyModal.items];
+                                copy[idx].verified = e.target.checked;
+                                setRateVerifyModal({ ...rateVerifyModal, items: copy });
+                              }}
+                              className="w-4 h-4 rounded text-brand-solid bg-surface border-border cursor-pointer"
+                            />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
 
             {/* Summary & Confirmation */}
-            <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="bg-muted border border-border p-4 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs tabular-nums">
               <div>
-                <div className="text-slate-400">Total Primary PO Landing Value:</div>
-                <div className="text-base font-bold text-emerald-400 font-mono">
+                <div className="text-fg-muted">Total Primary PO Landing Value:</div>
+                <div className="text-base font-bold text-success-fg font-mono">
                   ₹{rateVerifyModal.items.reduce((s, i) => s + i.total_landing_amount, 0).toLocaleString('en-IN')}
                 </div>
               </div>
               <div className="text-right">
-                <div className="text-slate-400">Verification Status:</div>
-                <div className="text-xs font-bold text-indigo-300 font-mono">
+                <div className="text-fg-muted">Verification Status:</div>
+                <div className="text-xs font-bold text-info-fg font-mono">
                   {rateVerifyModal.items.filter((i) => i.verified).length} of {rateVerifyModal.items.length} SKUs Verified
                 </div>
               </div>
@@ -2986,8 +3230,11 @@ export const OrderCapture: React.FC = () => {
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 type="button"
-                onClick={() => setRateVerifyModal(null)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl"
+                onClick={() => {
+                  setRateVerifyModal(null);
+                  setModalFormError(null);
+                }}
+                className={THEME_CLASSES.buttonSecondary}
               >
                 Close Without Saving
               </button>
@@ -2996,7 +3243,7 @@ export const OrderCapture: React.FC = () => {
                 onClick={() => {
                   const allVerified = rateVerifyModal.items.every((i) => i.verified);
                   if (!allVerified) {
-                    alert('Please check and verify all SKU lines before generating the Principle PO.');
+                    setModalFormError('Please check and verify all SKU lines before generating the Principle PO.');
                     return;
                   }
 
@@ -3036,11 +3283,16 @@ export const OrderCapture: React.FC = () => {
                     notes: `Verified by Order Puncher Rate Gate. Submitted to ${rateVerifyModal.company.name}.`,
                   });
 
-                  alert(`Rates & Quantities verified! Principle PO ${poNumber} submitted.\n\nAll ${rateVerifyModal.orders.length} store order(s) updated to CONFIRMED and synced to Dispatch & Invoicing.`);
+                  setPoActionBanner({
+                    type: 'success',
+                    showPoTabLink: true,
+                    text: `Rates & Quantities verified. Principle PO ${poNumber} submitted and ${rateVerifyModal.orders.length} store order(s) updated to CONFIRMED.`,
+                  });
+                  setModalFormError(null);
                   setRateVerifyModal(null);
                   setActiveTab('PRINCIPLE_POS');
                 }}
-                className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl shadow-lg shadow-indigo-900/40 flex items-center gap-2"
+                className={THEME_CLASSES.buttonPrimary}
               >
                 <CheckCircle2 size={15} /> Lock Gate & Submit Principle PO
               </button>
@@ -3051,18 +3303,21 @@ export const OrderCapture: React.FC = () => {
 
       {/* FAST-TRACK CONFIRMATION FROM EXISTING DEPOT STOCK & PARTIAL SPLIT MODAL */}
       {depotStockModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-emerald-500/40 rounded-2xl w-full max-w-3xl p-6 text-slate-200 space-y-4 shadow-2xl my-8">
-            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
+        <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-3xl p-6 space-y-4 my-8`}>
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-border">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-emerald-600/20 text-emerald-400 border border-emerald-500/30">
-                  <Warehouse size={20} />
-                </div>
+                <CompanyLogo
+                  logoUrl={depotStockModal.company.logo_url}
+                  name={depotStockModal.company.name}
+                  code={depotStockModal.company.code}
+                  size="md"
+                />
                 <div>
-                  <h3 className="text-base font-bold text-white">
+                  <h3 className="text-base font-bold text-fg-emphasized">
                     Fast-Track Confirmation from Existing Depot Stock ({depotStockModal.company.code})
                   </h3>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-fg-muted">
                     Live Stock Check deducts un-dispatched CONFIRMED/INVOICED reservations. Confirm full orders directly or split partial stock & route shortages to Principal PO.
                   </p>
                 </div>
@@ -3070,7 +3325,7 @@ export const OrderCapture: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setDepotStockModal(null)}
-                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 <X size={16} />
               </button>
@@ -3085,26 +3340,26 @@ export const OrderCapture: React.FC = () => {
                 return (
                   <div
                     key={ord.id}
-                    className={`p-3.5 rounded-xl border space-y-2.5 bg-slate-950 ${
+                    className={`p-3.5 rounded-xl border space-y-2.5 bg-muted ${
                       ev.status === 'FULL_STOCK'
-                        ? 'border-emerald-500/40'
+                        ? 'border-success-border'
                         : ev.status === 'PARTIAL_STOCK'
-                        ? 'border-amber-500/40'
-                        : 'border-slate-800 opacity-70'
+                        ? 'border-warning-border'
+                        : 'border-border opacity-75'
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono font-bold text-white">{ord.order_number}</span>
-                          <span className="text-slate-400">| {ord.retailer_name_raw}</span>
-                          <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono font-bold text-fg-emphasized">{ord.order_number}</span>
+                          <span className="text-fg-muted">| {ord.retailer_name_raw}</span>
+                          <span className={THEME_CLASSES.badgeNeutral}>
                             {dp?.name || ev.dispatchPointId}
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-400 mt-0.5">
-                          Total Value: <strong className="text-emerald-400">₹{(ord.total_amount || 0).toLocaleString('en-IN')}</strong>
-                          {' • '}Fulfillable: <strong className="text-white">{ev.totalFulfillableQty} / {ev.totalOrderedQty} pcs</strong>
+                        <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums">
+                          Total Value: <strong className="text-success-fg">₹{(ord.total_amount || 0).toLocaleString('en-IN')}</strong>
+                          {' • '}Fulfillable: <strong className="text-fg-emphasized">{ev.totalFulfillableQty} / {ev.totalOrderedQty} pcs</strong>
                         </div>
                       </div>
 
@@ -3114,10 +3369,13 @@ export const OrderCapture: React.FC = () => {
                             type="button"
                             onClick={() => {
                               const res = confirmOrdersFromDepotStock([ord.id], currentUser?.name || 'Order Puncher');
-                              alert(res.message);
+                              setPoActionBanner({
+                                type: res.success ? 'success' : 'error',
+                                text: res.message,
+                              });
                               setDepotStockModal(null);
                             }}
-                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5"
+                            className={THEME_CLASSES.buttonSuccess}
                           >
                             <CheckCircle2 size={13} /> Confirm Full from Depot Stock
                           </button>
@@ -3135,34 +3393,37 @@ export const OrderCapture: React.FC = () => {
                                 allocMap,
                                 currentUser?.name || 'Order Puncher'
                               );
-                              alert(res.message);
+                              setPoActionBanner({
+                                type: res.success ? 'success' : 'error',
+                                text: res.message,
+                              });
                               setDepotStockModal(null);
                             }}
-                            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs flex items-center gap-1.5"
+                            className="px-3 py-1.5 rounded-lg bg-warning-solid hover:bg-warning-emph text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                           >
                             <GitBranch size={13} /> Split Available ({ev.totalFulfillableQty} pcs) & Route Shortage ({ev.totalShortageQty} pcs) to PO
                           </button>
                         )}
                         {ev.status === 'NO_STOCK' && (
-                          <span className="px-2.5 py-1 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[11px] font-semibold">
+                          <span className={THEME_CLASSES.badgeAlert}>
                             No Depot Stock — Use Principal PO
                           </span>
                         )}
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2 border-t border-slate-800/80">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2 border-t border-border">
                       {ev.lines.map((l) => (
                         <div
                           key={l.lineId}
-                          className="p-2 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between text-[11px]"
+                          className="p-2 rounded-lg bg-surface border border-border flex items-center justify-between text-[11px]"
                         >
-                          <span className="text-slate-200 font-medium truncate pr-2">{l.skuName}</span>
-                          <span className="font-mono shrink-0">
-                            <span className="text-emerald-400 font-bold">{l.fulfillableQty}</span>
-                            <span className="text-slate-500"> / {l.orderedQty} pcs</span>
+                          <span className="text-fg font-medium truncate pr-2">{l.skuName}</span>
+                          <span className="font-mono shrink-0 tabular-nums">
+                            <span className="text-success-fg font-bold">{l.fulfillableQty}</span>
+                            <span className="text-fg-subtle"> / {l.orderedQty} pcs</span>
                             {l.shortageQty > 0 && (
-                              <span className="ml-1.5 text-amber-400">(-{l.shortageQty} PO)</span>
+                              <span className="ml-1.5 text-warning-fg">(-{l.shortageQty} PO)</span>
                             )}
                           </span>
                         </div>
@@ -3173,11 +3434,11 @@ export const OrderCapture: React.FC = () => {
               })}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-border">
               <button
                 type="button"
                 onClick={() => setDepotStockModal(null)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 Close
               </button>
@@ -3194,10 +3455,13 @@ export const OrderCapture: React.FC = () => {
                     type="button"
                     onClick={() => {
                       const res = confirmOrdersFromDepotStock(fullIds, currentUser?.name || 'Order Puncher');
-                      alert(res.message);
+                      setPoActionBanner({
+                        type: res.success ? 'success' : 'error',
+                        text: res.message,
+                      });
                       setDepotStockModal(null);
                     }}
-                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl shadow-lg shadow-emerald-900/40 flex items-center gap-2"
+                    className={THEME_CLASSES.buttonSuccess}
                   >
                     <Warehouse size={14} /> Confirm All Full-Stock Orders ({fullIds.length})
                   </button>
@@ -3210,33 +3474,33 @@ export const OrderCapture: React.FC = () => {
 
       {/* DUPLICATE STORE CONTACT NUMBER ALERT MODAL */}
       {duplicateAlertInfo && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border-2 border-rose-500/80 rounded-2xl w-full max-w-md p-6 text-slate-200 space-y-4 shadow-2xl shadow-rose-950/50 animate-in fade-in zoom-in-95 duration-200">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} border-destructive-border max-w-md p-6 space-y-4`}>
             <div className="flex items-start gap-3">
-              <div className="w-11 h-11 rounded-xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0">
+              <div className="w-11 h-11 rounded-xl bg-destructive-subtle border border-destructive-border flex items-center justify-center text-destructive-fg shrink-0">
                 <AlertTriangle size={24} />
               </div>
               <div className="space-y-1">
-                <span className="text-[10px] font-mono uppercase tracking-wider text-rose-400 font-bold bg-rose-500/10 px-2 py-0.5 rounded">
+                <span className={THEME_CLASSES.badgeAlert}>
                   Alert
                 </span>
-                <h3 className="text-base font-bold text-white leading-snug">
+                <h3 className="text-base font-bold text-fg-emphasized leading-snug">
                   Store Onboarding Blocked (Duplicate Contact Number):
                 </h3>
-                <p className="text-xs text-rose-200 font-medium">
+                <p className="text-xs text-destructive-fg font-medium">
                   Each retailer must have a unique 10-digit contact number.
                 </p>
               </div>
             </div>
 
-            <div className="p-3.5 bg-slate-950 border border-rose-900/50 rounded-xl space-y-2 text-xs">
-              <div className="text-[12px] font-semibold text-slate-300">
-                A store with contact number <span className="font-mono text-emerald-400 font-bold">{duplicateAlertInfo.cleanPhone}</span> already exists:
+            <div className="p-3.5 bg-muted border border-destructive-border rounded-xl space-y-2 text-xs">
+              <div className="text-[12px] font-semibold text-fg">
+                A store with contact number <span className="font-mono text-success-fg font-bold tabular-nums">{duplicateAlertInfo.cleanPhone}</span> already exists:
               </div>
-              <div className="space-y-1 text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
-                <div>• Store Name: <strong className="text-white font-semibold">{duplicateAlertInfo.existingStore.name}</strong></div>
-                <div>• Beat Route: <span className="text-slate-300">{duplicateAlertInfo.existingStore.beat_name}</span></div>
-                <div>• Store Code: <span className="font-mono text-slate-300">{duplicateAlertInfo.existingStore.code}</span></div>
+              <div className="space-y-1 text-[11px] text-fg-muted pt-1.5 border-t border-border">
+                <div>• Store Name: <strong className="text-fg-emphasized font-semibold">{duplicateAlertInfo.existingStore.name}</strong></div>
+                <div>• Beat Route: <span className="text-fg">{duplicateAlertInfo.existingStore.beat_name}</span></div>
+                <div>• Store Code: <span className="font-mono text-fg">{duplicateAlertInfo.existingStore.code}</span></div>
               </div>
             </div>
 
@@ -3244,7 +3508,7 @@ export const OrderCapture: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setDuplicateAlertInfo(null)}
-                className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs transition-colors"
+                className={`${THEME_CLASSES.buttonSecondary} justify-center py-2.5`}
               >
                 Change Number
               </button>
@@ -3254,7 +3518,7 @@ export const OrderCapture: React.FC = () => {
                   setDuplicateAlertInfo(null);
                   setIsAddRetailerOpen(false);
                 }}
-                className="py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs transition-colors"
+                className={`${THEME_CLASSES.buttonPrimary} justify-center py-2.5`}
               >
                 Close & View Registry
               </button>

@@ -1,14 +1,11 @@
 import React, { useState } from 'react';
 import { runAllCaRoutingTests, TestResult } from '../../utils/caRoutingTests';
+import { THEME_CLASSES } from '../../theme/tokens';
 import {
   CheckCircle2,
   XCircle,
-  Play,
   RotateCcw,
   ShieldCheck,
-  Check,
-  AlertOctagon,
-  Layers,
   FileCheck,
 } from 'lucide-react';
 
@@ -30,50 +27,53 @@ export const TestRunnerModal: React.FC<{ isOpen: boolean; onClose: () => void }>
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 overflow-y-auto">
-      <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-2xl w-full p-6 text-slate-200 shadow-2xl space-y-4 my-8">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(9,11,14,0.55)] backdrop-blur-sm p-4 overflow-y-auto">
+      <div className="modal-panel rounded-2xl max-w-2xl w-full p-6 text-fg space-y-4 my-8">
         {/* Header */}
-        <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+        <div className="flex items-center justify-between pb-3 border-b border-border">
           <div className="flex items-center gap-2.5">
-            <div className="p-2 bg-purple-600/20 text-purple-400 rounded-xl border border-purple-500/30">
+            <div className="p-2 bg-brand-subtle text-brand-fg rounded-xl border border-brand-border">
               <FileCheck size={20} />
             </div>
             <div>
-              <h3 className="text-base font-bold text-white">CA-BE-DP Verification Test Suite</h3>
-              <p className="text-xs text-slate-400">Positive & Negative Scenario Test Automation</p>
+              <h3 className="text-base font-bold text-fg-emphasized">CA-BE-DP Verification Test Suite</h3>
+              <p className="text-xs text-fg-muted">Positive &amp; Negative Scenario Test Automation</p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={handleRerun}
-              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl flex items-center gap-1 border border-slate-700"
+              className={THEME_CLASSES.buttonSecondary}
             >
               <RotateCcw size={13} /> Re-run Tests
             </button>
             <button
+              type="button"
               onClick={onClose}
-              className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
+              className="p-1 rounded-lg hover:bg-muted text-fg-muted hover:text-fg cursor-pointer"
+              aria-label="Close"
             >
               <XCircle size={20} />
             </button>
           </div>
         </div>
 
-        {/* Test Summary Pill Bar */}
+        {/* Test Summary Bar */}
         {testReport && (
           <div className="grid grid-cols-3 gap-2">
-            <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 text-center">
-              <span className="text-[10px] text-slate-500 block uppercase font-bold">Total Scenarios</span>
-              <span className="text-lg font-bold font-mono text-white">{testReport.results.length}</span>
+            <div className="p-3 bg-muted rounded-xl border border-border text-center">
+              <span className="text-[10px] text-fg-muted block uppercase font-bold">Total Scenarios</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-fg-emphasized">{testReport.results.length}</span>
             </div>
-            <div className="p-3 bg-emerald-950/30 rounded-xl border border-emerald-500/40 text-center">
-              <span className="text-[10px] text-emerald-400 block uppercase font-bold">Passed</span>
-              <span className="text-lg font-bold font-mono text-emerald-400">{testReport.totalPassed}</span>
+            <div className="p-3 bg-success-subtle rounded-xl border border-success-border text-center">
+              <span className="text-[10px] text-success-fg block uppercase font-bold">Passed</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-success-fg">{testReport.totalPassed}</span>
             </div>
-            <div className="p-3 bg-rose-950/30 rounded-xl border border-rose-500/40 text-center">
-              <span className="text-[10px] text-rose-400 block uppercase font-bold">Failed</span>
-              <span className="text-lg font-bold font-mono text-rose-400">{testReport.totalFailed}</span>
+            <div className="p-3 bg-destructive-subtle rounded-xl border border-destructive-border text-center">
+              <span className="text-[10px] text-destructive-fg block uppercase font-bold">Failed</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-destructive-fg">{testReport.totalFailed}</span>
             </div>
           </div>
         )}
@@ -83,47 +83,47 @@ export const TestRunnerModal: React.FC<{ isOpen: boolean; onClose: () => void }>
           {testReport?.results.map((res, idx) => (
             <div
               key={idx}
-              className={`p-3 rounded-2xl border text-xs space-y-1.5 ${
+              className={`p-3 rounded-xl border text-xs space-y-1.5 ${
                 res.passed
-                  ? 'bg-slate-950/80 border-emerald-500/30'
-                  : 'bg-rose-950/40 border-rose-500'
+                  ? 'bg-surface border-success-border'
+                  : 'bg-destructive-subtle border-destructive-border'
               }`}
             >
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-bold">
                   {res.passed ? (
-                    <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
+                    <CheckCircle2 size={16} className="text-success-fg shrink-0" />
                   ) : (
-                    <XCircle size={16} className="text-rose-400 shrink-0" />
+                    <XCircle size={16} className="text-destructive-fg shrink-0" />
                   )}
-                  <span className={res.passed ? 'text-white' : 'text-rose-200'}>{res.scenarioName}</span>
+                  <span className={res.passed ? 'text-fg-emphasized' : 'text-destructive-fg'}>
+                    {res.scenarioName}
+                  </span>
                 </div>
                 <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                    res.type === 'POSITIVE'
-                      ? 'bg-blue-500/20 text-blue-300'
-                      : 'bg-amber-500/20 text-amber-300'
-                  }`}
+                  className={
+                    res.type === 'POSITIVE' ? THEME_CLASSES.badgeInfo : THEME_CLASSES.badgePending
+                  }
                 >
                   {res.type}
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono bg-slate-900/60 p-2 rounded-xl border border-slate-800">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono bg-muted p-2 rounded-lg border border-border">
                 <div>
-                  <span className="text-slate-500 block text-[10px]">Expected:</span>
-                  <span className="text-slate-300">{res.expectedOutcome}</span>
+                  <span className="text-fg-subtle block text-[10px]">Expected:</span>
+                  <span className="text-fg">{res.expectedOutcome}</span>
                 </div>
                 <div>
-                  <span className="text-slate-500 block text-[10px]">Actual Result:</span>
-                  <span className={res.passed ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                  <span className="text-fg-subtle block text-[10px]">Actual Result:</span>
+                  <span className={res.passed ? 'text-success-fg font-bold' : 'text-destructive-fg font-bold'}>
                     {res.actualOutcome}
                   </span>
                 </div>
               </div>
 
               {res.error && (
-                <div className="text-[10px] text-rose-400 bg-rose-950/60 p-2 rounded-lg font-mono">
+                <div className="text-[10px] text-destructive-fg bg-destructive-subtle border border-destructive-border p-2 rounded-lg font-mono">
                   Error: {res.error}
                 </div>
               )}
@@ -132,13 +132,14 @@ export const TestRunnerModal: React.FC<{ isOpen: boolean; onClose: () => void }>
         </div>
 
         {/* Footer */}
-        <div className="flex justify-between items-center pt-3 border-t border-slate-800">
-          <div className="flex items-center gap-1.5 text-xs text-emerald-400">
+        <div className="flex justify-between items-center pt-3 border-t border-border">
+          <div className="flex items-center gap-1.5 text-xs text-success-fg font-medium">
             <ShieldCheck size={16} /> All test cases verified against specification.
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold"
+            className={THEME_CLASSES.buttonSecondary}
           >
             Close
           </button>

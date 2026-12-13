@@ -33,14 +33,37 @@ import {
   findDbOrderById,
   upsertDbOrder,
   updateDbOrder,
+  transitionDbOrderForward,
   verifyAndApproveDbOrder,
   upsertDbDispatchPoint,
   updateDbDispatchPoint,
   deleteDbDispatchPoint,
-  getLivePartyCreditProfileFromDb
+  getLivePartyCreditProfileFromDb,
+  getLiveSalesRepProfileFromDb,
+  verifySalesRepRemittanceInDb,
+  getDbCreditNoteRequests,
+  createCreditNoteRequestInDb,
+  approveCreditNoteRequestInDb,
+  rejectCreditNoteRequestInDb,
+  verifyB2BPaymentInDb,
+  createB2BPaymentInDb,
+  getDbStockCorrectionRequests,
+  createStockCorrectionRequestInDb,
+  approveStockCorrectionRequestInDb,
+  rejectStockCorrectionRequestInDb,
+  getDbCfsMarginLedger,
+  accrueCfsMarginForInvoiceInDb,
+  getDbMarginPayoutRequests,
+  createMarginPayoutRequestInDb,
+  approveMarginPayoutRequestInDb,
+  rejectMarginPayoutRequestInDb,
+  disburseMarginPayoutRequestInDb
 } from "./server/dbService.js";
 import { splitOrderByDispatchPoint } from "./src/utils/dispatchRouting.js";
 import { isMobileOnlyRole, getWebPortalBlockedMessage, getPlatformForRole } from "./src/utils/authClient.js";
+import { isCreditTrackedUserRole, normalizeUserCreditGate, canApproveCreditNoteDiscount } from "./src/utils/creditLedger.js";
+import { normalizeCfsPayoutCycle } from "./src/utils/cfsMarginLedger.js";
+import { reconcileOrderAttribution, resolveOrderPrePoEditable } from "./src/utils/caRoutingLogic.js";
 
 async function startServer() {
   const app = express();
@@ -110,6 +133,9 @@ async function startServer() {
         tenants: db.tenants.length,
         companies: db.companies.length,
         dispatch_points: db.dispatchPoints.length,
+        inward_receipts: db.inwardReceipts.length,
+        dispatch_allocations: db.dispatchAllocations.length,
+        stock_transfers: db.stockTransfers.length,
         skus: db.skus.length,
         retailers: db.retailers.length,
         orders: db.orders.length,
@@ -133,32 +159,57 @@ async function startServer() {
 
   // GET /api/users - List users from DB
   app.get("/api/users", (_req, res) => {
-    const users = getDbUsers().map((u) => ({
-      id: u.id,
-      firestore_doc_id: u.firestore_doc_id,
-      tenant_id: u.tenant_id,
-      name: u.name,
-      email: u.email,
-      mobile_number: u.mobile_number,
-      role: u.role,
-      company_scope: Array.isArray(u.company_scope) ? u.company_scope : [],
-      dispatch_point_id: u.dispatch_point_id,
-      billing_executive_id: u.billing_executive_id,
-      beat_id: u.beat_id,
-      beat_name: u.beat_name,
-      platform: u.platform,
-      is_active: u.is_active,
-      credit_limit: u.credit_limit,
-      current_outstanding: u.current_outstanding,
-      credit_gate_enabled: u.credit_gate_enabled !== false,
-      distributor_id: u.distributor_id ?? null
-    }));
+    const users = getDbUsers().map((u) => {
+      const creditTracked = isCreditTrackedUserRole(u.role);
+      return {
+        id: u.id,
+        user_code: u.user_code || '',
+        firestore_doc_id: u.firestore_doc_id,
+        tenant_id: u.tenant_id,
+        name: u.name,
+        email: u.email,
+        mobile_number: u.mobile_number,
+        role: u.role,
+        company_scope: Array.isArray(u.company_scope) ? u.company_scope : [],
+        dispatch_point_id: u.dispatch_point_id,
+        billing_executive_id: u.billing_executive_id,
+        beat_id: u.beat_id,
+        beat_name: u.beat_name,
+        platform: u.platform,
+        is_active: u.is_active,
+        credit_limit: creditTracked ? u.credit_limit : undefined,
+        current_outstanding: creditTracked ? u.current_outstanding : undefined,
+        credit_gate_enabled: normalizeUserCreditGate(u.role, u.credit_gate_enabled),
+        distributor_id: u.distributor_id ?? null,
+        monthly_sales_target: u.monthly_sales_target,
+        target_month: u.target_month ?? null,
+        pending_remittance: u.role === "SALES_EXECUTIVE" ? (u.pending_remittance ?? 0) : undefined
+      };
+    });
     res.json({ success: true, users });
   });
 
   // POST /api/users - Create new user in DB
   app.post("/api/users", (req, res) => {
-    const { id, name, email, mobile_number, role, tenant_id, password, dispatch_point_id, beat_id, billing_executive_id, company_scope } = req.body;
+    const {
+      id,
+      user_code,
+      name,
+      email,
+      mobile_number,
+      role,
+      tenant_id,
+      password,
+      dispatch_point_id,
+      beat_id,
+      billing_executive_id,
+      company_scope,
+      monthly_sales_target,
+      target_month,
+      cfs_margin_rate_percent,
+      cfs_company_margin_rates,
+      cfs_payout_cycle,
+    } = req.body;
     if (!name || !mobile_number || !role) {
       return res.status(400).json({
         success: false,
@@ -168,6 +219,7 @@ async function startServer() {
 
     const result = addDbUser({
       id: id || undefined,
+      user_code: typeof user_code === "string" ? user_code.trim() : undefined,
       name,
       email: email || "",
       mobile_number,
@@ -177,19 +229,34 @@ async function startServer() {
       dispatch_point_id: dispatch_point_id || null,
       beat_id: beat_id || null,
       billing_executive_id: billing_executive_id || null,
-      company_scope: Array.isArray(company_scope) ? company_scope : []
+      company_scope: Array.isArray(company_scope) ? company_scope : [],
+      monthly_sales_target:
+        monthly_sales_target !== undefined && monthly_sales_target !== null
+          ? Number(monthly_sales_target)
+          : undefined,
+      target_month: target_month || null,
+      cfs_margin_rate_percent:
+        cfs_margin_rate_percent !== undefined && cfs_margin_rate_percent !== null
+          ? Number(cfs_margin_rate_percent)
+          : undefined,
+      cfs_company_margin_rates:
+        cfs_company_margin_rates && typeof cfs_company_margin_rates === "object"
+          ? cfs_company_margin_rates
+          : undefined,
+      cfs_payout_cycle: typeof cfs_payout_cycle === "string" ? normalizeCfsPayoutCycle(cfs_payout_cycle) : undefined,
     });
 
     if (!result.success || !result.user) {
       return res.status(400).json({ success: false, error: result.error || "Failed to create user." });
     }
 
-    console.log(`[DATABASE] Added new user into DB: ${result.user.name} (${result.user.mobile_number}) as ${result.user.role} with BE: ${result.user.billing_executive_id || 'none'}`);
+    console.log(`[DATABASE] Added new user into DB: ${result.user.name} (${result.user.user_code || result.user.mobile_number}) as ${result.user.role} with BE: ${result.user.billing_executive_id || 'none'}`);
     res.status(201).json({
       success: true,
       message: `User ${result.user.name} successfully registered in database.`,
       user: {
         id: result.user.id,
+        user_code: result.user.user_code,
         firestore_doc_id: result.user.firestore_doc_id,
         tenant_id: result.user.tenant_id,
         name: result.user.name,
@@ -199,6 +266,12 @@ async function startServer() {
         company_scope: result.user.company_scope,
         dispatch_point_id: result.user.dispatch_point_id,
         billing_executive_id: result.user.billing_executive_id,
+        monthly_sales_target: result.user.monthly_sales_target,
+        target_month: result.user.target_month ?? null,
+        pending_remittance: result.user.pending_remittance,
+        cfs_margin_rate_percent: result.user.cfs_margin_rate_percent,
+        cfs_company_margin_rates: result.user.cfs_company_margin_rates,
+        cfs_payout_cycle: result.user.cfs_payout_cycle,
         platform: result.user.platform
       }
     });
@@ -303,8 +376,13 @@ async function startServer() {
       return res.status(400).json({ success: false, error: "Valid order object with id is required." });
     }
     const db = getDatabase();
-    const splitOrders = splitOrderByDispatchPoint(
+    const reconciledOrder = reconcileOrderAttribution(
       order,
+      db.users || [],
+      db.distributors || []
+    );
+    const splitOrders = splitOrderByDispatchPoint(
+      reconciledOrder,
       db.companies || [],
       db.skus || [],
       db.dispatchPoints || []
@@ -318,10 +396,29 @@ async function startServer() {
     });
   });
 
-  // PATCH /api/orders/:id/verify - BE Order Verification with mandatory order_invoicing_type
-  app.patch("/api/orders/:id/verify", (req, res) => {
+  // PATCH /api/orders/:id/verify - BE Order Verification with mandatory order_invoicing_type & Pre-PO lock
+  app.patch("/api/orders/:id/verify", async (req, res) => {
     const orderId = req.params.id;
-    const { order_invoicing_type, approverUserId, approvalReason, amendedLines } = req.body;
+    const { order_invoicing_type, approverUserId, approvalReason, amendedLines } = req.body || {};
+
+    const authHeader = req.headers.authorization;
+    let resolvedApproverId = approverUserId;
+    if (authHeader && authHeader.startsWith("Bearer ")) {
+      const token = authHeader.substring(7).trim();
+      const session = getSession(token);
+      if (session) {
+        const actor = await findDbUserByIdLive(session.userId);
+        if (actor) {
+          resolvedApproverId = actor.id;
+          if (actor.role !== "BILLING" && actor.role !== "ADMIN" && actor.role !== "SUB_ADMIN") {
+            return res.status(403).json({
+              success: false,
+              error: `Access Denied: Role ${actor.role} cannot perform Stage 2 Billing Executive order verification.`,
+            });
+          }
+        }
+      }
+    }
 
     // Business Requirement: BE must mark type of the order ("Unregistered Cash" or "Registered GST") before approving
     if (!order_invoicing_type || (order_invoicing_type !== "UNREGISTERED_CASH" && order_invoicing_type !== "REGISTERED_GST")) {
@@ -333,13 +430,13 @@ async function startServer() {
 
     const result = verifyAndApproveDbOrder(orderId, {
       order_invoicing_type,
-      approverUserId,
+      approverUserId: resolvedApproverId,
       approvalReason,
       amendedLines
     });
 
     if (!result.success || !result.order) {
-      return res.status(400).json({ success: false, error: result.error || "Failed to verify order." });
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error || "Failed to verify order." });
     }
 
     console.log(`[ORDER VERIFICATION AUDIT] Order #${result.order.order_number} verified by BE (${result.order.verified_by_user_id}) as ${result.order.order_invoicing_type}`);
@@ -351,15 +448,55 @@ async function startServer() {
     });
   });
 
-  // PATCH /api/orders/:id - General update for an order
-  app.patch("/api/orders/:id", (req, res) => {
+  // PATCH /api/orders/:id - General update for an order (with strict Stage 2/3 role locks)
+  app.patch("/api/orders/:id", async (req, res) => {
     const orderId = req.params.id;
-    const updates = req.body;
-    const updated = updateDbOrder(orderId, updates);
-    if (!updated) {
+    const updates = req.body || {};
+    const existing = findDbOrderById(orderId);
+    if (!existing) {
       return res.status(404).json({ success: false, error: "Order not found." });
     }
-    res.json({ success: true, order: updated });
+
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith("Bearer ")) {
+      const token = authHeader.substring(7).trim();
+      const session = getSession(token);
+      if (session) {
+        const actor = await findDbUserByIdLive(session.userId);
+        const touchesLineStructure =
+          updates.lines !== undefined ||
+          updates.items !== undefined ||
+          updates.total_amount !== undefined ||
+          updates.unit_price !== undefined;
+
+        if (actor?.role === "BILLING" && touchesLineStructure && !resolveOrderPrePoEditable(existing.status)) {
+          return res.status(403).json({
+            success: false,
+            error: `Billing Executive cannot modify SKU lines, quantities, or totals on Order #${existing.order_number} once it is in ${existing.status}.`,
+          });
+        }
+        if (actor?.role === "ORDER_PUNCHER" && touchesLineStructure) {
+          return res.status(403).json({
+            success: false,
+            error: "Order Puncher is strictly PO-Only and cannot modify SKU line items, quantities, or rates.",
+          });
+        }
+      }
+    }
+
+    const transitionResult = await transitionDbOrderForward(orderId, updates);
+    if (transitionResult.conflict) {
+      return res.status(409).json({
+        success: false,
+        conflict: true,
+        liveOrder: transitionResult.liveOrder,
+        error: transitionResult.error || 'Order has already moved past this stage.',
+      });
+    }
+    if (!transitionResult.success || !transitionResult.order) {
+      return res.status(404).json({ success: false, error: transitionResult.error || "Order not found." });
+    }
+    res.json({ success: true, order: transitionResult.order });
   });
 
   // ---------------------------------------------------------------------------
@@ -452,10 +589,14 @@ async function startServer() {
     // Establish secure session with user role attached
     const session = createSession(user);
 
-    // Safe user object (omit password_hash and salt)
-    const liveCredit = await getLivePartyCreditProfileFromDb(user.id).catch(() => null);
+    // Safe user object (omit password_hash and salt; strictly disable credit for non-credit roles like SALES_EXECUTIVE)
+    const creditTracked = isCreditTrackedUserRole(user.role) && user.credit_gate_enabled !== false;
+    const liveCredit = creditTracked
+      ? await getLivePartyCreditProfileFromDb(user.id).catch(() => null)
+      : null;
     const safeUser = {
       id: user.id,
+      user_code: user.user_code || '',
       tenant_id: user.tenant_id,
       name: user.name,
       email: user.email,
@@ -465,13 +606,16 @@ async function startServer() {
       dispatch_point_id: user.dispatch_point_id,
       billing_executive_id: user.billing_executive_id,
       platform: getPlatformForRole(user.role),
-      credit_limit: liveCredit?.credit_limit ?? user.credit_limit,
-      current_outstanding: liveCredit?.current_outstanding ?? user.current_outstanding,
-      utilized_credit: liveCredit?.utilized_credit ?? user.utilized_credit,
-      available_credit: liveCredit?.available_credit,
-      remaining_credit: liveCredit?.remaining_credit,
-      fund_shortage: liveCredit?.fund_shortage ?? 0,
-      credit_gate_enabled: user.credit_gate_enabled !== false,
+      credit_limit: creditTracked ? (liveCredit?.credit_limit ?? user.credit_limit) : undefined,
+      current_outstanding: creditTracked ? (liveCredit?.current_outstanding ?? user.current_outstanding) : undefined,
+      utilized_credit: creditTracked ? (liveCredit?.utilized_credit ?? user.utilized_credit) : undefined,
+      available_credit: creditTracked ? liveCredit?.available_credit : undefined,
+      remaining_credit: creditTracked ? liveCredit?.remaining_credit : undefined,
+      fund_shortage: creditTracked ? (liveCredit?.fund_shortage ?? 0) : undefined,
+      credit_gate_enabled: normalizeUserCreditGate(user.role, user.credit_gate_enabled),
+      monthly_sales_target: user.monthly_sales_target,
+      target_month: user.target_month ?? null,
+      pending_remittance: user.role === "SALES_EXECUTIVE" ? (user.pending_remittance ?? 0) : undefined,
     };
 
     console.log(`[AUTH AUDIT] Successful DB login: ${user.name} (${user.role}) via mobile +91-${sanitizedMobile}`);
@@ -581,6 +725,7 @@ async function startServer() {
       new_password: newPasswordToSet,
       user: {
         id: targetUser.id,
+        user_code: targetUser.user_code || '',
         name: targetUser.name,
         mobile_number: targetUser.mobile_number,
         role: targetUser.role
@@ -664,12 +809,14 @@ async function startServer() {
 
     console.log(`[AUTH AUDIT] Signed session synchronized for ${authoritative.name} (${authoritative.role}) - ID: ${authoritative.id}`);
 
+    const syncCreditTracked = isCreditTrackedUserRole(authoritative.role) && authoritative.credit_gate_enabled !== false;
     return res.json({
       success: true,
       token: session.token,
       expires_at: new Date(session.expires_at).toISOString(),
       user: {
         id: authoritative.id,
+        user_code: authoritative.user_code || '',
         tenant_id: authoritative.tenant_id,
         name: authoritative.name,
         email: authoritative.email,
@@ -679,9 +826,12 @@ async function startServer() {
         dispatch_point_id: authoritative.dispatch_point_id,
         billing_executive_id: (authoritative as any).billing_executive_id,
         platform: getPlatformForRole(authoritative.role),
-        credit_limit: authoritative.credit_limit,
-        current_outstanding: authoritative.current_outstanding,
-        credit_gate_enabled: authoritative.credit_gate_enabled !== false
+        credit_limit: syncCreditTracked ? authoritative.credit_limit : undefined,
+        current_outstanding: syncCreditTracked ? authoritative.current_outstanding : undefined,
+        credit_gate_enabled: normalizeUserCreditGate(authoritative.role, authoritative.credit_gate_enabled),
+        monthly_sales_target: authoritative.monthly_sales_target,
+        target_month: authoritative.target_month ?? null,
+        pending_remittance: authoritative.role === "SALES_EXECUTIVE" ? (authoritative.pending_remittance ?? 0) : undefined,
       }
     });
   });
@@ -714,12 +864,16 @@ async function startServer() {
       });
     }
 
-    const liveCredit = await getLivePartyCreditProfileFromDb(user.id).catch(() => null);
+    const meCreditTracked = isCreditTrackedUserRole(user.role) && user.credit_gate_enabled !== false;
+    const liveCredit = meCreditTracked
+      ? await getLivePartyCreditProfileFromDb(user.id).catch(() => null)
+      : null;
 
     return res.json({
       success: true,
       user: {
         id: user.id,
+        user_code: user.user_code || '',
         tenant_id: user.tenant_id,
         name: user.name,
         email: user.email,
@@ -729,13 +883,18 @@ async function startServer() {
         dispatch_point_id: user.dispatch_point_id,
         billing_executive_id: (user as any).billing_executive_id,
         platform: getPlatformForRole(user.role),
-        credit_limit: liveCredit?.credit_limit ?? user.credit_limit,
-        current_outstanding: liveCredit?.current_outstanding ?? user.current_outstanding,
-        utilized_credit: liveCredit?.utilized_credit ?? liveCredit?.current_outstanding ?? user.current_outstanding,
-        available_credit: liveCredit?.available_credit,
-        remaining_credit: liveCredit?.remaining_credit ?? liveCredit?.available_credit,
-        fund_shortage: liveCredit?.fund_shortage ?? liveCredit?.over_limit_amount ?? 0,
-        credit_gate_enabled: user.credit_gate_enabled !== false
+        credit_limit: meCreditTracked ? (liveCredit?.credit_limit ?? user.credit_limit) : undefined,
+        current_outstanding: meCreditTracked ? (liveCredit?.current_outstanding ?? user.current_outstanding) : undefined,
+        utilized_credit: meCreditTracked
+          ? (liveCredit?.utilized_credit ?? liveCredit?.current_outstanding ?? user.current_outstanding)
+          : undefined,
+        available_credit: meCreditTracked ? liveCredit?.available_credit : undefined,
+        remaining_credit: meCreditTracked ? (liveCredit?.remaining_credit ?? liveCredit?.available_credit) : undefined,
+        fund_shortage: meCreditTracked ? (liveCredit?.fund_shortage ?? liveCredit?.over_limit_amount ?? 0) : undefined,
+        credit_gate_enabled: normalizeUserCreditGate(user.role, user.credit_gate_enabled),
+        monthly_sales_target: user.monthly_sales_target,
+        target_month: user.target_month ?? null,
+        pending_remittance: user.role === "SALES_EXECUTIVE" ? (user.pending_remittance ?? 0) : undefined,
       }
     });
   });
@@ -747,12 +906,550 @@ async function startServer() {
       return res.status(400).json({ success: false, error: "User ID is required." });
     }
 
+    const user = await findDbUserByIdLive(userId);
+    if (!user) {
+      return res.status(404).json({ success: false, error: "Party profile not found." });
+    }
+
+    if (!isCreditTrackedUserRole(user.role) || user.credit_gate_enabled === false) {
+      return res.json({
+        success: true,
+        credit_enabled: false,
+        profile: null,
+        message: `Credit limit and ledger tracking are disabled for role ${user.role}.`
+      });
+    }
+
     const profile = await getLivePartyCreditProfileFromDb(userId);
     if (!profile) {
       return res.status(404).json({ success: false, error: "Party profile not found." });
     }
 
-    return res.json({ success: true, profile });
+    return res.json({ success: true, credit_enabled: true, profile });
+  });
+
+  // GET /api/mobile/sales-rep-profile/:userId - Live Today's Sales, Target vs Sales, Ready-for-Pickup & Pending Remittance
+  app.get("/api/mobile/sales-rep-profile/:userId", async (req, res) => {
+    const userId = req.params.userId;
+    if (!userId) {
+      return res.status(400).json({ success: false, error: "User ID is required." });
+    }
+
+    const profileData = await getLiveSalesRepProfileFromDb(userId);
+    if (!profileData) {
+      return res.status(404).json({ success: false, error: "Sales Rep profile not found." });
+    }
+
+    if (profileData.user.role !== "SALES_EXECUTIVE") {
+      return res.status(400).json({
+        success: false,
+        error: `Sales Rep workflow metrics only apply to SALES_EXECUTIVE accounts (found ${profileData.user.role}).`,
+      });
+    }
+
+    return res.json({
+      success: true,
+      credit_enabled: false,
+      metrics: profileData.metrics,
+      remittance_ledger: profileData.remittanceLedger,
+      remittance_payments: profileData.remittancePayments,
+      pickup_notifications: profileData.pickupNotifications,
+    });
+  });
+
+  // POST /api/remittances/:paymentId/verify - RBAC guarded remittance verification/flagging (Accountant, Admin, Sub-Admin)
+  app.post("/api/remittances/:paymentId/verify", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid. Please re-login." });
+    }
+
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+
+    const rawAction = String(req.body?.action || "").toUpperCase();
+    const mappedActionStatus =
+      rawAction === "VERIFY"
+        ? "VERIFIED"
+        : rawAction === "FLAG"
+          ? "FLAGGED"
+          : rawAction === "UNFLAG"
+            ? "PENDING"
+            : "";
+    const status = String(req.body?.status || mappedActionStatus || "").toUpperCase();
+    if (status !== "VERIFIED" && status !== "FLAGGED" && status !== "REJECTED" && status !== "PENDING") {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid remittance verification status. Must be VERIFIED, FLAGGED, REJECTED, or PENDING.",
+      });
+    }
+
+    const result = await verifySalesRepRemittanceInDb({
+      paymentId: req.params.paymentId,
+      status: status as "VERIFIED" | "FLAGGED" | "REJECTED" | "PENDING",
+      actorUser,
+      flagReason: typeof req.body?.flag_reason === "string" ? req.body.flag_reason : undefined,
+    });
+
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+
+    return res.json(result);
+  });
+
+  // GET /api/credit-note-requests - Fetch Discount & Credit Note approval queue (ADMIN / SUB_ADMIN / BILLING read)
+  app.get("/api/credit-note-requests", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    if (!canApproveCreditNoteDiscount(actorUser.role) && actorUser.role !== "BILLING" && actorUser.role !== "ACCOUNTANT") {
+      return res.status(403).json({ success: false, error: "Access Denied: Insufficient permissions." });
+    }
+    const tenantId = typeof req.query?.tenant_id === "string" ? req.query.tenant_id : actorUser.tenant_id;
+    const requests = await getDbCreditNoteRequests(tenantId);
+    return res.json({ success: true, requests });
+  });
+
+  // POST /api/credit-note-requests - Persist Credit Note / Discount request with server-enforced maker-checker RBAC
+  app.post("/api/credit-note-requests", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    const requestPayload = req.body?.request || req.body;
+    const invoicePayload = req.body?.invoice || null;
+    if (!requestPayload || typeof requestPayload !== "object") {
+      return res.status(400).json({ success: false, error: "Request payload missing." });
+    }
+    const result = await createCreditNoteRequestInDb({
+      request: requestPayload,
+      invoice: invoicePayload,
+      actorUser,
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // POST /api/credit-note-requests/:requestId/approve - Strict ADMIN / SUB_ADMIN approval
+  app.post("/api/credit-note-requests/:requestId/approve", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    const result = await approveCreditNoteRequestInDb({
+      requestId: req.params.requestId,
+      actorUser,
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // POST /api/credit-note-requests/:requestId/reject - Strict ADMIN / SUB_ADMIN rejection
+  app.post("/api/credit-note-requests/:requestId/reject", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    const result = await rejectCreditNoteRequestInDb({
+      requestId: req.params.requestId,
+      actorUser,
+      rejectionReason: typeof req.body?.rejection_reason === "string" ? req.body.rejection_reason : "",
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // POST /api/payments - Persist newly created B2B payment & canonical party_ledger entry (if VERIFIED)
+  app.post("/api/payments", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    const paymentPayload = req.body?.payment || req.body;
+    if (!paymentPayload || typeof paymentPayload !== "object") {
+      return res.status(400).json({ success: false, error: "Payment payload missing." });
+    }
+    const result = await createB2BPaymentInDb({ payment: paymentPayload, actorUser });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // POST /api/payments/:paymentId/verify - Tamper-proof B2B payment verification & short-receipt Admin gate
+  app.post("/api/payments/:paymentId/verify", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+
+    const rawAction = String(req.body?.action || "VERIFY").toUpperCase();
+    const action = rawAction === "REJECT_SHORT_RECEIPT" ? "REJECT_SHORT_RECEIPT" : "VERIFY";
+    const result = await verifyB2BPaymentInDb({
+      paymentId: req.params.paymentId,
+      actorUser,
+      action,
+      verifiedAmount: req.body?.verified_amount !== undefined ? Number(req.body.verified_amount) : undefined,
+      mismatchReason: typeof req.body?.mismatch_reason === "string" ? req.body.mismatch_reason : null,
+      verificationNote: typeof req.body?.verification_note === "string" ? req.body.verification_note : null,
+      rejectionReason: typeof req.body?.rejection_reason === "string" ? req.body.rejection_reason : null,
+      allocations: Array.isArray(req.body?.allocations) ? req.body.allocations : undefined,
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // GET /api/stock-correction-requests - Fetch Dispatcher Typo Correction approval queue
+  app.get("/api/stock-correction-requests", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    const allowedRoles = new Set(["ADMIN", "SUB_ADMIN", "DISPATCHER", "BILLING", "ORDER_PUNCHER"]);
+    if (!allowedRoles.has(actorUser.role)) {
+      return res.status(403).json({ success: false, error: "Access Denied: Insufficient permissions." });
+    }
+    const tenantId = typeof req.query?.tenant_id === "string" ? req.query.tenant_id : actorUser.tenant_id;
+    const requests = await getDbStockCorrectionRequests(tenantId);
+    return res.json({ success: true, requests });
+  });
+
+  // POST /api/stock-correction-requests - Submit Dispatcher Typo Correction request
+  app.post("/api/stock-correction-requests", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    if (actorUser.role !== "DISPATCHER" && !canApproveCreditNoteDiscount(actorUser.role)) {
+      return res.status(403).json({
+        success: false,
+        error: "Access Denied: Only Dispatcher, Admin, or Sub-Admin may submit stock typo correction requests.",
+      });
+    }
+    const requestPayload = req.body?.request || req.body;
+    if (!requestPayload || typeof requestPayload !== "object") {
+      return res.status(400).json({ success: false, error: "Correction request payload missing." });
+    }
+    const result = await createStockCorrectionRequestInDb({
+      request: requestPayload,
+      actorUser,
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // POST /api/stock-correction-requests/:requestId/approve - Strict ADMIN / SUB_ADMIN atomic cascade approval
+  app.post("/api/stock-correction-requests/:requestId/approve", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    const result = await approveStockCorrectionRequestInDb({
+      requestId: req.params.requestId,
+      actorUser,
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // POST /api/stock-correction-requests/:requestId/reject - Strict ADMIN / SUB_ADMIN rejection
+  app.post("/api/stock-correction-requests/:requestId/reject", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    const result = await rejectStockCorrectionRequestInDb({
+      requestId: req.params.requestId,
+      actorUser,
+      rejectionReason: typeof req.body?.rejection_reason === "string" ? req.body.rejection_reason : "",
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // ---------------------------------------------------------------------------
+  // CFS (COMMISSION_AGENT) MARGIN LEDGER & MAKER-CHECKER PAYOUT APIs
+  // ---------------------------------------------------------------------------
+
+  app.get("/api/cfs-margin-ledger", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const session = getSession(authHeader.substring(7).trim());
+    if (!session) return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) return res.status(401).json({ success: false, error: "User session no longer exists." });
+
+    const allowedRoles = new Set(["ADMIN", "SUB_ADMIN", "ACCOUNTANT", "COMMISSION_AGENT"]);
+    if (!allowedRoles.has(actorUser.role)) {
+      return res.status(403).json({ success: false, error: "Access Denied: Insufficient permissions." });
+    }
+    const cfsUserId =
+      actorUser.role === "COMMISSION_AGENT"
+        ? actorUser.id
+        : typeof req.query?.cfs_user_id === "string"
+          ? req.query.cfs_user_id
+          : undefined;
+    const entries = await getDbCfsMarginLedger(actorUser.tenant_id, cfsUserId);
+    return res.json({ success: true, entries });
+  });
+
+  app.post("/api/cfs-margin-ledger/accrue", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const session = getSession(authHeader.substring(7).trim());
+    if (!session) return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) return res.status(401).json({ success: false, error: "User session no longer exists." });
+
+    const allowedRoles = new Set(["ADMIN", "SUB_ADMIN", "BILLING", "ACCOUNTANT"]);
+    if (!allowedRoles.has(actorUser.role)) {
+      return res.status(403).json({ success: false, error: "Access Denied: Only Billing/Admin/Accountant can accrue invoice margins." });
+    }
+    const invoicePayload = req.body?.invoice;
+    if (!invoicePayload || typeof invoicePayload !== "object") {
+      return res.status(400).json({ success: false, error: "Invoice payload is required." });
+    }
+    const result = await accrueCfsMarginForInvoiceInDb({ invoice: invoicePayload, actorUser });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  app.get("/api/margin-payout-requests", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const session = getSession(authHeader.substring(7).trim());
+    if (!session) return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) return res.status(401).json({ success: false, error: "User session no longer exists." });
+
+    const allowedRoles = new Set(["ADMIN", "SUB_ADMIN", "ACCOUNTANT", "COMMISSION_AGENT"]);
+    if (!allowedRoles.has(actorUser.role)) {
+      return res.status(403).json({ success: false, error: "Access Denied: Insufficient permissions." });
+    }
+    const cfsUserId =
+      actorUser.role === "COMMISSION_AGENT"
+        ? actorUser.id
+        : typeof req.query?.cfs_user_id === "string"
+          ? req.query.cfs_user_id
+          : undefined;
+    const requests = await getDbMarginPayoutRequests(actorUser.tenant_id, cfsUserId);
+    return res.json({ success: true, requests });
+  });
+
+  app.post("/api/margin-payout-requests", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const session = getSession(authHeader.substring(7).trim());
+    if (!session) return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) return res.status(401).json({ success: false, error: "User session no longer exists." });
+
+    const cfsUserId = typeof req.body?.cfs_user_id === "string" ? req.body.cfs_user_id : req.body?.request?.cfs_user_id;
+    const ledgerEntryIds = Array.isArray(req.body?.ledger_entry_ids)
+      ? req.body.ledger_entry_ids
+      : Array.isArray(req.body?.request?.ledger_entry_ids)
+        ? req.body.request.ledger_entry_ids
+        : [];
+    const result = await createMarginPayoutRequestInDb({
+      cfsUserId: cfsUserId || "",
+      ledgerEntryIds,
+      notes: typeof req.body?.notes === "string" ? req.body.notes : null,
+      requestPayload: req.body?.request,
+      actorUser,
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.status(201).json(result);
+  });
+
+  app.post("/api/margin-payout-requests/:requestId/approve", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const session = getSession(authHeader.substring(7).trim());
+    if (!session) return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) return res.status(401).json({ success: false, error: "User session no longer exists." });
+
+    const result = await approveMarginPayoutRequestInDb({
+      requestId: req.params.requestId,
+      actorUser,
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  app.post("/api/margin-payout-requests/:requestId/reject", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const session = getSession(authHeader.substring(7).trim());
+    if (!session) return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) return res.status(401).json({ success: false, error: "User session no longer exists." });
+
+    const result = await rejectMarginPayoutRequestInDb({
+      requestId: req.params.requestId,
+      actorUser,
+      rejectionReason: typeof req.body?.rejection_reason === "string" ? req.body.rejection_reason : "",
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
+  });
+
+  app.post("/api/margin-payout-requests/:requestId/disburse", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const session = getSession(authHeader.substring(7).trim());
+    if (!session) return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) return res.status(401).json({ success: false, error: "User session no longer exists." });
+
+    const result = await disburseMarginPayoutRequestInDb({
+      requestId: req.params.requestId,
+      actorUser,
+      payoutMode: typeof req.body?.payout_mode === "string" ? req.body.payout_mode : "NEFT_RTGS",
+      utrNumber: typeof req.body?.utr_number === "string" ? req.body.utr_number : "",
+      payoutDate: typeof req.body?.payout_date === "string" ? req.body.payout_date : new Date().toISOString().split("T")[0],
+      notes: typeof req.body?.notes === "string" ? req.body.notes : null,
+    });
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+    }
+    return res.json(result);
   });
 
   // 6. POST /api/auth/logout

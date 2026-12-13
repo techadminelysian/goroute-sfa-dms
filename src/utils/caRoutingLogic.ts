@@ -1,4 +1,4 @@
-import { Beat, Order, Retailer, User, WorkflowNotification, DistributorInstitution, SKU } from '../types';
+import { Beat, Order, OrderLine, Retailer, User, WorkflowNotification, DistributorInstitution, SKU } from '../types';
 
 /**
  * Result structure returned by credit limit validation calculation
@@ -47,6 +47,151 @@ export function calculateCreditExposure(
   };
 }
 
+export type ResolvedOrderSourceRole =
+  | 'COMMISSION_AGENT'
+  | 'SALES_EXECUTIVE'
+  | 'DISTRIBUTOR'
+  | 'BE_DIRECT';
+
+const VALID_ORDER_SOURCE_ROLES = new Set<string>([
+  'COMMISSION_AGENT',
+  'SALES_EXECUTIVE',
+  'DISTRIBUTOR',
+  'BE_DIRECT',
+]);
+
+/**
+ * Derives the authoritative order source role from the `users` collection first
+ * (via created_by_user_id / user_id / commission_agent_id), falling back to
+ * explicit `order_source_role`, legacy mobile `order_type`, `channel`, and
+ * `distributors` records. Prevents mis-tagging Sales Executive orders as CFS (CA).
+ */
+export function resolveEffectiveOrderSourceRole(
+  order: Partial<Order> & { order_type?: string; user_id?: string },
+  users: User[] = [],
+  distributors: DistributorInstitution[] = []
+): ResolvedOrderSourceRole {
+  const rawOrder = order as Partial<Order> & { order_type?: string; user_id?: string };
+  const primaryCreatorId = rawOrder.created_by_user_id || rawOrder.user_id || '';
+  const primaryUser = primaryCreatorId
+    ? users.find((u) => u.id === primaryCreatorId || u.firestore_doc_id === primaryCreatorId)
+    : undefined;
+
+  if (primaryUser) {
+    if (primaryUser.role === 'SALES_EXECUTIVE') return 'SALES_EXECUTIVE';
+    if (primaryUser.role === 'DISTRIBUTOR') return 'DISTRIBUTOR';
+    if (primaryUser.role === 'COMMISSION_AGENT') return 'COMMISSION_AGENT';
+  }
+
+  const explicitRole = String(rawOrder.order_source_role || '').trim().toUpperCase();
+  if (VALID_ORDER_SOURCE_ROLES.has(explicitRole)) {
+    return explicitRole as ResolvedOrderSourceRole;
+  }
+
+  const mobileOrderType = String(rawOrder.order_type || '').trim().toUpperCase();
+  if (VALID_ORDER_SOURCE_ROLES.has(mobileOrderType)) {
+    return mobileOrderType as ResolvedOrderSourceRole;
+  }
+
+  if (
+    rawOrder.channel === 'DISTRIBUTOR' ||
+    (rawOrder.retailer_id && distributors.some((d) => d.id === rawOrder.retailer_id))
+  ) {
+    return 'DISTRIBUTOR';
+  }
+
+  if (
+    rawOrder.is_direct_be_order ||
+    rawOrder.source_type === 'BE_DIRECT' ||
+    rawOrder.source_type === 'OFFICE_STAFF'
+  ) {
+    return 'BE_DIRECT';
+  }
+
+  if (rawOrder.commission_agent_id) {
+    const caUser = users.find(
+      (u) => u.id === rawOrder.commission_agent_id || u.firestore_doc_id === rawOrder.commission_agent_id
+    );
+    if (caUser?.role === 'SALES_EXECUTIVE') return 'SALES_EXECUTIVE';
+    if (caUser?.role === 'DISTRIBUTOR') return 'DISTRIBUTOR';
+    return 'COMMISSION_AGENT';
+  }
+
+  return 'COMMISSION_AGENT';
+}
+
+/**
+ * Normalizes order source attribution (`order_source_role`, `order_raiser_name`,
+ * and strips erroneous `commission_agent_id` / stale credit snapshots on Sales Executive orders).
+ */
+export function reconcileOrderAttribution<T extends Partial<Order> & { order_type?: string; user_id?: string }>(
+  order: T,
+  users: User[] = [],
+  distributors: DistributorInstitution[] = []
+): T {
+  const effectiveRole = resolveEffectiveOrderSourceRole(order, users, distributors);
+  const creatorId = order.created_by_user_id || order.user_id || '';
+  const creatorUser =
+    (creatorId
+      ? users.find((u) => u.id === creatorId || u.firestore_doc_id === creatorId)
+      : undefined) ||
+    (order.commission_agent_id
+      ? users.find((u) => u.id === order.commission_agent_id || u.firestore_doc_id === order.commission_agent_id)
+      : undefined);
+
+  const raiserName =
+    order.order_raiser_name ||
+    creatorUser?.name ||
+    (effectiveRole === 'COMMISSION_AGENT' ? order.commission_agent_name : undefined) ||
+    order.commission_agent_name ||
+    undefined;
+
+  if (effectiveRole === 'SALES_EXECUTIVE') {
+    const isSelfAttributedMobileOrder = Boolean(
+      !order.retailer_id ||
+        (creatorId && order.retailer_id === creatorId) ||
+        (creatorUser?.id && order.retailer_id === creatorUser.id)
+    );
+
+    return {
+      ...order,
+      created_by_user_id: creatorId || creatorUser?.id || order.created_by_user_id || '',
+      order_source_role: 'SALES_EXECUTIVE',
+      order_raiser_name: raiserName,
+      commission_agent_id: null,
+      commission_agent_name: undefined,
+      ...(isSelfAttributedMobileOrder
+        ? {
+            credit_limit_exceeded: false,
+            exposure_variance: 0,
+            approved_credit_limit_snapshot: 0,
+            retailer_outstanding_snapshot: 0,
+          }
+        : {}),
+    };
+  }
+
+  if (effectiveRole === 'DISTRIBUTOR' || effectiveRole === 'BE_DIRECT') {
+    return {
+      ...order,
+      created_by_user_id: creatorId || creatorUser?.id || order.created_by_user_id || '',
+      order_source_role: effectiveRole,
+      order_raiser_name: raiserName,
+      commission_agent_id: null,
+      commission_agent_name: undefined,
+    };
+  }
+
+  return {
+    ...order,
+    created_by_user_id: creatorId || creatorUser?.id || order.created_by_user_id || '',
+    order_source_role: 'COMMISSION_AGENT',
+    order_raiser_name: raiserName,
+    commission_agent_id: order.commission_agent_id || creatorUser?.id || creatorId || null,
+    commission_agent_name: order.commission_agent_name || raiserName,
+  };
+}
+
 /**
  * Auto-fetches and applies fixed BE mappings (Assigned BE) to an order.
  * Supports Commission Agents (CFS), Sales Executives, and Distributors in a Many-to-One mapping to BE.
@@ -83,8 +228,8 @@ export function applyCAMappingsToOrder(
   return {
     dispatch_point_id: dpId,
     billing_executive_id: beId,
-    commission_agent_id: isCA ? raiserId : (order.commission_agent_id || ''),
-    commission_agent_name: isCA ? raiserName : (order.commission_agent_name || ''),
+    commission_agent_id: isCA ? raiserId : '',
+    commission_agent_name: isCA ? raiserName : '',
     order_source_role: roleTag,
     order_raiser_name: raiserName,
   };
@@ -283,16 +428,156 @@ export function getMappedRaisersForBE(
 }
 
 export interface OrderFinancialSummary {
-  productValue: number; // Subtotal of all lines (Product value)
-  gstAmount: number;    // Applicable GST (18%)
-  totalAmountWithGst: number; // Total order value with GST included
+  productValue: number;       // Taxable Subtotal (Excl. GST)
+  gstAmount: number;          // Embedded/Inclusive SKU-wise GST back-calculated from PTR
+  totalAmountWithGst: number; // Final GST-Inclusive PTR Order Total (productValue + gstAmount)
+}
+
+function roundCurrency2(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.round(val * 100) / 100;
 }
 
 /**
- * Single source of truth for calculating order financial breakdown:
- * - Product Value (Sum of line items)
- * - Applicable GST (18%)
- * - Total Order Amount (Product Value + GST)
+ * Resolves the effective GST percentage for an order line strictly from:
+ * 1. SKU Master `skus[].tax_rate`
+ * 2. Line-level `tax_rate` / `gst_percent`
+ * 3. `0` if exempt or unspecified (never forces flat 18%).
+ */
+export function resolveLineTaxRate(
+  line: { sku_id?: string; tax_rate?: number | null; gst_percent?: number | null },
+  matchedSku?: Pick<SKU, 'tax_rate'> | null
+): number | null {
+  if (matchedSku && matchedSku.tax_rate !== undefined && matchedSku.tax_rate !== null && !Number.isNaN(Number(matchedSku.tax_rate))) {
+    return Math.max(0, Number(matchedSku.tax_rate));
+  }
+  if (line.tax_rate !== undefined && line.tax_rate !== null && !Number.isNaN(Number(line.tax_rate))) {
+    return Math.max(0, Number(line.tax_rate));
+  }
+  if (line.gst_percent !== undefined && line.gst_percent !== null && !Number.isNaN(Number(line.gst_percent))) {
+    return Math.max(0, Number(line.gst_percent));
+  }
+  return null;
+}
+
+/**
+ * Computes tax breakdown when PTR / line total is GST-inclusive:
+ *   lineGst = round2(grossLineTotal * taxRate / (100 + taxRate))
+ *   taxableSubtotal = round2(grossLineTotal - lineGst)
+ */
+export function calculateInclusiveLineTaxBreakdown(
+  grossLineTotal: number,
+  taxRate: number
+): {
+  grossTotal: number;
+  gstAmount: number;
+  taxableSubtotal: number;
+  taxRate: number;
+} {
+  const safeGross = roundCurrency2(Math.max(0, Number(grossLineTotal) || 0));
+  const safeRate = Math.max(0, Number(taxRate) || 0);
+  const gstAmount = safeRate > 0 ? roundCurrency2((safeGross * safeRate) / (100 + safeRate)) : 0;
+  const taxableSubtotal = roundCurrency2(Math.max(0, safeGross - gstAmount));
+  return {
+    grossTotal: safeGross,
+    gstAmount,
+    taxableSubtotal,
+    taxRate: safeRate,
+  };
+}
+
+/**
+ * Recalculates an order's lines and totals under the GST-inclusive PTR rule.
+ * Preserves line discounts if present; uses `verified_quantity` when `useVerifiedQty` is true.
+ */
+export function recalculateOrderInclusiveTax<
+  TLine extends {
+    sku_id?: string;
+    quantity: number;
+    verified_quantity?: number;
+    unit_price: number;
+    total?: number;
+    discount_percentage?: number;
+    discount_amount?: number;
+    tax_rate?: number;
+    gst_percent?: number;
+  }
+>(
+  lines: TLine[],
+  skus: Pick<SKU, 'id' | 'tax_rate'>[] = [],
+  options: { useVerifiedQty?: boolean } = {}
+): {
+  lines: (TLine & {
+    total: number;
+    tax_rate: number;
+    gst_percent: number;
+    tax_amount: number;
+    gst_amount: number;
+    taxable_subtotal: number;
+    is_tax_inclusive: true;
+  })[];
+  totalAmount: number;
+  taxAmount: number;
+  taxableSubtotal: number;
+} {
+  let totalAmount = 0;
+  let totalGst = 0;
+
+  const normalizedLines = (lines || []).map((line) => {
+    const qty = options.useVerifiedQty
+      ? Math.max(0, Number(line.verified_quantity ?? line.quantity) || 0)
+      : Math.max(0, Number(line.quantity) || 0);
+    const unitPrice = Math.max(0, Number(line.unit_price) || 0);
+    const rawGross = qty * unitPrice;
+    const discPct = Math.min(100, Math.max(0, Number(line.discount_percentage) || 0));
+    const discAmt =
+      discPct > 0
+        ? roundCurrency2((rawGross * discPct) / 100)
+        : !options.useVerifiedQty || qty === Number(line.quantity)
+          ? Math.max(0, Number(line.discount_amount) || 0)
+          : 0;
+    const grossLineTotal =
+      !options.useVerifiedQty && line.total != null && !Number.isNaN(Number(line.total)) && qty === Number(line.quantity) && discAmt === 0
+        ? roundCurrency2(Math.max(0, Number(line.total)))
+        : roundCurrency2(Math.max(0, rawGross - discAmt));
+
+    const matchedSku = skus.find((s) => s.id === line.sku_id);
+    const resolvedRate = resolveLineTaxRate(line, matchedSku);
+    const taxRate = resolvedRate !== null ? resolvedRate : 0;
+    const breakdown = calculateInclusiveLineTaxBreakdown(grossLineTotal, taxRate);
+
+    totalAmount += breakdown.grossTotal;
+    totalGst += breakdown.gstAmount;
+
+    return {
+      ...line,
+      total: breakdown.grossTotal,
+      tax_rate: taxRate,
+      gst_percent: taxRate,
+      tax_amount: breakdown.gstAmount,
+      gst_amount: breakdown.gstAmount,
+      taxable_subtotal: breakdown.taxableSubtotal,
+      is_tax_inclusive: true as const,
+    };
+  });
+
+  const roundedTotal = roundCurrency2(totalAmount);
+  const roundedGst = roundCurrency2(Math.min(roundedTotal, totalGst));
+  const roundedTaxable = roundCurrency2(Math.max(0, roundedTotal - roundedGst));
+
+  return {
+    lines: normalizedLines,
+    totalAmount: roundedTotal,
+    taxAmount: roundedGst,
+    taxableSubtotal: roundedTaxable,
+  };
+}
+
+/**
+ * Single source of truth for calculating order financial breakdown under GST-inclusive PTR:
+ * - totalAmountWithGst: Sum of GST-inclusive PTR lines (never adds forward GST on top)
+ * - gstAmount: Back-calculated itemized GST per SKU master tax_rate (`lineTotal * taxRate / (100 + taxRate)`)
+ * - productValue: Base taxable subtotal (`totalAmountWithGst - gstAmount`)
  */
 export function getOrderFinancialSummary(
   order: Partial<Order> | null | undefined,
@@ -302,41 +587,53 @@ export function getOrderFinancialSummary(
     return { productValue: 0, gstAmount: 0, totalAmountWithGst: 0 };
   }
 
-  // 1. Calculate product value from lines
-  let productValue = 0;
+  const lines = order.lines || [];
+  if (lines.length === 0) {
+    const grossTotal = roundCurrency2(Math.max(0, Number(order.total_amount) || 0));
+    const storedGst = Number(order.gst_amount ?? order.tax_amount) || 0;
+    const gstAmount = roundCurrency2(Math.min(grossTotal, Math.max(0, storedGst)));
+    const productValue = roundCurrency2(Math.max(0, grossTotal - gstAmount));
+    return {
+      productValue,
+      gstAmount,
+      totalAmountWithGst: grossTotal,
+    };
+  }
+
+  let totalGross = 0;
   let computedLineTax = 0;
-  if (order.lines && order.lines.length > 0) {
-    productValue = order.lines.reduce((sum, l) => {
-      const lineTotal =
-        l.total != null && !isNaN(Number(l.total))
-          ? Number(l.total)
-          : Number(l.quantity || 0) * Number(l.unit_price || 0);
-      const matchedSku = skus.find((s) => s.id === l.sku_id);
-      const taxRate = matchedSku?.tax_rate !== undefined ? Number(matchedSku.tax_rate) : 18;
-      computedLineTax += lineTotal * (taxRate / 100);
-      return sum + lineTotal;
-    }, 0);
-  } else {
-    productValue = Number(order.total_amount) || 0;
-    computedLineTax = productValue * 0.18;
-  }
-  productValue = Math.round(productValue * 100) / 100;
+  let hasAnyResolvedRate = false;
 
-  // 2. Calculate GST amount (use order.tax_amount if present, otherwise itemized SKU tax)
+  lines.forEach((l) => {
+    const qty = Number(l.verified_quantity ?? l.quantity) || 0;
+    const unitPrice = Number(l.unit_price) || 0;
+    const lineGross =
+      l.total != null && !Number.isNaN(Number(l.total))
+        ? roundCurrency2(Math.max(0, Number(l.total)))
+        : roundCurrency2(Math.max(0, qty * unitPrice));
+    totalGross += lineGross;
+
+    const matchedSku = skus.find((s) => s.id === l.sku_id);
+    const resolvedRate = resolveLineTaxRate(l, matchedSku);
+    if (resolvedRate !== null) {
+      hasAnyResolvedRate = true;
+      computedLineTax += calculateInclusiveLineTaxBreakdown(lineGross, resolvedRate).gstAmount;
+    } else if (l.gst_amount != null || l.tax_amount != null) {
+      hasAnyResolvedRate = true;
+      computedLineTax += Math.max(0, Number(l.gst_amount ?? l.tax_amount) || 0);
+    }
+  });
+
+  const totalAmountWithGst = roundCurrency2(totalGross);
   let gstAmount = 0;
-  if (order.tax_amount != null && !isNaN(Number(order.tax_amount)) && Number(order.tax_amount) > 0) {
-    gstAmount = Number(order.tax_amount);
+  if (hasAnyResolvedRate) {
+    gstAmount = roundCurrency2(Math.min(totalAmountWithGst, computedLineTax));
   } else {
-    gstAmount = Math.round(computedLineTax * 100) / 100;
+    const fallbackOrderTax = Number(order.gst_amount ?? order.tax_amount) || 0;
+    gstAmount = roundCurrency2(Math.min(totalAmountWithGst, Math.max(0, fallbackOrderTax)));
   }
-  gstAmount = Math.round(gstAmount * 100) / 100;
 
-  // 3. Final Total with GST
-  let totalAmountWithGst = productValue + gstAmount;
-  if (order.total_amount != null && Number(order.total_amount) > productValue + gstAmount * 0.5) {
-    totalAmountWithGst = Number(order.total_amount);
-  }
-  totalAmountWithGst = Math.round(totalAmountWithGst * 100) / 100;
+  const productValue = roundCurrency2(Math.max(0, totalAmountWithGst - gstAmount));
 
   return {
     productValue,
@@ -500,4 +797,164 @@ export function isFieldUserAccessLocked(user: User | null | undefined): boolean 
   if (!user || !isFieldScopedRole(user.role)) return false;
   return !Array.isArray(user.company_scope) || user.company_scope.length === 0;
 }
+
+export const PRE_PO_EDITABLE_ORDER_STATUSES: ReadonlyArray<string> = [
+  'PENDING_VERIFICATION',
+  'PUNCHED',
+  'CLEARED',
+  'FLAGGED',
+];
+
+/**
+ * Returns true ONLY while an order is still in Stage 1/2 pre-PO verification.
+ * Once verified by BE or moved to PO / Depot Stock / Dispatch / Delivery / Invoice,
+ * Billing Executive line-item & quantity mutations are permanently locked.
+ */
+export function resolveOrderPrePoEditable(status?: Order['status'] | string | null): boolean {
+  const s = String(status || '').trim().toUpperCase();
+  return PRE_PO_EDITABLE_ORDER_STATUSES.includes(s);
+}
+
+/**
+ * Resolves the Admin-maintained GST-inclusive PTR (`selling_price`) from SKU Master,
+ * falling back to the line's stored unit_price only if SKU Master entry is missing.
+ */
+export function resolveMasterInclusivePtr(
+  line: Pick<OrderLine, 'sku_id' | 'unit_price'>,
+  skus: Pick<SKU, 'id' | 'selling_price'>[] = []
+): number {
+  const matched = skus.find((s) => s.id === line.sku_id);
+  if (matched && Number(matched.selling_price) > 0) {
+    return roundCurrency2(Number(matched.selling_price));
+  }
+  return roundCurrency2(Math.max(0, Number(line.unit_price) || 0));
+}
+
+export function resolveOrderedLineQty(
+  line: Partial<Pick<OrderLine, 'ordered_qty' | 'verified_quantity' | 'quantity'>>
+): number {
+  return Math.max(0, Number(line.ordered_qty ?? line.verified_quantity ?? line.quantity) || 0);
+}
+
+export function resolveEffectiveIssuedLineQty(
+  line: Partial<Pick<OrderLine, 'issued_qty' | 'issued_quantity' | 'verified_quantity' | 'quantity'>>
+): number {
+  if (line.issued_qty !== undefined && line.issued_qty !== null && !Number.isNaN(Number(line.issued_qty))) {
+    return Math.max(0, Number(line.issued_qty));
+  }
+  if (line.issued_quantity !== undefined && line.issued_quantity !== null && !Number.isNaN(Number(line.issued_quantity))) {
+    return Math.max(0, Number(line.issued_quantity));
+  }
+  return Math.max(0, Number(line.verified_quantity ?? line.quantity) || 0);
+}
+
+export interface IssuedQtyBillingLineSummary {
+  lineId: string;
+  skuId: string;
+  skuName: string;
+  orderedQty: number;
+  issuedQty: number;
+  deltaQty: number;
+  masterPtr: number;
+  lineGrossTotal: number;
+  taxRate: number;
+  lineGstAmount: number;
+  lineTaxableSubtotal: number;
+}
+
+export interface IssuedQtyBillingSummary {
+  lines: IssuedQtyBillingLineSummary[];
+  orderedTotal: number;
+  orderedQty: number;
+  issuedQty: number;
+  finalBillableAmount: number;
+  taxableSubtotal: number;
+  gstAmount: number;
+  cgst: number;
+  sgst: number;
+  hasSupplyVariance: boolean;
+  excessUnits: number;
+  shortUnits: number;
+}
+
+/**
+ * Calculates the locked post-dispatch/delivery billable totals strictly from:
+ *   issued_qty * Admin SKU Master GST-Inclusive PTR
+ * Preserving orderedQty and orderedTotal side-by-side without allowing manual rate/qty edits.
+ */
+export function computeIssuedQtyBillingSummary(
+  order: Pick<Order, 'lines' | 'total_amount'>,
+  skus: SKU[] = []
+): IssuedQtyBillingSummary {
+  let orderedTotal = 0;
+  let orderedQtyTotal = 0;
+  let issuedQtyTotal = 0;
+  let finalBillable = 0;
+  let totalGst = 0;
+  let excessUnits = 0;
+  let shortUnits = 0;
+
+  const summaryLines: IssuedQtyBillingLineSummary[] = (order.lines || []).map((line) => {
+    const orderedQty = resolveOrderedLineQty(line);
+    const issuedQty = resolveEffectiveIssuedLineQty(line);
+    const deltaQty = issuedQty - orderedQty;
+    if (deltaQty > 0) excessUnits += deltaQty;
+    if (deltaQty < 0) shortUnits += Math.abs(deltaQty);
+
+    const masterPtr = resolveMasterInclusivePtr(line, skus);
+    const discPct = Math.min(100, Math.max(0, Number(line.discount_percentage) || 0));
+
+    const orderedGrossRaw = orderedQty * masterPtr;
+    const orderedDisc = discPct > 0 ? roundCurrency2((orderedGrossRaw * discPct) / 100) : 0;
+    orderedTotal += roundCurrency2(Math.max(0, orderedGrossRaw - orderedDisc));
+
+    const issuedGrossRaw = issuedQty * masterPtr;
+    const issuedDisc = discPct > 0 ? roundCurrency2((issuedGrossRaw * discPct) / 100) : 0;
+    const lineGrossTotal = roundCurrency2(Math.max(0, issuedGrossRaw - issuedDisc));
+
+    const matchedSku = skus.find((s) => s.id === line.sku_id);
+    const taxRate = resolveLineTaxRate(line, matchedSku) ?? 0;
+    const breakdown = calculateInclusiveLineTaxBreakdown(lineGrossTotal, taxRate);
+
+    orderedQtyTotal += orderedQty;
+    issuedQtyTotal += issuedQty;
+    finalBillable += breakdown.grossTotal;
+    totalGst += breakdown.gstAmount;
+
+    return {
+      lineId: line.id,
+      skuId: line.sku_id,
+      skuName: line.sku_name,
+      orderedQty,
+      issuedQty,
+      deltaQty,
+      masterPtr,
+      lineGrossTotal: breakdown.grossTotal,
+      taxRate,
+      lineGstAmount: breakdown.gstAmount,
+      lineTaxableSubtotal: breakdown.taxableSubtotal,
+    };
+  });
+
+  const roundedBillable = roundCurrency2(finalBillable);
+  const roundedGst = roundCurrency2(Math.min(roundedBillable, totalGst));
+  const roundedTaxable = roundCurrency2(Math.max(0, roundedBillable - roundedGst));
+  const halfGst = roundCurrency2(roundedGst / 2);
+
+  return {
+    lines: summaryLines,
+    orderedTotal: roundCurrency2(orderedTotal),
+    orderedQty: orderedQtyTotal,
+    issuedQty: issuedQtyTotal,
+    finalBillableAmount: roundedBillable,
+    taxableSubtotal: roundedTaxable,
+    gstAmount: roundedGst,
+    cgst: halfGst,
+    sgst: roundCurrency2(roundedGst - halfGst),
+    hasSupplyVariance: excessUnits > 0 || shortUnits > 0,
+    excessUnits,
+    shortUnits,
+  };
+}
+
 

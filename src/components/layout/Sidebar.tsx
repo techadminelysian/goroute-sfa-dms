@@ -1,6 +1,8 @@
 import React from 'react';
 import { useAppStore } from '../../data/store';
+import { THEME_CLASSES } from '../../theme/tokens';
 import { UserRole } from '../../types';
+import { buildPartyCreditRecords, canApproveCreditNoteDiscount } from '../../utils/creditLedger';
 import {
   Home,
   ShoppingCart,
@@ -29,7 +31,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     activeRole = 'ADMIN',
     orders = [],
     claims = [],
-    retailers = []
+    retailers = [],
+    distributors = [],
+    users = [],
+    invoices = [],
+    payments = [],
+    creditNoteRequests = [],
   } = useAppStore();
 
   const pendingOrdersCount = (orders || []).filter(
@@ -39,22 +46,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
     (o) => o.status === 'CONFIRMED' || o.status === 'DISPATCHED'
   ).length;
   const flaggedClaimsCount = (claims || []).filter((c) => c.is_leakage_flagged || c.status === 'RAISED').length;
-  const overLimitRetailersCount = (retailers || []).filter((r) => r.current_outstanding > r.credit_limit).length;
+  const partyCreditRecords = buildPartyCreditRecords({
+    retailers,
+    distributors,
+    users,
+    orders,
+    invoices,
+    payments,
+    defaultCreditLimit: activeTenantSettings?.credit_limit_default ?? 50000,
+  });
+  const overLimitPartiesCount = partyCreditRecords.filter(
+    (p) => p.is_credit_blocked || p.fund_shortage > 0 || p.total_liability > p.credit_limit
+  ).length;
+  const pendingCreditNoteCount = canApproveCreditNoteDiscount(activeRole)
+    ? (creditNoteRequests || []).filter((r) => r.status === 'PENDING_ADMIN_APPROVAL').length
+    : 0;
 
-  // Master top-level nav items matching the prompt specification
   const navItems: {
     id: string;
     label: string;
     icon: React.ComponentType<{ size?: number; className?: string }>;
     allowedRoles: UserRole[];
     badge?: string | null;
-    badgeColor?: string;
+    badgeTone?: string;
   }[] = [
     {
       id: 'home',
       label: 'Home',
       icon: Home,
-      allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'ACCOUNTANT'],
+      allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'ACCOUNTANT', 'DISPATCHER'],
       badge: null,
     },
     {
@@ -63,30 +83,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: ShoppingCart,
       allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER'],
       badge: pendingOrdersCount > 0 ? `${pendingOrdersCount}` : null,
-      badgeColor: 'bg-blue-500/20 text-blue-300 border-blue-500/30',
+      badgeTone: 'bg-[#1E3A8A]/60 text-[#93C5FD] border-[#3B82F6]/40',
     },
     {
       id: 'inventory',
       label: 'Dispatch & Depot',
       icon: Boxes,
-      allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER'],
+      allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'DISPATCHER'],
       badge: pendingDeliveryCount > 0 ? `${pendingDeliveryCount}` : null,
-      badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+      badgeTone: 'bg-[#064E3B]/60 text-[#6EE7B7] border-[#10B981]/40',
     },
     {
       id: 'billing',
       label: 'Billing',
       icon: Receipt,
       allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ACCOUNTANT'],
-      badge: null,
+      badge: pendingCreditNoteCount > 0 ? `${pendingCreditNoteCount}` : null,
+      badgeTone: 'bg-[#78350F]/60 text-[#FCD34D] border-[#F59E0B]/40',
     },
     {
       id: 'credit',
       label: 'Credit',
       icon: AlertTriangle,
       allowedRoles: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'],
-      badge: overLimitRetailersCount > 0 ? `${overLimitRetailersCount}` : null,
-      badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+      badge: overLimitPartiesCount > 0 ? `${overLimitPartiesCount}` : null,
+      badgeTone: 'bg-[#78350F]/60 text-[#FCD34D] border-[#F59E0B]/40',
     },
     {
       id: 'claims',
@@ -94,7 +115,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: FileCheck2,
       allowedRoles: ['ADMIN', 'SUB_ADMIN'],
       badge: flaggedClaimsCount > 0 ? `${flaggedClaimsCount}` : null,
-      badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+      badgeTone: 'bg-[#7F1D1D]/60 text-[#FCA5A5] border-[#EF4444]/40',
     },
     {
       id: 'reports',
@@ -112,23 +133,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
   ];
 
-  // Filter items visible to the currently selected role
   const visibleNav = navItems.filter((item) => item.allowedRoles.includes(activeRole));
 
   return (
-    <aside className="w-64 bg-slate-950 border-r border-slate-800 flex flex-col justify-between p-3 text-slate-300 shrink-0">
-      <div className="space-y-6">
+    <aside className={THEME_CLASSES.sidebarContainer}>
+      <div className="space-y-5">
         {/* Tenant Profile Banner */}
-        <div
-          className="p-3 rounded-xl border border-slate-800 bg-slate-900/80 flex items-center justify-between gap-2"
-          style={{ borderLeft: `3px solid ${activeTenant?.accent_color || '#3b82f6'}` }}
-        >
+        <div className={`${THEME_CLASSES.sidebarCard} flex items-center justify-between gap-2`}>
           <div className="min-w-0">
-            <div className="text-xs font-semibold text-white truncate">
-              {activeTenant?.name || 'MS Enterprises'}
+            <div className="text-xs font-semibold text-white truncate flex items-center gap-2">
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: activeTenant?.accent_color || '#2563EB' }}
+              />
+              <span className="truncate">{activeTenant?.name || 'MS Enterprises'}</span>
             </div>
-            <div className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5">
-              <span className="font-mono text-[10px] text-slate-300 bg-slate-800 px-1 py-0.2 rounded">
+            <div className="text-[11px] text-sidebar-icon flex items-center gap-1.5 mt-1">
+              <span className="font-mono text-[10px] text-sidebar-fg bg-sidebar-bg border border-sidebar-border-subtle px-1.5 py-0.5 rounded">
                 {activeTenant?.type || 'FMCG_DISTRIBUTOR'}
               </span>
               <span className="truncate">GST: {activeTenant?.gstin || 'N/A'}</span>
@@ -138,7 +159,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Top-Level Navigation Menu */}
         <div>
-          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-2 mb-2">
+          <div className={THEME_CLASSES.sidebarSectionLabel}>
             Navigation Scope
           </div>
 
@@ -150,21 +171,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
               return (
                 <button
                   key={item.id}
+                  type="button"
                   onClick={() => setActiveModule(item.id)}
-                  className={`w-full text-left px-3 py-2.5 rounded-xl text-xs font-medium flex items-center justify-between gap-2 transition-all ${
-                    isActive
-                      ? 'bg-blue-600/20 text-white border border-blue-500/40 font-semibold shadow-sm'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                  className={`group w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 cursor-pointer ${
+                    isActive ? THEME_CLASSES.navActive : THEME_CLASSES.navInactive
                   }`}
-                  style={isActive ? { borderLeft: `3px solid ${activeTenant.accent_color}` } : {}}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <Icon size={16} className={isActive ? 'text-blue-400' : 'text-slate-400'} />
+                    <Icon
+                      size={16}
+                      className={`shrink-0 transition-colors ${
+                        isActive
+                          ? 'text-white'
+                          : 'text-sidebar-icon group-hover:text-white'
+                      }`}
+                    />
                     <span className="truncate">{item.label}</span>
                   </div>
 
                   {item.badge && (
-                    <span className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded-full border ${item.badgeColor || 'bg-slate-800 text-slate-300'}`}>
+                    <span
+                      className={`px-1.5 py-0.5 text-[10px] font-mono tabular-nums font-bold rounded-md border ${
+                        isActive
+                          ? 'bg-white/20 text-white border-white/30'
+                          : item.badgeTone || 'bg-sidebar-surface text-sidebar-fg border-sidebar-border-subtle'
+                      }`}
+                    >
                       {item.badge}
                     </span>
                   )}
@@ -175,20 +207,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-
       {/* Footer Info: Swappable Accounting Status */}
-      <div className="pt-3 border-t border-slate-800/80 text-xs text-slate-400">
-        <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80">
-          <div className="flex items-center justify-between text-[11px] font-medium text-slate-300 mb-1">
-            <span className="text-slate-400">Sync Target:</span>
-            <span className="text-[10px] font-mono text-emerald-400 flex items-center gap-1 font-bold">
-              <CheckCircle2 size={10} />
+      <div className="pt-3 border-t border-sidebar-border text-xs text-sidebar-icon">
+        <div className="p-2.5 rounded-lg bg-sidebar-surface border border-sidebar-border-subtle">
+          <div className="flex items-center justify-between text-[11px] font-medium text-sidebar-fg mb-1">
+            <span className="text-sidebar-icon">Sync Target:</span>
+            <span className="text-[10px] font-mono text-[#34D399] flex items-center gap-1 font-bold">
+              <CheckCircle2 size={11} />
               {activeTenantSettings?.accounting_integration || 'ZOHO'}
             </span>
           </div>
-          <div className="text-[10px] text-slate-500 truncate">
+          <div className="text-[10px] text-sidebar-muted truncate">
             Swappable accounting integration
           </div>
+        </div>
+        <div className="mt-2 px-1 text-[10px] text-sidebar-muted text-center font-medium">
+          GroPulse by Aixper Technologies
         </div>
       </div>
     </aside>

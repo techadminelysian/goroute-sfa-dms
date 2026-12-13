@@ -1,6 +1,7 @@
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import { getFirestore, Firestore } from 'firebase/firestore';
 import { getAuth, Auth } from 'firebase/auth';
+import { getStorage, FirebaseStorage } from 'firebase/storage';
 
 export interface FirebaseCustomConfig {
   apiKey?: string;
@@ -67,12 +68,13 @@ export const isFirebaseConfigured = (): boolean => {
 let appInstance: FirebaseApp | null = null;
 let dbInstance: Firestore | null = null;
 let authInstance: Auth | null = null;
+let storageInstance: FirebaseStorage | null = null;
 
-export const initFirebase = (): { app: FirebaseApp | null; db: Firestore | null; auth: Auth | null } => {
+export const initFirebase = (): { app: FirebaseApp | null; db: Firestore | null; auth: Auth | null; storage: FirebaseStorage | null } => {
   const config = getFirebaseConfig();
 
   if (!config.projectId) {
-    return { app: null, db: null, auth: null };
+    return { app: null, db: null, auth: null, storage: null };
   }
 
   try {
@@ -96,11 +98,12 @@ export const initFirebase = (): { app: FirebaseApp | null; db: Firestore | null;
 
     dbInstance = targetDbId ? getFirestore(appInstance, targetDbId) : getFirestore(appInstance);
     authInstance = getAuth(appInstance);
+    storageInstance = getStorage(appInstance);
 
-    return { app: appInstance, db: dbInstance, auth: authInstance };
+    return { app: appInstance, db: dbInstance, auth: authInstance, storage: storageInstance };
   } catch (error) {
     console.error('Failed to initialize Firebase SDK:', error);
-    return { app: null, db: null, auth: null };
+    return { app: null, db: null, auth: null, storage: null };
   }
 };
 
@@ -119,6 +122,13 @@ export const getFirebaseAuth = (): Auth | null => {
   return authInstance;
 };
 
+export const getFirebaseStorage = (): FirebaseStorage | null => {
+  if (!storageInstance && isFirebaseConfigured()) {
+    initFirebase();
+  }
+  return storageInstance;
+};
+
 export const saveCustomFirebaseConfig = (config: FirebaseCustomConfig) => {
   try {
     localStorage.setItem(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(config));
@@ -126,6 +136,7 @@ export const saveCustomFirebaseConfig = (config: FirebaseCustomConfig) => {
     appInstance = null;
     dbInstance = null;
     authInstance = null;
+    storageInstance = null;
     initFirebase();
     return true;
   } catch (e) {
@@ -139,4 +150,5 @@ export const clearCustomFirebaseConfig = () => {
   appInstance = null;
   dbInstance = null;
   authInstance = null;
+  storageInstance = null;
 };

@@ -4,6 +4,7 @@ import { MasterConfigViews } from '../config/MasterConfigViews';
 import { BeatManagement } from './BeatManagement';
 import { SKU, Retailer } from '../../types';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
+import { CompanyLogo } from '../common/CompanyLogo';
 import { INITIAL_TRADE_SCHEMES } from '../../data/tradeSchemes';
 import { calculateExpectedClaimPerUnit, registerSKUMaster } from '../../utils/claimAccrual';
 import { getAgentAssignedBeats, getBeatsForBE } from '../../utils/caRoutingLogic';
@@ -16,6 +17,7 @@ import {
   validateSKUPricing
 } from '../../utils/validators';
 import { isTenantSettingsAuthorized, isOnboardingAuthorized } from '../../utils/authClient';
+import { THEME_CLASSES } from '../../theme/tokens';
 import {
   Settings,
   Building,
@@ -136,6 +138,8 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
   // Deleting SKU Modal State
   const [skuToDelete, setSkuToDelete] = useState<SKU | null>(null);
   const [skuFeedback, setSkuFeedback] = useState<string | null>(null);
+  const [skuError, setSkuError] = useState<string | null>(null);
+  const [retailerError, setRetailerError] = useState<string | null>(null);
 
   // Bulk Upload Modal State
   const [isBulkImportOpen, setIsBulkImportOpen] = useState(false);
@@ -189,8 +193,9 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
   const handleAddSku = (e: React.FormEvent) => {
     e.preventDefault();
+    setSkuError(null);
     if (!skuName.trim()) {
-      alert('SKU Name is required.');
+      setSkuError('SKU Name is required.');
       return;
     }
 
@@ -202,7 +207,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       Number(skuLanding)
     );
     if (!pricingVal.isValid) {
-      alert(`SKU Pricing Validation Error:\n\n${pricingVal.error}`);
+      setSkuError(`SKU Pricing Validation Error: ${pricingVal.error}`);
       return;
     }
 
@@ -251,17 +256,19 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
     addSKU(newSku);
     registerSKUMaster([...skus, newSku]);
 
+    const addedName = skuName;
     setSkuName('');
     setSkuCode('');
     setSkuIsClaimEligible(false);
     setSkuClaimSchemeId('');
-    alert(
-      `SKU "${skuName}" added successfully under ${companyObj.name}!\n${
+    setSkuFeedback(
+      `SKU "${addedName}" added under ${companyObj.name} (${
         skuIsClaimEligible
-          ? `Claim Participation: Active (${selectedScheme?.schemeName || 'Custom Scheme'}, Expected Claim: ₹${expectedClaimPerUnit.toFixed(2)}/unit)`
-          : 'Claim Participation: Normal SKU'
-      }`
+          ? `Claim Active: ${selectedScheme?.schemeName || 'Custom Scheme'}, ₹${expectedClaimPerUnit.toFixed(2)}/unit`
+          : 'Normal SKU'
+      }).`
     );
+    setTimeout(() => setSkuFeedback(null), 5000);
   };
 
   // Download Standard CSV Template
@@ -306,7 +313,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       : skus.filter((s) => s.company_id === skuCompanyFilter);
 
     if (targetSkus.length === 0) {
-      alert('No SKUs available to export.');
+      setSkuError('No SKUs available to export.');
       return;
     }
 
@@ -359,11 +366,11 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
     document.body.removeChild(link);
   };
 
-  // Parse CSV string into preview array
   const handleParseCsvContent = (content: string) => {
+    setSkuError(null);
     const lines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
     if (lines.length < 2) {
-      alert('CSV file must contain a header row and at least one data row.');
+      setSkuError('CSV file must contain a header row and at least one data row.');
       return;
     }
 
@@ -444,7 +451,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
     const validRows = parsedPreviewSkus.filter((r) => r.isValid);
 
     if (validRows.length === 0) {
-      alert('No valid SKU rows found to import.');
+      setSkuError('No valid SKU rows found to import.');
       return;
     }
 
@@ -467,7 +474,8 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
     bulkUpsertSKUs(newSkus);
 
-    alert(`Successfully bulk-imported / updated ${validRows.length} SKU(s) across Company Masters!\n\nAll pricing, MRPs, PTRs, and Landing Costs are now active across the system.`);
+    setSkuFeedback(`Bulk-imported / updated ${validRows.length} SKU(s) across Company Masters. All pricing is now active.`);
+    setTimeout(() => setSkuFeedback(null), 5000);
     setIsBulkImportOpen(false);
     setCsvText('');
     setParsedPreviewSkus([]);
@@ -484,7 +492,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       editingSku.landing_price
     );
     if (!pricingVal.isValid) {
-      alert(`SKU Pricing Validation Error:\n\n${pricingVal.error}`);
+      setSkuError(`SKU Pricing Validation Error: ${pricingVal.error}`);
       return;
     }
 
@@ -519,29 +527,31 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
     updateSKU(editingSku.id, updatedSku);
     registerSKUMaster(skus.map((s) => (s.id === editingSku.id ? updatedSku : s)));
 
-    alert(`SKU "${editingSku.name}" (${editingSku.code}) updated successfully!`);
+    setSkuFeedback(`SKU "${editingSku.name}" (${editingSku.code}) updated successfully.`);
+    setTimeout(() => setSkuFeedback(null), 5000);
     setEditingSku(null);
   };
 
   const handleAddRetailer = (e: React.FormEvent) => {
     e.preventDefault();
+    setRetailerError(null);
 
     if (isAgent && availableBeatsForOnboarding.length === 0) {
-      alert(
-        'Store Onboarding Blocked:\n\nYou are not assigned to any territory beats. Please contact an administrator to assign route beats before onboarding new stores.'
+      setRetailerError(
+        'Store Onboarding Blocked: You are not assigned to any territory beats. Please contact an administrator to assign route beats before onboarding new stores.'
       );
       return;
     }
 
     const nameVal = validateStoreName(retName);
     if (!nameVal.isValid) {
-      alert(`Outlet Name Error:\n\n${nameVal.error}`);
+      setRetailerError(`Outlet Name Error: ${nameVal.error}`);
       return;
     }
 
     const phoneVal = validatePhoneNumber(retPhone);
     if (!phoneVal.isValid) {
-      alert(`Contact Number Error:\n\n${phoneVal.error}`);
+      setRetailerError(`Contact Number Error: ${phoneVal.error}`);
       return;
     }
 
@@ -558,15 +568,15 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
     const gstinVal = validateGSTIN(retGstin, false);
     if (!gstinVal.isValid) {
-      alert(
-        `GSTIN Validation Error:\n\n${gstinVal.error}\n\n• If this retailer is unregistered under GST or is a composition dealer, please leave the GSTIN field empty.\n• If registered, enter the complete 15-character GSTIN (e.g., 27AAAAA0000A1Z5).`
+      setRetailerError(
+        `GSTIN Validation Error: ${gstinVal.error} (Leave GSTIN empty if unregistered under GST or composition dealer.)`
       );
       return;
     }
 
     const creditLimitVal = validateCreditLimit(retLimit);
     if (!creditLimitVal.isValid) {
-      alert(`Credit Limit Error:\n\n${creditLimitVal.error}`);
+      setRetailerError(`Credit Limit Error: ${creditLimitVal.error}`);
       return;
     }
 
@@ -604,15 +614,15 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
   return (
     <div className="space-y-6">
       {/* Header Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-900 border border-slate-800 p-4 rounded-2xl">
+      <div className={`flex flex-wrap items-center justify-between gap-4 ${THEME_CLASSES.card} p-4`}>
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-blue-400 uppercase tracking-wider mb-1">
+          <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
             <Settings size={16} /> Setup — Tenant Configuration & Masters
           </div>
-          <h1 className="text-lg font-bold text-white">
+          <h1 className={THEME_CLASSES.heading1}>
             {activeTenant.name} Setup Console
           </h1>
-          <p className="text-xs text-slate-400 mt-0.5">
+          <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
             Configure tenant masters (Companies, SKUs, Dispatch Points, Retailers, Users) and threshold settings.
           </p>
         </div>
@@ -620,8 +630,9 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
         {isYashSharma && (
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={onOpenOnboarding}
-              className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow"
+              className={THEME_CLASSES.buttonPrimary}
             >
               <PlayCircle size={15} /> Run Onboarding Wizard
             </button>
@@ -630,100 +641,49 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 p-1.5 rounded-xl text-xs overflow-x-auto">
+      <div className={`flex items-center gap-1.5 ${THEME_CLASSES.card} p-1.5 text-xs overflow-x-auto`}>
         {activeRole === 'COMMISSION_AGENT' ? (
           <button
+            type="button"
             onClick={() => setActiveTab('MY_RETAILERS')}
-            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
+            className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
               activeTab === 'MY_RETAILERS'
-                ? 'bg-blue-600 text-white shadow'
-                : 'text-slate-400 hover:text-white'
+                ? 'bg-brand-solid text-white'
+                : 'text-fg-muted hover:text-fg hover:bg-muted'
             }`}
           >
             <Tag size={14} /> My Tagged Retailers
           </button>
         ) : (
           <>
-            <button
-              onClick={() => setActiveTab('COMPANIES')}
-              className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-                activeTab === 'COMPANIES'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Building size={14} /> Principal Companies
-            </button>
-
-            <button
-              onClick={() => setActiveTab('SKUS')}
-              className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-                activeTab === 'SKUS'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Boxes size={14} /> SKU & Price Master
-            </button>
-
-            <button
-              onClick={() => setActiveTab('DISPATCH')}
-              className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-                activeTab === 'DISPATCH'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Warehouse size={14} /> Dispatch Points
-            </button>
-
-            {isAdmin && (
-              <button
-                onClick={() => setActiveTab('BEATS')}
-                className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-                  activeTab === 'BEATS'
-                    ? 'bg-blue-600 text-white shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <MapPin size={14} /> FMCG Beats
-              </button>
-            )}
-
-            <button
-              onClick={() => setActiveTab('RETAILERS')}
-              className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-                activeTab === 'RETAILERS'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Store size={14} /> Retailers Master
-            </button>
-
-            <button
-              onClick={() => setActiveTab('USERS')}
-              className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-                activeTab === 'USERS'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Users size={14} /> Users & Roles
-            </button>
-
-            {isTenantSettingsUser && (
-              <button
-                onClick={() => setActiveTab('SETTINGS')}
-                className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-all ${
-                  activeTab === 'SETTINGS'
-                    ? 'bg-blue-600 text-white shadow'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <Sliders size={14} /> Tenant Settings
-              </button>
-            )}
+            {[
+              { id: 'COMPANIES', label: 'Principal Companies', icon: Building, show: true },
+              { id: 'SKUS', label: 'SKU & Price Master', icon: Boxes, show: true },
+              { id: 'DISPATCH', label: 'Dispatch Points', icon: Warehouse, show: true },
+              { id: 'BEATS', label: 'FMCG Beats', icon: MapPin, show: isAdmin },
+              { id: 'RETAILERS', label: 'Retailers Master', icon: Store, show: true },
+              { id: 'USERS', label: 'Users & Roles', icon: Users, show: true },
+              { id: 'SETTINGS', label: 'Tenant Settings', icon: Sliders, show: isTenantSettingsUser },
+            ]
+              .filter((t) => t.show)
+              .map((tab) => {
+                const TabIcon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id as any)}
+                    className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                      isActive
+                        ? 'bg-brand-solid text-white'
+                        : 'text-fg-muted hover:text-fg hover:bg-muted'
+                    }`}
+                  >
+                    <TabIcon size={14} /> {tab.label}
+                  </button>
+                );
+              })}
           </>
         )}
       </div>
@@ -738,50 +698,65 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       {activeTab === 'SKUS' && (
         <div className="space-y-4">
           {/* Header Action Banner */}
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-wrap items-center justify-between gap-4">
+          <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
             <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <Boxes size={18} className="text-blue-400" /> Company-Wise SKU & Price Master ({skus.length} SKUs)
+              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <Boxes size={18} className="text-brand-fg" /> Company-Wise SKU & Price Master ({skus.length} SKUs)
               </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
+              <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
                 Bulk upload MRPs, PTR (Price to Retailer), and Landing Costs across Principal Companies.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               <button
+                type="button"
                 onClick={handleDownloadSkuTemplate}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold flex items-center gap-1.5 transition-all"
+                className={THEME_CLASSES.buttonSecondary}
                 title="Download standard CSV template formatted for Company-wise SKU & MRP bulk upload"
               >
-                <Download size={14} className="text-blue-400" /> Download CSV Template
+                <Download size={14} className="text-brand-fg" /> Download CSV Template
               </button>
 
               <button
+                type="button"
                 onClick={handleExportSkuMasterCsv}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold flex items-center gap-1.5 transition-all"
+                className={THEME_CLASSES.buttonSecondary}
                 title="Export current active SKU catalog into CSV format"
               >
-                <FileSpreadsheet size={14} className="text-emerald-400" /> Export SKU Master (CSV)
+                <FileSpreadsheet size={14} className="text-success-fg" /> Export SKU Master (CSV)
               </button>
 
               <button
+                type="button"
                 onClick={() => setIsBulkImportOpen(true)}
-                className="px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-blue-900/30 transition-all"
+                className={THEME_CLASSES.buttonPrimary}
               >
                 <Upload size={14} /> Bulk Upload SKU Master
               </button>
             </div>
           </div>
 
+          {skuError && (
+            <div className="p-3 bg-destructive-subtle border border-destructive-border text-destructive-fg rounded-xl text-xs flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <AlertCircle size={16} className="shrink-0" />
+                <span className="font-semibold">{skuError}</span>
+              </div>
+              <button type="button" onClick={() => setSkuError(null)} className="p-1 rounded hover:bg-surface cursor-pointer">
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
           {/* Filter & Search Toolbar */}
-          <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className={`${THEME_CLASSES.card} p-3 flex flex-wrap items-center justify-between gap-3 text-xs`}>
             <div className="flex items-center gap-3">
-              <span className="font-bold text-slate-300">Filter Company:</span>
+              <span className="font-bold text-fg">Filter Company:</span>
               <select
                 value={skuCompanyFilter}
                 onChange={(e) => setSkuCompanyFilter(e.target.value)}
-                className="bg-slate-950 border border-slate-700 text-white rounded-lg px-3 py-1.5 font-semibold focus:outline-none focus:border-blue-500"
+                className={`${THEME_CLASSES.select} font-semibold`}
               >
                 <option value="ALL">All Principal Companies ({skus.length} SKUs)</option>
                 {companies.map((c) => {
@@ -796,33 +771,33 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
             </div>
 
             <div className="relative flex-1 max-w-xs">
-              <Search size={14} className="absolute left-2.5 top-2.5 text-slate-500" />
+              <Search size={14} className="absolute left-2.5 top-2.5 text-fg-subtle" />
               <input
                 type="text"
                 placeholder="Search SKU name or code..."
                 value={skuSearchQuery}
                 onChange={(e) => setSkuSearchQuery(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                className={`${THEME_CLASSES.input} w-full pl-8`}
               />
             </div>
           </div>
 
           {/* Single SKU Add Bar */}
-          <form onSubmit={handleAddSku} className="p-3.5 bg-slate-900 border border-slate-800 rounded-xl space-y-2.5 text-xs">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-              <span className="font-bold text-white flex items-center gap-2">
-                <Plus size={14} className="text-blue-400" /> Single SKU Entry
+          <form onSubmit={handleAddSku} className={`${THEME_CLASSES.card} p-3.5 space-y-2.5 text-xs`}>
+            <div className="flex items-center justify-between border-b border-border pb-2">
+              <span className="font-bold text-fg-emphasized flex items-center gap-2">
+                <Plus size={14} className="text-brand-fg" /> Single SKU Entry
               </span>
-              <span className="text-[10px] text-slate-400">Add an individual SKU directly into company master</span>
+              <span className="text-[10px] text-fg-muted">Add an individual SKU directly into company master</span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 mb-1">Company *</label>
+                <label className="block text-[10px] font-bold text-fg-muted mb-1">Company *</label>
                 <select
                   value={selectedCompanyId}
                   onChange={(e) => setSelectedCompanyId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-bold"
+                  className={`${THEME_CLASSES.select} w-full font-bold`}
                 >
                   {companies.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -833,49 +808,49 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 mb-1">SKU Code *</label>
+                <label className="block text-[10px] font-bold text-fg-muted mb-1">SKU Code *</label>
                 <input
                   type="text"
                   placeholder="e.g. BRIT-GOODDAY"
                   value={skuCode}
                   onChange={(e) => setSkuCode(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono uppercase"
+                  className={`${THEME_CLASSES.input} w-full font-mono uppercase`}
                   required
                 />
               </div>
 
               <div className="sm:col-span-2">
-                <label className="block text-[10px] font-bold text-slate-400 mb-1">Product Name *</label>
+                <label className="block text-[10px] font-bold text-fg-muted mb-1">Product Name *</label>
                 <input
                   type="text"
                   placeholder="e.g. Britannia Good Day Butter 100g"
                   value={skuName}
                   onChange={(e) => setSkuName(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  className={`${THEME_CLASSES.input} w-full`}
                   required
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 mb-1">MRP ₹ *</label>
+                <label className="block text-[10px] font-bold text-fg-muted mb-1">MRP ₹ *</label>
                 <input
                   type="number"
                   step="0.01"
                   value={skuMrp}
                   onChange={(e) => setSkuMrp(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                  className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                   required
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 mb-1">PTR (Selling ₹) *</label>
+                <label className="block text-[10px] font-bold text-fg-muted mb-1">PTR (Selling ₹) *</label>
                 <input
                   type="number"
                   step="0.01"
                   value={skuPtr}
                   onChange={(e) => setSkuPtr(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-emerald-400 font-mono font-bold"
+                  className={`${THEME_CLASSES.input} w-full text-success-fg font-mono font-bold tabular-nums`}
                   required
                 />
               </div>
@@ -883,55 +858,55 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
             <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-1">
               <div>
-                <label className="block text-[10px] text-slate-400 mb-1">Landing Cost ₹ (PTS)</label>
+                <label className="block text-[10px] text-fg-muted mb-1">Landing Cost ₹ (PTS)</label>
                 <input
                   type="number"
                   step="0.01"
                   value={skuLanding}
                   onChange={(e) => setSkuLanding(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-300 font-mono"
+                  className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] text-slate-400 mb-1">Category</label>
+                <label className="block text-[10px] text-fg-muted mb-1">Category</label>
                 <input
                   type="text"
                   placeholder="e.g. Biscuits"
                   value={skuCategory}
                   onChange={(e) => setSkuCategory(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  className={`${THEME_CLASSES.input} w-full`}
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] text-slate-400 mb-1">HSN Code</label>
+                <label className="block text-[10px] text-fg-muted mb-1">HSN Code</label>
                 <input
                   type="text"
                   placeholder="e.g. 1905"
                   value={skuHsn}
                   onChange={(e) => setSkuHsn(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                  className={`${THEME_CLASSES.input} w-full font-mono`}
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] text-slate-400 mb-1">Pack / Case Size</label>
+                <label className="block text-[10px] text-fg-muted mb-1">Pack / Case Size</label>
                 <input
                   type="text"
                   placeholder="e.g. 24 Packs/Case"
                   value={skuPack}
                   onChange={(e) => setSkuPack(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  className={`${THEME_CLASSES.input} w-full`}
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] text-slate-400 mb-1">GST Rate %</label>
+                <label className="block text-[10px] text-fg-muted mb-1">GST Rate %</label>
                 <select
                   value={skuGst}
                   onChange={(e) => setSkuGst(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                  className={`${THEME_CLASSES.select} w-full font-mono`}
                 >
                   <option value={0}>0% (Exempt)</option>
                   <option value={5}>5% GST</option>
@@ -943,12 +918,12 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
             </div>
 
             {/* DEDICATED TRADE SCHEME CLAIM ELIGIBILITY SECTION */}
-            <div className="mt-2 p-3 bg-slate-950/80 border border-slate-800 rounded-xl space-y-2.5">
+            <div className="mt-2 p-3 bg-muted border border-border rounded-xl space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Coins size={15} className="text-amber-400" />
-                  <span className="font-bold text-slate-200 text-xs">FMCG Trade Scheme Claim Configuration</span>
-                  <span className="text-[10px] text-slate-400">(Automatic distributor claim accrual during billing)</span>
+                  <Coins size={15} className="text-warning-fg" />
+                  <span className="font-bold text-fg-emphasized text-xs">FMCG Trade Scheme Claim Configuration</span>
+                  <span className="text-[10px] text-fg-muted">(Automatic distributor claim accrual during billing)</span>
                 </div>
 
                 {/* Toggle Switch */}
@@ -963,20 +938,20 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                       if (matched) setSkuClaimSchemeId(matched.schemeId);
                     }
                   }}
-                  className={`flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold transition-all border ${
+                  className={`flex items-center gap-2 px-3 py-1 rounded-lg text-xs font-bold transition-colors border cursor-pointer ${
                     skuIsClaimEligible
-                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 shadow-sm shadow-amber-900/30'
-                      : 'bg-slate-800 text-slate-400 border-slate-700'
+                      ? 'bg-warning-subtle text-warning-fg border-warning-border'
+                      : 'bg-surface text-fg-muted border-border'
                   }`}
                 >
                   {skuIsClaimEligible ? (
                     <>
-                      <ToggleRight size={18} className="text-amber-400" />
+                      <ToggleRight size={18} className="text-warning-fg" />
                       <span>Claim Eligible: ON</span>
                     </>
                   ) : (
                     <>
-                      <ToggleLeft size={18} className="text-slate-500" />
+                      <ToggleLeft size={18} className="text-fg-subtle" />
                       <span>Claim Eligible: OFF</span>
                     </>
                   )}
@@ -985,15 +960,15 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
               {/* Contextual Scheme Selector & Calculation Preview */}
               {skuIsClaimEligible && (
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-2 border-t border-slate-800/80 items-end">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-2 border-t border-border items-end">
                   <div className="sm:col-span-6">
-                    <label className="block text-[10px] font-bold text-amber-300 mb-1 flex items-center gap-1">
+                    <label className="block text-[10px] font-bold text-warning-fg mb-1 flex items-center gap-1">
                       <Percent size={11} /> Select Active Trade Scheme *
                     </label>
                     <select
                       value={skuClaimSchemeId}
                       onChange={(e) => setSkuClaimSchemeId(e.target.value)}
-                      className="w-full bg-slate-900 border border-amber-500/40 rounded-lg px-2.5 py-1.5 text-white font-medium focus:outline-none focus:border-amber-400"
+                      className={`${THEME_CLASSES.select} w-full font-medium`}
                     >
                       <option value="">-- Choose Company Scheme --</option>
                       {INITIAL_TRADE_SCHEMES.filter(
@@ -1016,27 +991,27 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                   </div>
 
                   <div className="sm:col-span-3">
-                    <label className="block text-[10px] font-bold text-slate-400 mb-1">Effective Period</label>
+                    <label className="block text-[10px] font-bold text-fg-muted mb-1">Effective Period</label>
                     <div className="flex items-center gap-1">
                       <input
                         type="date"
                         value={skuEffectiveFrom}
                         onChange={(e) => setSkuEffectiveFrom(e.target.value)}
-                        className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-white text-[11px]"
+                        className={`${THEME_CLASSES.input} w-1/2 text-[11px]`}
                       />
-                      <span className="text-slate-500 text-[10px]">to</span>
+                      <span className="text-fg-subtle text-[10px]">to</span>
                       <input
                         type="date"
                         value={skuEffectiveTo}
                         onChange={(e) => setSkuEffectiveTo(e.target.value)}
-                        className="w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-white text-[11px]"
+                        className={`${THEME_CLASSES.input} w-1/2 text-[11px]`}
                       />
                     </div>
                   </div>
 
                   {/* Real-time Calculation Badge */}
-                  <div className="sm:col-span-3 bg-amber-950/40 border border-amber-500/30 rounded-lg p-2 flex flex-col justify-center">
-                    <span className="text-[9px] uppercase tracking-wider text-amber-300 font-bold">
+                  <div className="sm:col-span-3 bg-warning-subtle border border-warning-border rounded-lg p-2 flex flex-col justify-center">
+                    <span className="text-[9px] uppercase tracking-wider text-warning-fg font-bold">
                       Calculated Claim / Unit
                     </span>
                     {(() => {
@@ -1057,10 +1032,10 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                       }
                       return (
                         <div className="flex items-baseline gap-1.5 mt-0.5">
-                          <span className="text-base font-extrabold text-amber-400 font-mono">
+                          <span className="text-base font-bold text-warning-fg font-mono tabular-nums">
                             ₹{claimPerUnit.toFixed(2)}
                           </span>
-                          <span className="text-[10px] text-slate-400">
+                          <span className="text-[10px] text-fg-muted tabular-nums">
                             (Base Gap: ₹{baseGap.toFixed(2)})
                           </span>
                         </div>
@@ -1074,7 +1049,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
             <div className="flex justify-end pt-1">
               <button
                 type="submit"
-                className="bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-lg px-5 py-2 flex items-center justify-center gap-1.5 shadow-md shadow-blue-900/30 transition-all text-xs"
+                className={THEME_CLASSES.buttonPrimary}
               >
                 <Plus size={14} /> Add SKU to Master
               </button>
@@ -1083,15 +1058,15 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
           {/* Deletion / Modification Feedback Banner */}
           {skuFeedback && (
-            <div className="p-3 bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 rounded-xl text-xs flex items-center justify-between shadow-sm animate-in fade-in">
+            <div className="p-3 bg-success-subtle border border-success-border text-success-fg rounded-xl text-xs flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
+                <CheckCircle2 size={16} className="shrink-0" />
                 <span className="font-semibold">{skuFeedback}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setSkuFeedback(null)}
-                className="text-emerald-400 hover:text-white p-1 rounded hover:bg-emerald-900/40"
+                className="p-1 rounded hover:bg-surface cursor-pointer"
               >
                 <X size={14} />
               </button>
@@ -1099,11 +1074,11 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
           )}
 
           {/* SKU Catalog Table */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden text-xs shadow-xl">
+          <div className={`${THEME_CLASSES.tableWrapper} text-xs`}>
             <div className="overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
-                  <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase font-semibold">
+                  <tr className={THEME_CLASSES.tableHeadRow}>
                     <th className="p-3">Company</th>
                     <th className="p-3">SKU Code</th>
                     <th className="p-3">Product Name & Category</th>
@@ -1114,7 +1089,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                     <th className="p-3 text-center">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800 text-slate-200">
+                <tbody className="text-fg">
                   {skus
                     .filter((s) => skuCompanyFilter === 'ALL' || s.company_id === skuCompanyFilter)
                     .filter((s) => {
@@ -1135,56 +1110,67 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                         : undefined;
 
                       return (
-                        <tr key={s.id} className="hover:bg-slate-800/40 transition-colors">
-                          <td className="p-3 font-bold text-white">
-                            <span className="px-2 py-0.5 rounded bg-slate-800 text-blue-400 border border-slate-700 font-mono text-[10px]">
-                              {comp?.code || 'GENERIC'}
-                            </span>
-                            <span className="block text-[10px] text-slate-400 font-normal mt-0.5">
-                              {comp?.name || 'Principal'}
-                            </span>
+                        <tr key={s.id} className={THEME_CLASSES.tableRow}>
+                          <td className="p-3 font-bold text-fg-emphasized">
+                            <div className="flex items-center gap-2">
+                              <CompanyLogo
+                                logoUrl={comp?.logo_url}
+                                name={comp?.name || 'Principal'}
+                                code={comp?.code || 'GEN'}
+                                size="xs"
+                              />
+                              <div>
+                                <span className={THEME_CLASSES.badgeInfo}>
+                                  {comp?.code || 'GENERIC'}
+                                </span>
+                                <span className="block text-[10px] text-fg-muted font-normal mt-0.5">
+                                  {comp?.name || 'Principal'}
+                                </span>
+                              </div>
+                            </div>
                           </td>
-                          <td className="p-3 font-mono font-bold text-white">{s.code}</td>
+                          <td className="p-3 font-mono font-bold text-fg-emphasized">{s.code}</td>
                           <td className="p-3">
-                            <div className="font-semibold text-white">{s.name}</div>
-                            <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
+                            <div className="font-semibold text-fg-emphasized">{s.name}</div>
+                            <div className="text-[10px] text-fg-muted flex flex-wrap items-center gap-2 mt-0.5">
                               <span>{s.category || 'FMCG'}</span>
                               <span>•</span>
                               <span>Pack: {s.pack_size || 'Std'}</span>
                               <span>•</span>
                               <span className="font-mono">HSN: {s.hsn_code || '1905'}</span>
-                              <span className="px-1.5 py-0.2 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 font-mono font-bold">
+                              <span className={THEME_CLASSES.badgeInfo}>
                                 GST: {s.tax_rate !== undefined && s.tax_rate !== null ? s.tax_rate : 18}%
                               </span>
                             </div>
                           </td>
-                          <td className="p-3 text-right font-mono font-bold text-slate-200">₹{s.mrp.toFixed(2)}</td>
-                          <td className="p-3 text-right font-mono text-emerald-400 font-bold">
+                          <td className="p-3 text-right font-mono tabular-nums font-bold text-fg">₹{s.mrp.toFixed(2)}</td>
+                          <td className="p-3 text-right font-mono tabular-nums text-success-fg font-bold">
                             ₹{s.selling_price.toFixed(2)}
                           </td>
-                          <td className="p-3 text-right font-mono text-slate-400">₹{s.landing_price.toFixed(2)}</td>
+                          <td className="p-3 text-right font-mono tabular-nums text-fg-muted">₹{s.landing_price.toFixed(2)}</td>
                           <td className="p-3 text-center">
                             {isClaimEligible ? (
                               <div className="inline-flex flex-col items-center">
-                                <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold inline-flex items-center gap-1">
-                                  <ShieldCheck size={11} className="text-amber-400" />
+                                <span className={THEME_CLASSES.badgePending}>
+                                  <ShieldCheck size={11} />
                                   Claim: ₹{s.expected_claim_per_unit.toFixed(2)}/u
                                 </span>
-                                <span className="text-[9px] text-slate-400 mt-0.5 max-w-[140px] truncate">
+                                <span className="text-[9px] text-fg-subtle mt-0.5 max-w-[140px] truncate">
                                   {linkedScheme ? linkedScheme.schemeName : 'Active Trade Scheme'}
                                 </span>
                               </div>
                             ) : (
-                              <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 text-[10px] font-semibold inline-flex items-center gap-1">
-                                <CheckCircle2 size={11} className="text-emerald-400" /> Normal (+₹{margin.toFixed(2)})
+                              <span className={THEME_CLASSES.badgeNeutral}>
+                                <CheckCircle2 size={11} className="text-success-fg" /> Normal (+₹{margin.toFixed(2)})
                               </span>
                             )}
                           </td>
                           <td className="p-3 text-center">
                             <div className="flex items-center justify-center gap-1.5">
                               <button
+                                type="button"
                                 onClick={() => setEditingSku(s)}
-                                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white"
+                                className={THEME_CLASSES.buttonSecondary}
                                 title="Edit SKU & Claim Eligibility"
                               >
                                 <Edit3 size={13} />
@@ -1192,7 +1178,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                               <button
                                 type="button"
                                 onClick={() => setSkuToDelete(s)}
-                                className="p-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 hover:text-rose-200 transition-colors"
+                                className={THEME_CLASSES.buttonDestructiveSubtle}
                                 title={`Delete SKU ${s.name} (${s.code})`}
                               >
                                 <Trash2 size={13} />
@@ -1211,51 +1197,53 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
       {/* BULK SKU CSV UPLOAD MODAL */}
       {isBulkImportOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-4xl w-full p-5 space-y-4`}>
+            <div className="flex items-center justify-between border-b border-border pb-3">
               <div className="flex items-center gap-2">
-                <Upload size={18} className="text-blue-400" />
-                <h3 className="font-bold text-white text-sm">Bulk Upload Company-Wise SKU & Price Master (CSV)</h3>
+                <Upload size={18} className="text-brand-fg" />
+                <h3 className={THEME_CLASSES.heading3}>Bulk Upload Company-Wise SKU & Price Master (CSV)</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setIsBulkImportOpen(false)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted cursor-pointer"
               >
                 <X size={18} />
               </button>
             </div>
 
-            <p className="text-xs text-slate-300 leading-relaxed">
+            <p className="text-xs text-fg-muted leading-relaxed">
               Upload or paste a CSV file containing company codes, SKU codes, product names, categories, MRPs, PTRs, and Landing Costs. System automatically maps company codes and flags subsidized scheme items.
             </p>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Drag Drop File Input */}
-              <div className="p-4 bg-slate-950 border border-dashed border-slate-700 rounded-xl flex flex-col items-center justify-center text-center space-y-2">
-                <FileSpreadsheet size={28} className="text-blue-400" />
-                <span className="text-xs font-bold text-white">Choose CSV File</span>
-                <span className="text-[10px] text-slate-400">Drag & drop or click to upload `.csv` spreadsheet</span>
+              <div className="p-4 bg-muted border border-dashed border-border-strong rounded-xl flex flex-col items-center justify-center text-center space-y-2">
+                <FileSpreadsheet size={28} className="text-brand-fg" />
+                <span className="text-xs font-bold text-fg-emphasized">Choose CSV File</span>
+                <span className="text-[10px] text-fg-muted">Drag & drop or click to upload `.csv` spreadsheet</span>
                 <input
                   type="file"
                   accept=".csv,text/csv"
                   onChange={handleFileUpload}
-                  className="mt-2 text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-blue-600 file:text-white hover:file:bg-blue-500 cursor-pointer"
+                  className="mt-2 text-xs text-fg file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-brand-solid file:text-white hover:file:bg-brand-solid-hover cursor-pointer"
                 />
               </div>
 
               {/* Quick CSV Template Helper */}
-              <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl space-y-2 text-xs">
-                <span className="font-bold text-slate-200 block">Expected CSV Format:</span>
-                <code className="block bg-slate-900 p-2 rounded text-[10px] text-blue-300 font-mono overflow-x-auto">
+              <div className="p-4 bg-muted border border-border rounded-xl space-y-2 text-xs">
+                <span className="font-bold text-fg-emphasized block">Expected CSV Format:</span>
+                <code className="block bg-surface border border-border p-2 rounded text-[10px] text-brand-fg font-mono overflow-x-auto">
                   Company Code, SKU Code, Product Name, Category, HSN, Pack Size, MRP, PTR, Landing Cost, GST Rate %
                 </code>
                 <div className="pt-2 flex items-center gap-2">
                   <button
+                    type="button"
                     onClick={handleDownloadSkuTemplate}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-blue-400 text-[11px] font-bold flex items-center gap-1 border border-slate-700"
+                    className={THEME_CLASSES.buttonSecondary}
                   >
-                    <Download size={12} /> Get Sample CSV Template
+                    <Download size={12} className="text-brand-fg" /> Get Sample CSV Template
                   </button>
                 </div>
               </div>
@@ -1263,7 +1251,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
             {/* Direct CSV Text Area */}
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-300">Or Paste CSV Raw Data:</label>
+              <label className="block text-xs font-bold text-fg">Or Paste CSV Raw Data:</label>
               <textarea
                 rows={4}
                 placeholder={`Company Code,SKU Code,Product Name,Category,HSN Code,Pack Size,MRP,PTR Selling Price,Landing Cost,GST Rate %\nBRIT,BRIT-GOODDAY-100,Britannia Good Day Butter 100g,Biscuits & Cookies,1905,24 Packs/Case,30,24.50,21.00,18\nAMUL,AMUL-MILK-500,Amul Taaza Toned Milk 500ml Pouch,Dairy Fresh,0401,30 Pouches/Crate,27,24.50,22.00,5`}
@@ -1272,7 +1260,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                   setCsvText(e.target.value);
                   handleParseCsvContent(e.target.value);
                 }}
-                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-3 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-blue-500"
+                className={`${THEME_CLASSES.input} w-full font-mono`}
               ></textarea>
             </div>
 
@@ -1280,17 +1268,17 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
             {parsedPreviewSkus.length > 0 && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-white flex items-center gap-1.5">
-                    <CheckSquare size={14} className="text-emerald-400" /> Validation Preview ({parsedPreviewSkus.filter((r) => r.isValid).length} Valid SKU Rows)
+                  <span className="font-bold text-fg-emphasized flex items-center gap-1.5">
+                    <CheckSquare size={14} className="text-success-fg" /> Validation Preview ({parsedPreviewSkus.filter((r) => r.isValid).length} Valid SKU Rows)
                   </span>
-                  <span className="text-[11px] text-amber-400">
+                  <span className="text-[11px] text-warning-fg font-semibold">
                     {parsedPreviewSkus.filter((r) => r.below_cost_flag).length} Subsidized Scheme Items Detected
                   </span>
                 </div>
 
-                <div className="max-h-48 overflow-y-auto border border-slate-800 rounded-xl bg-slate-950 text-[11px]">
+                <div className="max-h-48 overflow-y-auto border border-border rounded-xl bg-surface text-[11px]">
                   <table className="w-full text-left">
-                    <thead className="bg-slate-900 border-b border-slate-800 text-slate-400 sticky top-0">
+                    <thead className={`${THEME_CLASSES.tableHeadRow} sticky top-0`}>
                       <tr>
                         <th className="p-2">Company</th>
                         <th className="p-2">SKU Code</th>
@@ -1301,26 +1289,26 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                         <th className="p-2 text-center">Validation</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-800 text-slate-200 font-mono">
+                    <tbody className="divide-y divide-border text-fg font-mono">
                       {parsedPreviewSkus.map((r, idx) => (
-                        <tr key={idx} className={r.isValid ? 'hover:bg-slate-900' : 'bg-rose-950/20'}>
-                          <td className="p-2 font-bold text-blue-400">{r.company_code}</td>
-                          <td className="p-2 font-bold text-white">{r.code}</td>
-                          <td className="p-2 font-sans font-medium text-slate-200">{r.name}</td>
-                          <td className="p-2 text-right text-slate-300">₹{r.mrp}</td>
-                          <td className="p-2 text-right text-emerald-400 font-bold">₹{r.selling_price}</td>
-                          <td className="p-2 text-right text-slate-400">₹{r.landing_price}</td>
+                        <tr key={idx} className={r.isValid ? 'hover:bg-muted/60' : 'bg-destructive-subtle'}>
+                          <td className="p-2 font-bold text-brand-fg">{r.company_code}</td>
+                          <td className="p-2 font-bold text-fg-emphasized">{r.code}</td>
+                          <td className="p-2 font-sans font-medium text-fg">{r.name}</td>
+                          <td className="p-2 text-right tabular-nums text-fg-muted">₹{r.mrp}</td>
+                          <td className="p-2 text-right tabular-nums text-success-fg font-bold">₹{r.selling_price}</td>
+                          <td className="p-2 text-right tabular-nums text-fg-muted">₹{r.landing_price}</td>
                           <td className="p-2 text-center font-sans">
                             {r.below_cost_flag ? (
-                              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold text-[9px]">
+                              <span className={THEME_CLASSES.badgePending}>
                                 Subsidized Scheme
                               </span>
                             ) : r.isValid ? (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold text-[9px]">
+                              <span className={THEME_CLASSES.badgeSuccess}>
                                 Ready
                               </span>
                             ) : (
-                              <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-bold text-[9px]">
+                              <span className={THEME_CLASSES.badgeAlert}>
                                 {r.validationMsg}
                               </span>
                             )}
@@ -1334,17 +1322,19 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
             )}
 
             {/* Modal Actions */}
-            <div className="flex items-center justify-end gap-3 border-t border-slate-800 pt-3">
+            <div className="flex items-center justify-end gap-3 border-t border-border pt-3">
               <button
+                type="button"
                 onClick={() => setIsBulkImportOpen(false)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 Cancel
               </button>
               <button
+                type="button"
                 onClick={handleCommitBulkImport}
                 disabled={parsedPreviewSkus.filter((r) => r.isValid).length === 0}
-                className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-blue-900/30"
+                className={THEME_CLASSES.buttonPrimary}
               >
                 <CheckCircle2 size={15} /> Commit Bulk SKU Master Data
               </button>
@@ -1355,15 +1345,16 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
       {/* SINGLE SKU EDIT MODAL */}
       {editingSku && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="font-bold text-white text-sm flex items-center gap-2">
-                <Edit3 size={16} className="text-blue-400" /> Edit SKU & Master Prices
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-lg w-full p-5 space-y-4`}>
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <h3 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <Edit3 size={16} className="text-brand-fg" /> Edit SKU & Master Prices
               </h3>
               <button
+                type="button"
                 onClick={() => setEditingSku(null)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted cursor-pointer"
               >
                 <X size={16} />
               </button>
@@ -1371,11 +1362,11 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
             <form onSubmit={handleSaveEditSku} className="space-y-3 text-xs">
               <div>
-                <label className="block font-bold text-slate-400 mb-1">Company</label>
+                <label className="block font-bold text-fg-muted mb-1">Company</label>
                 <select
                   value={editingSku.company_id}
                   onChange={(e) => setEditingSku({ ...editingSku, company_id: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-bold"
+                  className={`${THEME_CLASSES.select} w-full font-bold`}
                 >
                   {companies.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -1387,97 +1378,97 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block font-bold text-slate-400 mb-1">SKU Code</label>
+                  <label className="block font-bold text-fg-muted mb-1">SKU Code</label>
                   <input
                     type="text"
                     value={editingSku.code}
                     onChange={(e) => setEditingSku({ ...editingSku, code: e.target.value.toUpperCase() })}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-mono uppercase"
+                    className={`${THEME_CLASSES.input} w-full font-mono uppercase`}
                     required
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-400 mb-1">Pack Size</label>
+                  <label className="block font-bold text-fg-muted mb-1">Pack Size</label>
                   <input
                     type="text"
                     value={editingSku.pack_size || ''}
                     onChange={(e) => setEditingSku({ ...editingSku, pack_size: e.target.value })}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white"
+                    className={`${THEME_CLASSES.input} w-full`}
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block font-bold text-slate-400 mb-1">Product Name</label>
+                <label className="block font-bold text-fg-muted mb-1">Product Name</label>
                 <input
                   type="text"
                   value={editingSku.name}
                   onChange={(e) => setEditingSku({ ...editingSku, name: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white"
+                  className={`${THEME_CLASSES.input} w-full`}
                   required
                 />
               </div>
 
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="block font-bold text-slate-400 mb-1">MRP ₹</label>
+                  <label className="block font-bold text-fg-muted mb-1">MRP ₹</label>
                   <input
                     type="number"
                     step="0.01"
                     value={editingSku.mrp}
                     onChange={(e) => setEditingSku({ ...editingSku, mrp: Number(e.target.value) })}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-mono"
+                    className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                     required
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-400 mb-1">PTR (Selling ₹)</label>
+                  <label className="block font-bold text-fg-muted mb-1">PTR (Selling ₹)</label>
                   <input
                     type="number"
                     step="0.01"
                     value={editingSku.selling_price}
                     onChange={(e) => setEditingSku({ ...editingSku, selling_price: Number(e.target.value) })}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-emerald-400 font-mono font-bold"
+                    className={`${THEME_CLASSES.input} w-full text-success-fg font-mono font-bold tabular-nums`}
                     required
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-400 mb-1">Landing Cost ₹</label>
+                  <label className="block font-bold text-fg-muted mb-1">Landing Cost ₹</label>
                   <input
                     type="number"
                     step="0.01"
                     value={editingSku.landing_price}
                     onChange={(e) => setEditingSku({ ...editingSku, landing_price: Number(e.target.value) })}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-slate-300 font-mono"
+                    className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="block font-bold text-slate-400 mb-1">Category</label>
+                  <label className="block font-bold text-fg-muted mb-1">Category</label>
                   <input
                     type="text"
                     value={editingSku.category || ''}
                     onChange={(e) => setEditingSku({ ...editingSku, category: e.target.value })}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white"
+                    className={`${THEME_CLASSES.input} w-full`}
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-400 mb-1">HSN Code</label>
+                  <label className="block font-bold text-fg-muted mb-1">HSN Code</label>
                   <input
                     type="text"
                     value={editingSku.hsn_code || ''}
                     onChange={(e) => setEditingSku({ ...editingSku, hsn_code: e.target.value })}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-mono"
+                    className={`${THEME_CLASSES.input} w-full font-mono`}
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-400 mb-1">GST Rate %</label>
+                  <label className="block font-bold text-fg-muted mb-1">GST Rate %</label>
                   <select
                     value={editingSku.tax_rate !== undefined && editingSku.tax_rate !== null ? editingSku.tax_rate : 18}
                     onChange={(e) => setEditingSku({ ...editingSku, tax_rate: Number(e.target.value) })}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-mono"
+                    className={`${THEME_CLASSES.select} w-full font-mono`}
                   >
                     <option value={0}>0% (Exempt)</option>
                     <option value={5}>5% GST</option>
@@ -1489,13 +1480,13 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
               </div>
 
               {/* DEDICATED CLAIM ELIGIBILITY CONTROLS IN EDIT MODAL */}
-              <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2.5">
+              <div className="p-3 bg-muted border border-border rounded-xl space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Coins size={15} className="text-amber-400" />
+                    <Coins size={15} className="text-warning-fg" />
                     <div>
-                      <span className="font-bold text-slate-200 text-xs block">Trade Scheme & Claim Participation</span>
-                      <span className="text-[10px] text-slate-400">Track and accrue claims for this SKU</span>
+                      <span className="font-bold text-fg-emphasized text-xs block">Trade Scheme & Claim Participation</span>
+                      <span className="text-[10px] text-fg-muted">Track and accrue claims for this SKU</span>
                     </div>
                   </div>
 
@@ -1515,20 +1506,20 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                         claim_scheme_id: next ? nextSchemeId : null,
                       });
                     }}
-                    className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold transition-all border ${
+                    className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-colors border cursor-pointer ${
                       editingSku.is_claim_eligible
-                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                        ? 'bg-warning-subtle text-warning-fg border-warning-border'
+                        : 'bg-surface text-fg-muted border-border'
                     }`}
                   >
                     {editingSku.is_claim_eligible ? (
                       <>
-                        <ToggleRight size={18} className="text-amber-400" />
+                        <ToggleRight size={18} className="text-warning-fg" />
                         <span>Eligible: ON</span>
                       </>
                     ) : (
                       <>
-                        <ToggleLeft size={18} className="text-slate-500" />
+                        <ToggleLeft size={18} className="text-fg-subtle" />
                         <span>Eligible: OFF</span>
                       </>
                     )}
@@ -1536,15 +1527,15 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                 </div>
 
                 {editingSku.is_claim_eligible && (
-                  <div className="space-y-2 pt-2 border-t border-slate-800">
+                  <div className="space-y-2 pt-2 border-t border-border">
                     <div>
-                      <label className="block text-[10px] font-bold text-amber-300 mb-1 flex items-center gap-1">
+                      <label className="block text-[10px] font-bold text-warning-fg mb-1 flex items-center gap-1">
                         <Percent size={11} /> Linked Trade Scheme *
                       </label>
                       <select
                         value={editingSku.claim_scheme_id || ''}
                         onChange={(e) => setEditingSku({ ...editingSku, claim_scheme_id: e.target.value })}
-                        className="w-full bg-slate-900 border border-amber-500/40 rounded-lg p-2 text-white font-medium focus:outline-none focus:border-amber-400"
+                        className={`${THEME_CLASSES.select} w-full font-medium`}
                       >
                         <option value="">-- Choose Company Scheme --</option>
                         {INITIAL_TRADE_SCHEMES.filter(
@@ -1568,32 +1559,32 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
                     <div className="grid grid-cols-2 gap-2">
                       <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-1">Effective From</label>
+                        <label className="block text-[10px] font-bold text-fg-muted mb-1">Effective From</label>
                         <input
                           type="date"
                           value={editingSku.effective_from || '2026-01-01'}
                           onChange={(e) => setEditingSku({ ...editingSku, effective_from: e.target.value })}
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg p-1.5 text-white text-xs"
+                          className={`${THEME_CLASSES.input} w-full`}
                         />
                       </div>
                       <div>
-                        <label className="block text-[10px] font-bold text-slate-400 mb-1">Effective To</label>
+                        <label className="block text-[10px] font-bold text-fg-muted mb-1">Effective To</label>
                         <input
                           type="date"
                           value={editingSku.effective_to || '2026-12-31'}
                           onChange={(e) => setEditingSku({ ...editingSku, effective_to: e.target.value })}
-                          className="w-full bg-slate-900 border border-slate-700 rounded-lg p-1.5 text-white text-xs"
+                          className={`${THEME_CLASSES.input} w-full`}
                         />
                       </div>
                     </div>
 
                     {/* Calculation breakdown card */}
-                    <div className="bg-amber-950/40 border border-amber-500/30 rounded-lg p-2.5 flex items-center justify-between">
+                    <div className="bg-warning-subtle border border-warning-border rounded-lg p-2.5 flex items-center justify-between">
                       <div>
-                        <span className="text-[10px] uppercase font-bold text-amber-300 block">
+                        <span className="text-[10px] uppercase font-bold text-warning-fg block">
                           Expected Claim Rate
                         </span>
-                        <span className="text-[10px] text-slate-400">
+                        <span className="text-[10px] text-fg-muted tabular-nums">
                           Base Gap: ₹{(editingSku.landing_price - editingSku.selling_price).toFixed(2)}
                         </span>
                       </div>
@@ -1615,7 +1606,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                             claim = Math.max(0, baseGap);
                           }
                           return (
-                            <span className="text-base font-extrabold text-amber-400 font-mono">
+                            <span className="text-base font-bold text-warning-fg font-mono tabular-nums">
                               ₹{claim.toFixed(2)} / unit
                             </span>
                           );
@@ -1626,17 +1617,17 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                 )}
               </div>
 
-              <div className="flex items-center justify-end gap-2 border-t border-slate-800 pt-3">
+              <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
                 <button
                   type="button"
                   onClick={() => setEditingSku(null)}
-                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold"
+                  className={THEME_CLASSES.buttonSecondary}
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1.5 shadow"
+                  className={THEME_CLASSES.buttonPrimary}
                 >
                   <CheckCircle2 size={15} /> Save SKU Changes
                 </button>
@@ -1648,62 +1639,62 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
       {/* SKU DELETE CONFIRMATION POPUP MODAL */}
       {skuToDelete && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="font-bold text-sm flex items-center gap-2 text-rose-400">
-                <AlertTriangle size={18} className="text-rose-400" /> Confirm SKU Deletion
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} max-w-md w-full p-5 space-y-4`}>
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <h3 className="font-bold text-sm flex items-center gap-2 text-destructive-fg">
+                <AlertTriangle size={18} /> Confirm SKU Deletion
               </h3>
               <button
                 type="button"
                 onClick={() => setSkuToDelete(null)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors"
+                className="text-fg-muted hover:text-fg p-1 rounded-lg hover:bg-muted cursor-pointer"
               >
                 <X size={16} />
               </button>
             </div>
 
             <div className="space-y-3 text-xs">
-              <p className="text-slate-300">
+              <p className="text-fg">
                 Are you sure you want to permanently delete this product SKU from the database and master catalog?
               </p>
 
-              <div className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
+              <div className="p-3.5 bg-muted border border-border rounded-xl space-y-2">
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-400">SKU Code:</span>
-                  <span className="font-mono font-bold text-white bg-slate-800 px-2 py-0.5 rounded border border-slate-700">
+                  <span className="text-fg-muted">SKU Code:</span>
+                  <span className={THEME_CLASSES.badgeNeutral}>
                     {skuToDelete.code}
                   </span>
                 </div>
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-400">Product Name:</span>
-                  <span className="font-semibold text-white text-right max-w-[220px] truncate">{skuToDelete.name}</span>
+                  <span className="text-fg-muted">Product Name:</span>
+                  <span className="font-semibold text-fg-emphasized text-right max-w-[220px] truncate">{skuToDelete.name}</span>
                 </div>
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-400">Category / Pack:</span>
-                  <span className="text-slate-300">{skuToDelete.category || 'FMCG'} • {skuToDelete.pack_size || 'Std'}</span>
+                  <span className="text-fg-muted">Category / Pack:</span>
+                  <span className="text-fg">{skuToDelete.category || 'FMCG'} • {skuToDelete.pack_size || 'Std'}</span>
                 </div>
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-400">MRP / PTR / PTS:</span>
-                  <span className="font-mono text-emerald-400 font-bold">
+                  <span className="text-fg-muted">MRP / PTR / PTS:</span>
+                  <span className="font-mono tabular-nums text-success-fg font-bold">
                     ₹{skuToDelete.mrp.toFixed(2)} / ₹{skuToDelete.selling_price.toFixed(2)} / ₹{skuToDelete.landing_price.toFixed(2)}
                   </span>
                 </div>
               </div>
 
-              <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/30 text-rose-300 flex items-start gap-2">
-                <AlertCircle size={15} className="shrink-0 mt-0.5 text-rose-400" />
+              <div className="p-2.5 rounded-lg bg-destructive-subtle border border-destructive-border text-destructive-fg flex items-start gap-2">
+                <AlertCircle size={15} className="shrink-0 mt-0.5" />
                 <span className="text-[11px] leading-relaxed">
                   This SKU will be permanently removed from cloud database, price lists, order punching, and stock tally.
                 </span>
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-slate-800 pt-3">
+            <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
               <button
                 type="button"
                 onClick={() => setSkuToDelete(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 Cancel
               </button>
@@ -1718,7 +1709,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                   setSkuFeedback(`SKU "${targetName}" (${targetCode}) was successfully deleted from the database.`);
                   setTimeout(() => setSkuFeedback(null), 5000);
                 }}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-rose-900/30 transition-all"
+                className={THEME_CLASSES.buttonDestructiveSolid}
               >
                 <Trash2 size={14} /> Yes, Delete SKU
               </button>
@@ -1730,21 +1721,32 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       {/* Retailers Master */}
       {(activeTab === 'RETAILERS' || activeTab === 'MY_RETAILERS') && (
         <div className="space-y-4">
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex items-center justify-between">
+          <div className={`${THEME_CLASSES.card} p-4 flex items-center justify-between`}>
             <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <Store size={16} className="text-amber-400" /> GT Beat Retailers Master ({retailers.length} Stores)
+              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+                <Store size={16} className="text-warning-fg" /> GT Beat Retailers Master ({retailers.length} Stores)
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className={THEME_CLASSES.bodyMuted}>
                 General Trade beat stores, tagged agents, and credit limits.
               </p>
             </div>
           </div>
 
+          {retailerError && (
+            <div className="p-3 bg-destructive-subtle border border-destructive-border text-destructive-fg rounded-xl text-xs flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <AlertCircle size={16} className="shrink-0" />
+                <span className="font-semibold">{retailerError}</span>
+              </div>
+              <button type="button" onClick={() => setRetailerError(null)} className="p-1 rounded hover:bg-surface cursor-pointer">
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
           {(() => {
             const phoneStatus = validatePhoneNumber(retPhone, false);
             const gstinStatus = validateGSTIN(retGstin, false);
-            const nameStatus = validateStoreName(retName);
             const cleanPhoneDigits = retPhone.replace(/\D/g, '');
             const existingStoreWithPhone =
               cleanPhoneDigits.length === 10
@@ -1752,20 +1754,20 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                 : undefined;
 
             return (
-              <form onSubmit={handleAddRetailer} className="p-3.5 bg-slate-900 border border-slate-800 rounded-xl space-y-3 text-xs">
-                <div className="text-xs font-bold text-white flex items-center justify-between border-b border-slate-800 pb-2">
+              <form onSubmit={handleAddRetailer} className={`${THEME_CLASSES.card} p-3.5 space-y-3 text-xs`}>
+                <div className="text-xs font-bold text-fg-emphasized flex items-center justify-between border-b border-border pb-2">
                   <div className="flex items-center gap-2">
-                    <Plus size={14} className="text-emerald-400" /> Onboard New Store Outlet
-                    <span className="text-[10px] text-emerald-400 font-mono font-normal">Contact Number = Unique Identifier</span>
+                    <Plus size={14} className="text-success-fg" /> Onboard New Store Outlet
+                    <span className="text-[10px] text-success-fg font-mono font-normal">Contact Number = Unique Identifier</span>
                   </div>
                 </div>
 
                 {isAgent && availableBeatsForOnboarding.length === 0 && (
-                  <div className="p-3 rounded-xl bg-amber-950/70 border border-amber-600/80 text-amber-200 text-xs space-y-1">
-                    <div className="flex items-center gap-1.5 font-bold text-amber-300">
+                  <div className="p-3 rounded-xl bg-warning-subtle border border-warning-border text-warning-fg text-xs space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold">
                       <AlertTriangle size={15} /> Store Onboarding Blocked (0 Assigned Beats)
                     </div>
-                    <p className="text-[11px] text-amber-200/90 leading-snug">
+                    <p className="text-[11px] leading-snug">
                       Your agent account does not have any assigned territory beats. Store onboarding is restricted until an administrator assigns a beat route to your profile.
                     </p>
                   </div>
@@ -1773,14 +1775,14 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
-                    <label className="block text-[10px] font-bold text-slate-300 mb-1 flex items-center justify-between">
+                    <label className="block text-[10px] font-bold text-fg mb-1 flex items-center justify-between">
                       <span>Outlet / Store Name *</span>
                       {retName.trim().length >= 2 ? (
-                        <span className="text-[9px] text-emerald-400 font-medium flex items-center gap-0.5">
+                        <span className="text-[9px] text-success-fg font-medium flex items-center gap-0.5">
                           <CheckCircle2 size={10} /> Valid
                         </span>
                       ) : retName.length > 0 ? (
-                        <span className="text-[9px] text-amber-400 font-medium flex items-center gap-0.5">
+                        <span className="text-[9px] text-warning-fg font-medium flex items-center gap-0.5">
                           <AlertCircle size={10} /> Min 2 chars
                         </span>
                       ) : null}
@@ -1790,33 +1792,33 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                       placeholder="e.g. Laxmi Provision Store"
                       value={retName}
                       onChange={(e) => setRetName(e.target.value)}
-                      className={`w-full bg-slate-950 border rounded-lg px-2.5 py-1.5 text-white focus:outline-none ${
+                      className={`${THEME_CLASSES.input} w-full ${
                         retName.length > 0 && retName.trim().length < 2
-                          ? 'border-amber-500 focus:border-amber-400'
-                          : 'border-slate-700 focus:border-emerald-500'
+                          ? 'border-warning-solid'
+                          : ''
                       }`}
                       required
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[10px] font-bold text-slate-300 mb-1 flex items-center justify-between">
+                    <label className="block text-[10px] font-bold text-fg mb-1 flex items-center justify-between">
                       <span>Contact Number (10 Digits) *</span>
                       <span className="text-[9px] font-mono">
                         {existingStoreWithPhone ? (
-                          <span className="text-rose-400 font-bold flex items-center gap-0.5">
+                          <span className="text-destructive-fg font-bold flex items-center gap-0.5">
                             <AlertTriangle size={10} /> Duplicate Contact
                           </span>
                         ) : retPhone.length === 10 && phoneStatus.isValid ? (
-                          <span className="text-emerald-400 flex items-center gap-0.5">
+                          <span className="text-success-fg flex items-center gap-0.5">
                             <CheckCircle2 size={10} /> 10/10 Digits Valid
                           </span>
                         ) : retPhone.length > 0 ? (
-                          <span className="text-amber-400 flex items-center gap-0.5">
+                          <span className="text-warning-fg flex items-center gap-0.5">
                             <AlertCircle size={10} /> {retPhone.length}/10 digits
                           </span>
                         ) : (
-                          <span className="text-emerald-400">Unique Key</span>
+                          <span className="text-success-fg">Unique Key</span>
                         )}
                       </span>
                     </label>
@@ -1826,21 +1828,21 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                       maxLength={10}
                       value={retPhone}
                       onChange={(e) => setRetPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
-                      className={`w-full bg-slate-950 border rounded-lg px-2.5 py-1.5 text-white font-mono focus:outline-none ${
+                      className={`${THEME_CLASSES.input} w-full font-mono ${
                         existingStoreWithPhone
-                          ? 'border-rose-500 focus:border-rose-400'
+                          ? 'border-destructive-solid'
                           : retPhone.length > 0 && !phoneStatus.isValid
-                          ? 'border-amber-500 focus:border-amber-400'
-                          : 'border-slate-700 focus:border-emerald-500'
+                          ? 'border-warning-solid'
+                          : ''
                       }`}
                       required
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[10px] font-bold text-slate-300 mb-1 flex items-center justify-between">
+                    <label className="block text-[10px] font-bold text-fg mb-1 flex items-center justify-between">
                       <span>Assign to Beat *</span>
-                      <span className="text-[9px] text-blue-400 font-mono font-normal">
+                      <span className="text-[9px] text-brand-fg font-mono font-normal">
                         {isAdmin
                           ? 'All Beats (Admin)'
                           : isBilling
@@ -1852,7 +1854,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                       value={retBeatId}
                       onChange={(e) => setRetBeatId(e.target.value)}
                       disabled={isAgent && availableBeatsForOnboarding.length === 0}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                      className={`${THEME_CLASSES.select} w-full disabled:opacity-50 disabled:cursor-not-allowed`}
                       required
                     >
                       {availableBeatsForOnboarding.length === 0 ? (
@@ -1870,29 +1872,29 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
                 {/* Prominent Duplicate Contact Number Alert Banner in SetupView */}
                 {existingStoreWithPhone && (
-                  <div className="p-2.5 rounded-xl bg-rose-950/70 border border-rose-600/80 text-rose-200 text-xs space-y-1.5 animate-in fade-in duration-200">
-                    <div className="flex items-center gap-1.5 font-bold text-rose-300">
-                      <AlertTriangle size={14} className="text-rose-400 shrink-0" />
+                  <div className="p-2.5 rounded-xl bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs space-y-1.5">
+                    <div className="flex items-center gap-1.5 font-bold">
+                      <AlertTriangle size={14} className="shrink-0" />
                       <span>Store Onboarding Blocked (Duplicate Contact Number):</span>
                     </div>
-                    <p className="text-[11px] text-rose-200/90 leading-snug">
+                    <p className="text-[11px] leading-snug">
                       Each retailer must have a unique 10-digit contact number.
                     </p>
-                    <div className="bg-black/40 p-2 rounded-lg text-[10px] space-y-0.5 border border-rose-900/50">
-                      <div className="text-slate-300 font-semibold">• Store: {existingStoreWithPhone.name} ({existingStoreWithPhone.code})</div>
-                      <div className="text-slate-400">• Beat Route: {existingStoreWithPhone.beat_name}</div>
-                      <div className="text-slate-400">• Registered Phone: <span className="font-mono text-emerald-400">{existingStoreWithPhone.phone}</span></div>
+                    <div className="bg-surface p-2 rounded-lg text-[10px] space-y-0.5 border border-destructive-border">
+                      <div className="text-fg-emphasized font-semibold">• Store: {existingStoreWithPhone.name} ({existingStoreWithPhone.code})</div>
+                      <div className="text-fg-muted">• Beat Route: {existingStoreWithPhone.beat_name}</div>
+                      <div className="text-fg-muted">• Registered Phone: <span className="font-mono text-success-fg">{existingStoreWithPhone.phone}</span></div>
                     </div>
                   </div>
                 )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-1">
                   <div>
-                    <label className="block text-[10px] text-slate-400 mb-1">Trade Channel</label>
+                    <label className="block text-[10px] text-fg-muted mb-1">Trade Channel</label>
                     <select
                       value={retChannel}
                       onChange={(e) => setRetChannel(e.target.value as any)}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-emerald-500"
+                      className={`${THEME_CLASSES.select} w-full`}
                     >
                       <option value="GT">GT (General Trade)</option>
                       <option value="MT">MT (Modern Trade)</option>
@@ -1902,20 +1904,20 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                   </div>
 
                   <div>
-                    <label className="block text-[10px] text-slate-400 mb-1">Owner / Contact</label>
+                    <label className="block text-[10px] text-fg-muted mb-1">Owner / Contact</label>
                     <input
                       type="text"
                       placeholder="e.g. Rajesh Sharma"
                       value={retOwner}
                       onChange={(e) => setRetOwner(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-emerald-500"
+                      className={`${THEME_CLASSES.input} w-full`}
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[10px] text-slate-400 mb-1 flex items-center justify-between">
+                    <label className="block text-[10px] text-fg-muted mb-1 flex items-center justify-between">
                       <span>GSTIN Number</span>
-                      <span className="text-[9px] text-slate-500">Optional</span>
+                      <span className="text-[9px] text-fg-subtle">Optional</span>
                     </label>
                     <input
                       type="text"
@@ -1923,24 +1925,24 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                       placeholder="e.g. 27AAAAA0000A1Z5"
                       value={retGstin}
                       onChange={(e) => setRetGstin(e.target.value.toUpperCase().replace(/[\s-]/g, ''))}
-                      className={`w-full bg-slate-950 border rounded-lg px-2.5 py-1.5 text-white font-mono uppercase focus:outline-none ${
+                      className={`${THEME_CLASSES.input} w-full font-mono uppercase ${
                         retGstin.length > 0
                           ? gstinStatus.isValid
-                            ? 'border-emerald-500 focus:border-emerald-400'
-                            : 'border-rose-500 focus:border-rose-400'
-                          : 'border-slate-700 focus:border-emerald-500'
+                            ? 'border-success-solid'
+                            : 'border-destructive-solid'
+                          : ''
                       }`}
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[10px] text-slate-400 mb-1">Credit Limit ₹</label>
+                    <label className="block text-[10px] text-fg-muted mb-1">Credit Limit ₹</label>
                     <input
                       type="number"
                       placeholder="50000"
                       value={retLimit}
                       onChange={(e) => setRetLimit(Number(e.target.value))}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono focus:outline-none focus:border-emerald-500"
+                      className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                     />
                   </div>
                 </div>
@@ -1948,22 +1950,22 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                 {/* Real-time GSTIN validation feedback */}
                 {retGstin.length > 0 && (
                   <div
-                    className={`p-2 rounded-xl text-[10px] flex items-start gap-1.5 ${
+                    className={`p-2 rounded-xl text-[10px] flex items-start gap-1.5 border ${
                       gstinStatus.isValid
-                        ? 'bg-emerald-950/50 border border-emerald-800 text-emerald-300'
-                        : 'bg-rose-950/50 border border-rose-800 text-rose-300'
+                        ? 'bg-success-subtle border-success-border text-success-fg'
+                        : 'bg-destructive-subtle border-destructive-border text-destructive-fg'
                     }`}
                   >
                     {gstinStatus.isValid ? (
                       <>
-                        <CheckCircle2 size={13} className="text-emerald-400 shrink-0 mt-0.5" />
+                        <CheckCircle2 size={13} className="shrink-0 mt-0.5" />
                         <div>
                           <strong>Valid 15-character GSTIN:</strong> State {retGstin.slice(0, 2)} | PAN {retGstin.slice(2, 12)} | Checksum {retGstin.slice(12)}
                         </div>
                       </>
                     ) : (
                       <>
-                        <AlertCircle size={13} className="text-rose-400 shrink-0 mt-0.5" />
+                        <AlertCircle size={13} className="shrink-0 mt-0.5" />
                         <div>
                           <strong>GSTIN Validation Notice:</strong> {gstinStatus.error}
                         </div>
@@ -1976,7 +1978,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                   <button
                     type="submit"
                     disabled={(isAgent && availableBeatsForOnboarding.length === 0) || !!existingStoreWithPhone}
-                    className="bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-bold rounded-lg px-5 py-2 text-xs flex items-center gap-1.5 shadow"
+                    className={THEME_CLASSES.buttonSuccess}
                   >
                     <CheckCircle2 size={14} />
                     {isAgent && availableBeatsForOnboarding.length === 0 ? 'Onboarding Disabled (0 Beats)' : 'Complete Store Onboarding'}
@@ -1986,10 +1988,10 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
             );
           })()}
 
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden text-xs">
+          <div className={`${THEME_CLASSES.tableWrapper} text-xs`}>
             <table className="w-full text-left">
               <thead>
-                <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 uppercase font-semibold">
+                <tr className={THEME_CLASSES.tableHeadRow}>
                   <th className="p-3">Store Code</th>
                   <th className="p-3">Retailer Name</th>
                   <th className="p-3">Contact (Unique Key)</th>
@@ -1999,21 +2001,21 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                   <th className="p-3 text-right">Outstanding (₹)</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800 text-slate-200">
+              <tbody className="text-fg">
                 {retailers.map((r) => (
-                  <tr key={r.id}>
-                    <td className="p-3 font-mono font-bold text-white">{r.code}</td>
-                    <td className="p-3 font-semibold">
+                  <tr key={r.id} className={THEME_CLASSES.tableRow}>
+                    <td className="p-3 font-mono font-bold text-fg-emphasized">{r.code}</td>
+                    <td className="p-3 font-semibold text-fg-emphasized">
                       {r.name}
-                      <span className="ml-2 text-[9px] px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 font-mono">
+                      <span className={`${THEME_CLASSES.badgeInfo} ml-2`}>
                         {r.channel}
                       </span>
                     </td>
-                    <td className="p-3 font-mono text-emerald-400">{r.phone}</td>
-                    <td className="p-3 text-slate-300">{r.beat_name}</td>
-                    <td className="p-3 font-mono text-slate-400">{r.gstin || '—'}</td>
-                    <td className="p-3 text-right font-mono">₹{r.credit_limit.toLocaleString('en-IN')}</td>
-                    <td className="p-3 text-right font-mono text-rose-400 font-bold">₹{r.current_outstanding.toLocaleString('en-IN')}</td>
+                    <td className="p-3 font-mono text-success-fg">{r.phone}</td>
+                    <td className="p-3 text-fg-muted">{r.beat_name}</td>
+                    <td className="p-3 font-mono text-fg-subtle">{r.gstin || '—'}</td>
+                    <td className="p-3 text-right font-mono tabular-nums">₹{r.credit_limit.toLocaleString('en-IN')}</td>
+                    <td className="p-3 text-right font-mono tabular-nums text-destructive-fg font-bold">₹{r.current_outstanding.toLocaleString('en-IN')}</td>
                   </tr>
                 ))}
               </tbody>
@@ -2024,46 +2026,47 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
       {/* Tenant Settings Tab - Restricted strictly to backend team user ID / mobile 7830260134 */}
       {activeTab === 'SETTINGS' && isTenantSettingsUser && (
-        <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl space-y-4 text-xs">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div className={`${THEME_CLASSES.card} p-5 space-y-4 text-xs`}>
+          <div className="flex items-center justify-between border-b border-border pb-3">
             <div>
-              <h2 className="text-sm font-bold text-white">Tenant Parameters</h2>
-              <p className="text-slate-400">Configured thresholds and integrations for tenant "{activeTenant.name}"</p>
+              <h2 className={THEME_CLASSES.heading3}>Tenant Parameters</h2>
+              <p className={THEME_CLASSES.bodyMuted}>Configured thresholds and integrations for tenant "{activeTenant.name}"</p>
             </div>
             <button
+              type="button"
               onClick={onOpenSettings}
-              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold"
+              className={THEME_CLASSES.buttonPrimary}
             >
               Edit Tenant Parameters
             </button>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-1">
-              <span className="text-slate-400 font-medium">Default Credit Limit</span>
-              <div className="text-base font-bold text-white font-mono">₹{activeTenantSettings.credit_limit_default.toLocaleString('en-IN')}</div>
+            <div className="p-3 bg-muted border border-border rounded-xl space-y-1">
+              <span className="text-fg-muted font-medium">Default Credit Limit</span>
+              <div className="text-base font-bold text-fg-emphasized font-mono tabular-nums">₹{activeTenantSettings.credit_limit_default.toLocaleString('en-IN')}</div>
             </div>
 
-            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-1">
-              <span className="text-slate-400 font-medium">Credit Days Threshold</span>
-              <div className="text-base font-bold text-white font-mono">{activeTenantSettings.credit_days_threshold} Days</div>
+            <div className="p-3 bg-muted border border-border rounded-xl space-y-1">
+              <span className="text-fg-muted font-medium">Credit Days Threshold</span>
+              <div className="text-base font-bold text-fg-emphasized font-mono tabular-nums">{activeTenantSettings.credit_days_threshold} Days</div>
             </div>
 
-            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-1">
-              <span className="text-slate-400 font-medium">Claim Window</span>
-              <div className="text-base font-bold text-white font-mono">{activeTenantSettings.claim_recoverable_days} Days</div>
+            <div className="p-3 bg-muted border border-border rounded-xl space-y-1">
+              <span className="text-fg-muted font-medium">Claim Window</span>
+              <div className="text-base font-bold text-fg-emphasized font-mono tabular-nums">{activeTenantSettings.claim_recoverable_days} Days</div>
             </div>
 
-            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-1">
-              <span className="text-slate-400 font-medium">Accounting Integration</span>
-              <div className="text-base font-bold text-emerald-400 font-mono">{activeTenantSettings.accounting_integration}</div>
+            <div className="p-3 bg-muted border border-border rounded-xl space-y-1">
+              <span className="text-fg-muted font-medium">Accounting Integration</span>
+              <div className="text-base font-bold text-success-fg font-mono">{activeTenantSettings.accounting_integration}</div>
             </div>
 
-            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-1">
-              <span className="text-slate-400 font-medium">Tenant Accent Color</span>
+            <div className="p-3 bg-muted border border-border rounded-xl space-y-1">
+              <span className="text-fg-muted font-medium">Tenant Accent Color</span>
               <div className="flex items-center gap-2 mt-1">
-                <div className="w-4 h-4 rounded-full border border-white/20" style={{ backgroundColor: activeTenant.accent_color }} />
-                <span className="text-white font-mono uppercase">{activeTenant.accent_color}</span>
+                <div className="w-4 h-4 rounded-full border border-border-strong" style={{ backgroundColor: activeTenant.accent_color }} />
+                <span className="text-fg-emphasized font-mono uppercase">{activeTenant.accent_color}</span>
               </div>
             </div>
           </div>
@@ -2072,33 +2075,33 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
       {/* DUPLICATE STORE CONTACT NUMBER ALERT MODAL */}
       {duplicateAlertInfo && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border-2 border-rose-500/80 rounded-2xl w-full max-w-md p-6 text-slate-200 space-y-4 shadow-2xl shadow-rose-950/50 animate-in fade-in zoom-in-95 duration-200">
+        <div className={THEME_CLASSES.modalBackdrop}>
+          <div className={`${THEME_CLASSES.modalPanel} border-destructive-border w-full max-w-md p-6 text-fg space-y-4`}>
             <div className="flex items-start gap-3">
-              <div className="w-11 h-11 rounded-xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0">
+              <div className="w-11 h-11 rounded-xl bg-destructive-subtle border border-destructive-border flex items-center justify-center text-destructive-fg shrink-0">
                 <AlertTriangle size={24} />
               </div>
               <div className="space-y-1">
-                <span className="text-[10px] font-mono uppercase tracking-wider text-rose-400 font-bold bg-rose-500/10 px-2 py-0.5 rounded">
+                <span className={THEME_CLASSES.badgeAlert}>
                   Alert
                 </span>
-                <h3 className="text-base font-bold text-white leading-snug">
+                <h3 className={THEME_CLASSES.heading3}>
                   Store Onboarding Blocked (Duplicate Contact Number):
                 </h3>
-                <p className="text-xs text-rose-200 font-medium">
+                <p className="text-xs text-destructive-fg font-medium">
                   Each retailer must have a unique 10-digit contact number.
                 </p>
               </div>
             </div>
 
-            <div className="p-3.5 bg-slate-950 border border-rose-900/50 rounded-xl space-y-2 text-xs">
-              <div className="text-[12px] font-semibold text-slate-300">
-                A store with contact number <span className="font-mono text-emerald-400 font-bold">{duplicateAlertInfo.cleanPhone}</span> already exists:
+            <div className="p-3.5 bg-muted border border-destructive-border rounded-xl space-y-2 text-xs">
+              <div className="text-[12px] font-semibold text-fg">
+                A store with contact number <span className="font-mono text-success-fg font-bold">{duplicateAlertInfo.cleanPhone}</span> already exists:
               </div>
-              <div className="space-y-1 text-[11px] text-slate-400 pt-1.5 border-t border-slate-800">
-                <div>• Store Name: <strong className="text-white font-semibold">{duplicateAlertInfo.existingStore.name}</strong></div>
-                <div>• Beat Route: <span className="text-slate-300">{duplicateAlertInfo.existingStore.beat_name}</span></div>
-                <div>• Store Code: <span className="font-mono text-slate-300">{duplicateAlertInfo.existingStore.code}</span></div>
+              <div className="space-y-1 text-[11px] text-fg-muted pt-1.5 border-t border-border">
+                <div>• Store Name: <strong className="text-fg-emphasized font-semibold">{duplicateAlertInfo.existingStore.name}</strong></div>
+                <div>• Beat Route: <span className="text-fg">{duplicateAlertInfo.existingStore.beat_name}</span></div>
+                <div>• Store Code: <span className="font-mono text-fg">{duplicateAlertInfo.existingStore.code}</span></div>
               </div>
             </div>
 
@@ -2106,7 +2109,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
               <button
                 type="button"
                 onClick={() => setDuplicateAlertInfo(null)}
-                className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs transition-colors"
+                className={`${THEME_CLASSES.buttonSecondary} w-full`}
               >
                 Change Contact Number
               </button>

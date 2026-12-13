@@ -2,6 +2,8 @@ import {
   buildDispatchSkuPartyMatrix,
   doesOrderBelongToDispatchPoint,
   getDispatchPickupBreakdown,
+  normalizeDispatchPoint,
+  resolveDefaultIsCentralWarehouse,
   resolveDispatchPointIdForCompany,
   resolveDispatchPointSupervisor,
   resolveOrderPrimaryDispatchPointId,
@@ -38,8 +40,13 @@ import {
   computeUserLiveCreditProfile,
   resolveOrderCreditExposure,
 } from './creditLedger';
-import { calculateCreditExposure } from './caRoutingLogic';
-import { normalizeFirestoreUser } from '../firebase/firestoreService';
+import {
+  calculateCreditExposure,
+  computeIssuedQtyBillingSummary,
+  resolveMasterInclusivePtr,
+  resolveOrderPrePoEditable,
+} from './caRoutingLogic';
+import { normalizeFirestoreOrder, normalizeFirestoreUser } from '../firebase/firestoreService';
 import {
   buildDispatchBatchHistorySummaries,
   computeNextDayDispatchAssignment,
@@ -48,7 +55,37 @@ import {
   isOrderStageEligibleForDispatchQueue,
   partitionDispatchOrdersForDate,
 } from './dispatchBatching';
-import { Company, DispatchPoint, DistributorInstitution, Invoice, Order, Payment, Retailer, SKU, User } from '../types';
+import {
+  buildDispatchAllocationFromOrder,
+  buildInwardReceiptFromPO,
+  calculateSignedStockDelta,
+  getStockLedgerEntrySignedDelta,
+  normalizeStockTransfer,
+} from './dispatcherSync';
+import {
+  detectClosingTransferDiscrepancies,
+  detectExcessDispatchAllocations,
+  detectInwardGrnVariances,
+  getDepotAvailableStockMap,
+  validateDispatchCorrectionAgainstInvoice,
+  validateDownwardInwardCorrection,
+} from './stockAvailability';
+import {
+  Company,
+  DispatchAllocation,
+  DispatchPoint,
+  DistributorInstitution,
+  Invoice,
+  InwardReceipt,
+  Order,
+  Payment,
+  PrinciplePurchaseOrder,
+  Retailer,
+  SKU,
+  StockLedgerEntry,
+  StockTransfer,
+  User,
+} from '../types';
 
 export function runDispatchRoutingTestSuite() {
   const results: { test: string; passed: boolean; message?: string }[] = [];
@@ -203,8 +240,10 @@ export function runDispatchRoutingTestSuite() {
     order_date: '2026-11-14',
     delivery_date: '2026-11-15',
     status: 'CONFIRMED',
-    total_amount: 1780,
-    tax_amount: 180,
+    total_amount: 1600,
+    tax_amount: 152.54,
+    taxable_subtotal: 1447.46,
+    is_tax_inclusive: true,
     has_below_cost_lines: false,
     lines: [
       {
@@ -254,25 +293,29 @@ export function runDispatchRoutingTestSuite() {
   );
 
   assert(
-    'Split Child Orders Route Exclusively & Preserve BE + GST Calculation',
+    'Split Child Orders Route Exclusively & Preserve BE + Inclusive GST Calculation',
     Boolean(
       dpAOrder &&
         dpBOrder &&
         dpAOrder.lines.length === 1 &&
         dpAOrder.lines[0].sku_id === 'sku_x1' &&
-        dpAOrder.tax_amount === 180 &&
-        dpAOrder.total_amount === 1180 &&
+        dpAOrder.tax_amount === 152.54 &&
+        dpAOrder.taxable_subtotal === 847.46 &&
+        dpAOrder.total_amount === 1000 &&
+        dpAOrder.is_tax_inclusive === true &&
         dpAOrder.billing_executive_id === 'usr_be_1' &&
         dpBOrder.lines.length === 1 &&
         dpBOrder.lines[0].sku_id === 'sku_y1' &&
         dpBOrder.tax_amount === 0 &&
+        dpBOrder.taxable_subtotal === 600 &&
         dpBOrder.total_amount === 600 &&
+        dpBOrder.is_tax_inclusive === true &&
         doesOrderBelongToDispatchPoint(dpAOrder, 'dp_a', companies, skus) &&
         !doesOrderBelongToDispatchPoint(dpAOrder, 'dp_b', companies, skus) &&
         doesOrderBelongToDispatchPoint(dpBOrder, 'dp_b', companies, skus) &&
         !doesOrderBelongToDispatchPoint(dpBOrder, 'dp_a', companies, skus)
     ),
-    `DP-A total=${dpAOrder?.total_amount}, DP-B total=${dpBOrder?.total_amount}`
+    `DP-A total=${dpAOrder?.total_amount} tax=${dpAOrder?.tax_amount}, DP-B total=${dpBOrder?.total_amount} tax=${dpBOrder?.tax_amount}`
   );
 
   const pickups = getDispatchPickupBreakdown(splitOrders, companies, skus, dispatchPoints);
@@ -474,16 +517,15 @@ export function runDispatchRoutingTestSuite() {
     `After delete Hub2=${JSON.stringify(deletedHub2)}`
   );
 
-  // Scenario F: Web Portal RBAC vs Mobile-Only Roles
+  // Scenario F: Web Portal RBAC vs Mobile-Only Roles vs Dual-Platform DISPATCHER
   const expectedMobileOnlyRoles = [
-    'DISPATCHER',
     'DISTRIBUTOR',
     'SALES_EXECUTIVE',
     'COMMISSION_AGENT',
     'DELIVERY_VAN_EXECUTIVE',
   ] as const;
 
-  const expectedWebRoles = [
+  const expectedPureWebRoles = [
     'ADMIN',
     'SUB_ADMIN',
     'BILLING',
@@ -502,7 +544,7 @@ export function runDispatchRoutingTestSuite() {
     );
   });
 
-  const allWebAllowedCorrectly = expectedWebRoles.every((role) => {
+  const allPureWebAllowedCorrectly = expectedPureWebRoles.every((role) => {
     return (
       WEB_PORTAL_ALLOWED_ROLES.includes(role) &&
       isMobileOnlyRole(role) === false &&
@@ -511,16 +553,23 @@ export function runDispatchRoutingTestSuite() {
     );
   });
 
+  const dispatcherDualPlatformCorrect =
+    WEB_PORTAL_ALLOWED_ROLES.includes('DISPATCHER') &&
+    !MOBILE_ONLY_ROLES.includes('DISPATCHER' as any) &&
+    isMobileOnlyRole('DISPATCHER') === false &&
+    isWebPortalAllowedRole('DISPATCHER') === true &&
+    getPlatformForRole('DISPATCHER') === 'BOTH';
+
   assert(
-    'All 5 Mobile-Only Roles Strictly Blocked from Web Portal & Mapped to MOBILE Platform',
-    allMobileBlockedCorrectly && MOBILE_ONLY_ROLES.length === 5,
+    'All 4 Mobile-Only Roles Strictly Blocked from Web Portal & Mapped to MOBILE Platform',
+    allMobileBlockedCorrectly && MOBILE_ONLY_ROLES.length === 4,
     `Mobile roles check failed: ${JSON.stringify(MOBILE_ONLY_ROLES)}`
   );
 
   assert(
-    'All 5 Web Console Roles Allowed on Web Portal & Mapped to WEB Platform',
-    allWebAllowedCorrectly && WEB_PORTAL_ALLOWED_ROLES.length === 5,
-    `Web roles check failed: ${JSON.stringify(WEB_PORTAL_ALLOWED_ROLES)}`
+    'All 6 Web-Allowed Roles Enabled (5 WEB + DISPATCHER on BOTH Platform)',
+    allPureWebAllowedCorrectly && dispatcherDualPlatformCorrect && WEB_PORTAL_ALLOWED_ROLES.length === 6,
+    `Web roles check failed: ${JSON.stringify(WEB_PORTAL_ALLOWED_ROLES)}, dispatcherPlatform=${getPlatformForRole('DISPATCHER')}`
   );
 
   // Scenario G: Signed Admin Session Persistence, Tamper Rejection & Targeted Reset Revocation
@@ -1305,6 +1354,599 @@ export function runDispatchRoutingTestSuite() {
       unmappedMatrix.rows.length === 1 &&
       mappedMatrixEmptyForUnmapped.rows.length === 0,
     `resolvedComp=${resolvedUnmappedCompDp}, splitDp=${splitUnmapped[0]?.dispatch_point_id}, pickup=${unmappedPickups[0]?.dispatchPointName}`
+  );
+
+  // ============================================================================
+  // TEST SECTION M: Sales Executive Attribution & Strict Credit Exclusion (#SR-ORD-5616)
+  // ============================================================================
+  const rawBogusSalesExecUser = {
+    id: 'usr_1794992800831',
+    tenant_id: 'tenant_ms_enterprises',
+    name: 'Aashish Tyagi',
+    mobile_number: '9837231184',
+    role: 'SALES_EXECUTIVE',
+    platform: 'MOBILE',
+    billing_executive_id: 'usr_be_1',
+    credit_gate_enabled: true, // Dirty DB flag must be neutralized for SALES_EXECUTIVE
+    credit_limit: 50000,
+    current_outstanding: 13570,
+  };
+  const sanitizedSalesExecUser = normalizeFirestoreUser('usr_1794992800831', rawBogusSalesExecUser);
+  const salesExecLiveCreditProfile = computeUserLiveCreditProfile(sanitizedSalesExecUser, {
+    distributors: [],
+    orders: [],
+    invoices: [],
+    payments: [],
+    defaultCreditLimit: 50000,
+  });
+
+  assert(
+    'M1: SALES_EXECUTIVE User Sanitization Strips Credit Gate & Credit Balances',
+    sanitizedSalesExecUser.role === 'SALES_EXECUTIVE' &&
+      sanitizedSalesExecUser.credit_gate_enabled === false &&
+      sanitizedSalesExecUser.credit_limit === undefined &&
+      sanitizedSalesExecUser.current_outstanding === undefined &&
+      salesExecLiveCreditProfile.credit_tracked === false &&
+      salesExecLiveCreditProfile.credit_limit === 0 &&
+      salesExecLiveCreditProfile.utilized_credit === 0,
+    `gate=${sanitizedSalesExecUser.credit_gate_enabled}, tracked=${salesExecLiveCreditProfile.credit_tracked}, limit=${salesExecLiveCreditProfile.credit_limit}`
+  );
+
+  const rawMobileSrOrderPayload = {
+    id: 'ord_sr_5616',
+    tenant_id: 'tenant_ms_enterprises',
+    order_number: '#SR-ORD-5616',
+    channel: 'GT',
+    company_id: 'comp_x',
+    retailer_id: 'usr_1794992800831',
+    retailer_name_raw: 'Aashish Tyagi (Sales Rep)',
+    beat_name: 'Meerut Beat',
+    dispatch_point_id: 'dp_a',
+    billing_executive_id: 'usr_be_1',
+    created_by_user_id: 'usr_1794992800831',
+    commission_agent_id: 'usr_1794992800831', // Buggy mobile app stamp
+    commission_agent_name: 'Aashish Tyagi',
+    order_type: 'SALES_EXECUTIVE', // Legacy mobile field without order_source_role
+    order_date: '2026-11-20',
+    delivery_date: '2026-11-21',
+    status: 'CONFIRMED',
+    total_amount: 13570,
+    tax_amount: 2070,
+    approved_credit_limit_snapshot: 50000, // Buggy mobile fallback credit snapshot
+    credit_limit_exceeded: false,
+    lines: [
+      {
+        id: 'ol_sr_5616',
+        tenant_id: 'tenant_ms_enterprises',
+        order_id: 'ord_sr_5616',
+        sku_id: 'sku_x1',
+        sku_name: 'Crisp Biscuit 100g',
+        quantity: 5,
+        unit_price: 100,
+        landing_price: 85,
+        total: 500,
+        is_below_cost: false,
+        expected_claim_total: 0,
+        company_id: 'comp_x',
+      },
+    ],
+  };
+
+  const normalizedSrOrder = normalizeFirestoreOrder(
+    'ord_sr_5616',
+    rawMobileSrOrderPayload,
+    [sanitizedSalesExecUser],
+    []
+  );
+  const srCreditExposure = resolveOrderCreditExposure({
+    order: normalizedSrOrder,
+    retailers: [],
+    distributors: [],
+    users: [sanitizedSalesExecUser],
+    orders: [normalizedSrOrder],
+    invoices: [],
+    payments: [],
+    defaultCreditLimit: 50000,
+  });
+  const srDispatchMatrix = buildDispatchSkuPartyMatrix(
+    [normalizedSrOrder],
+    'dp_a',
+    companies,
+    skus,
+    [sanitizedSalesExecUser],
+    dispatchPoints
+  );
+  assert(
+    'M2: normalizeFirestoreOrder Strips Buggy CFS Tag & Credit Snapshot for SALES_EXECUTIVE Order',
+    normalizedSrOrder.order_source_role === 'SALES_EXECUTIVE' &&
+      normalizedSrOrder.commission_agent_id === null &&
+      normalizedSrOrder.commission_agent_name === undefined &&
+      normalizedSrOrder.approved_credit_limit_snapshot === 0 &&
+      srCreditExposure.creditTracked === false &&
+      srCreditExposure.creditLimit === 0 &&
+      srCreditExposure.isExceeded === false &&
+      srDispatchMatrix.parties[0]?.raiserRoleLabel === 'SR',
+    `sourceRole=${normalizedSrOrder.order_source_role}, caId=${normalizedSrOrder.commission_agent_id}, snap=${normalizedSrOrder.approved_credit_limit_snapshot}, creditTracked=${srCreditExposure.creditTracked}, roleLabel=${srDispatchMatrix.parties[0]?.raiserRoleLabel}`
+  );
+
+  // ============================================================================
+  // TEST SECTION N: 5-Depot Central Hub Topology, Mirror Collections, Closing Transfers & Android Delivery Sync
+  // ============================================================================
+  const hubOFC = normalizeDispatchPoint({ id: 'dp_ofc', tenant_id: 't1', code: 'OFC-01', name: 'LSL Sector -11 Office' });
+  const spokeKNP = normalizeDispatchPoint({ id: 'dp_knp', tenant_id: 't1', code: 'KNP-02', name: 'Kanpur Depot' });
+  const spokeSCP = normalizeDispatchPoint({ id: 'dp_scp', tenant_id: 't1', code: 'SCP-03', name: 'South City Point' });
+  const spokeHBP = normalizeDispatchPoint({ id: 'dp_hbp', tenant_id: 't1', code: 'HBP-04', name: 'Haridwar Bypass Point' });
+  const spokeNJP = normalizeDispatchPoint({ id: 'dp_njp', tenant_id: 't1', code: 'NJP-05', name: 'Najibabad Point' });
+  const explicitOverrideHub = normalizeDispatchPoint({
+    id: 'dp_override',
+    tenant_id: 't1',
+    code: 'KNP-02',
+    name: 'Kanpur Override Hub',
+    is_central_warehouse: true,
+  });
+
+  assert(
+    'N1: 5-Depot Topology Defaults OFC-01 to Central Warehouse Hub & Spoke Depots to false (Respecting Explicit Overrides)',
+    hubOFC.is_central_warehouse === true &&
+      spokeKNP.is_central_warehouse === false &&
+      spokeSCP.is_central_warehouse === false &&
+      spokeHBP.is_central_warehouse === false &&
+      spokeNJP.is_central_warehouse === false &&
+      explicitOverrideHub.is_central_warehouse === true &&
+      resolveDefaultIsCentralWarehouse('OFC-01', 'LSL Sector -11 Office') === true &&
+      resolveDefaultIsCentralWarehouse('KNP-02', 'Kanpur Depot') === false,
+    `hubOFC=${hubOFC.is_central_warehouse}, spokes=${[spokeKNP, spokeSCP, spokeHBP, spokeNJP].map((d) => d.is_central_warehouse).join(',')}`
+  );
+
+  const samplePO: PrinciplePurchaseOrder = {
+    id: 'po_n_1',
+    tenant_id: 't1',
+    po_number: 'PO-2026-001',
+    company_id: 'comp_x',
+    company_name: 'Company X Foods',
+    company_code: 'CMPX',
+    depot_id: 'dp_a',
+    status: 'DISPATCHED_BY_PRINCIPLE',
+    total_quantity: 40,
+    total_amount: 3400,
+    linked_order_ids: ['ord_cfs_mixed_1'],
+    transporter_lr_no: 'LR-7788',
+    vehicle_no: 'UP16AB1234',
+    items: [
+      {
+        sku_id: 'sku_x1',
+        sku_code: 'X-BISC-10',
+        sku_name: 'Crisp Biscuit 100g',
+        pack_size: '1x24',
+        demanded_quantity: 40,
+        total_quantity: 40,
+        master_landing_price: 85,
+        purchase_price: 85,
+        total_amount: 3400,
+        verified_rate: true,
+      },
+    ],
+    created_at: '2026-11-20T06:00:00Z',
+  };
+
+  const mirroredInward = buildInwardReceiptFromPO(samplePO, companies, dispatchPoints);
+  const mirroredAlloc = buildDispatchAllocationFromOrder(delayedFreshOrder, [compK], [skuK], [dpK]);
+
+  assert(
+    'N2: Mirror Builders Scope inward_receipts & dispatch_allocations by tenant_id, dispatch_point_id & dispatch_batch_id',
+    mirroredInward.id === 'inw_po_n_1' &&
+      mirroredInward.tenant_id === 't1' &&
+      mirroredInward.dispatch_point_id === 'dp_a' &&
+      mirroredInward.status === 'IN_TRANSIT' &&
+      mirroredInward.items[0]?.expected_quantity === 40 &&
+      mirroredAlloc.id === 'da_ord_k_fresh' &&
+      mirroredAlloc.tenant_id === 't1' &&
+      mirroredAlloc.dispatch_point_id === 'dp_a' &&
+      mirroredAlloc.dispatch_batch_id === 'BATCH-2026-11-20' &&
+      mirroredAlloc.total_quantity === 25,
+    `inward=${JSON.stringify(mirroredInward)}, alloc=${JSON.stringify(mirroredAlloc)}`
+  );
+
+  const closingStockLedger: StockLedgerEntry[] = [
+    {
+      id: 'sl_1',
+      tenant_id: 't1',
+      dispatch_point_id: spokeKNP.id,
+      sku_id: 'sku_x1',
+      entry_type: 'INWARD',
+      quantity: 50,
+      reference_doc_type: 'INWARD_CHALLAN',
+      reference_doc_id: 'inw_po_n_1',
+      timestamp: '2026-11-20T09:00:00Z',
+      performed_by_user_id: 'usr_disp_1',
+      dispatcher_name: 'Dispatcher KNP',
+      notes: 'Inward stock receipt',
+    },
+    {
+      id: 'sl_2',
+      tenant_id: 't1',
+      dispatch_point_id: spokeKNP.id,
+      sku_id: 'sku_x1',
+      entry_type: 'CLOSING_TRANSFER_OUT',
+      quantity: 12,
+      reference_doc_type: 'TRANSFER_NOTE',
+      reference_doc_id: 'st_1',
+      source_dispatch_point_id: spokeKNP.id,
+      target_dispatch_point_id: hubOFC.id,
+      transfer_id: 'st_1',
+      timestamp: '2026-11-20T18:00:00Z',
+      performed_by_user_id: 'usr_disp_1',
+      dispatcher_name: 'Dispatcher KNP',
+      notes: 'EOD closing transfer out to Central Hub',
+    },
+    {
+      id: 'sl_3',
+      tenant_id: 't1',
+      dispatch_point_id: hubOFC.id,
+      sku_id: 'sku_x1',
+      entry_type: 'CLOSING_TRANSFER_IN',
+      quantity: 12,
+      reference_doc_type: 'TRANSFER_NOTE',
+      reference_doc_id: 'st_1',
+      source_dispatch_point_id: spokeKNP.id,
+      target_dispatch_point_id: hubOFC.id,
+      transfer_id: 'st_1',
+      timestamp: '2026-11-20T18:10:00Z',
+      performed_by_user_id: 'usr_disp_hub',
+      dispatcher_name: 'Dispatcher OFC',
+      notes: 'EOD closing transfer in from Spoke Depot',
+    },
+  ];
+  const knpStockMap = getDepotAvailableStockMap(spokeKNP.id, closingStockLedger, []);
+  const ofcStockMap = getDepotAvailableStockMap(hubOFC.id, closingStockLedger, []);
+  const normalizedTransfer = normalizeStockTransfer('st_1', {
+    tenant_id: 't1',
+    source_dispatch_point_id: spokeKNP.id,
+    target_dispatch_point_id: hubOFC.id,
+    status: 'COMPLETED',
+    items: [{ sku_id: 'sku_x1', sku_name: 'Crisp Biscuit 100g', quantity: 12 }],
+  });
+
+  assert(
+    'N3: Closing Stock Transfer Moves Balance From Spoke Depot (CLOSING_TRANSFER_OUT) to Central Hub (CLOSING_TRANSFER_IN)',
+    calculateSignedStockDelta('CLOSING_TRANSFER_OUT', 12) === -12 &&
+      calculateSignedStockDelta('CLOSING_TRANSFER_IN', 12) === 12 &&
+      knpStockMap['sku_x1']?.physicalOnHand === 38 &&
+      ofcStockMap['sku_x1']?.physicalOnHand === 12 &&
+      normalizedTransfer.source_dispatch_point_id === spokeKNP.id &&
+      normalizedTransfer.target_dispatch_point_id === hubOFC.id &&
+      normalizedTransfer.total_quantity === 12,
+    `knp=${knpStockMap['sku_x1']?.physicalOnHand}, ofc=${ofcStockMap['sku_x1']?.physicalOnHand}`
+  );
+
+  const deliveredRemoteOrder = normalizeFirestoreOrder(
+    'ord_remote_deliv',
+    {
+      tenant_id: 't1',
+      order_number: 'ORD-DELIV-99',
+      status: 'DELIVERED',
+      dispatch_point_id: 'dp_ofc',
+      delivered_at: '2026-11-20T16:45:00Z',
+      delivered_by: 'Dispatcher OFC',
+      delivery_proof_ref: 'POD-PHOTO-99.jpg',
+      delivery_notes: 'Handed over intact without OTP',
+      lines: [],
+    },
+    [],
+    []
+  );
+
+  assert(
+    'N4: normalizeFirestoreOrder Preserves Android DELIVERED Proof & Audit Metadata Without OTP',
+    deliveredRemoteOrder.status === 'DELIVERED' &&
+      deliveredRemoteOrder.delivered_at === '2026-11-20T16:45:00Z' &&
+      deliveredRemoteOrder.delivered_by === 'Dispatcher OFC' &&
+      deliveredRemoteOrder.delivery_proof_ref === 'POD-PHOTO-99.jpg' &&
+      deliveredRemoteOrder.delivery_notes === 'Handed over intact without OTP',
+    `delivered=${JSON.stringify({
+      status: deliveredRemoteOrder.status,
+      at: deliveredRemoteOrder.delivered_at,
+      by: deliveredRemoteOrder.delivered_by,
+      ref: deliveredRemoteOrder.delivery_proof_ref,
+    })}`
+  );
+
+  // ============================================================================
+  // TEST SECTION O: 4-Stage Role Locks, issued_qty x Master PTR, Typo Correction Guards & Operational Detectors
+  // ============================================================================
+  const prePoAllowed =
+    resolveOrderPrePoEditable('PUNCHED') &&
+    resolveOrderPrePoEditable('PENDING_VERIFICATION') &&
+    resolveOrderPrePoEditable('FLAGGED');
+  const postPoBlocked =
+    !resolveOrderPrePoEditable('VERIFIED') &&
+    !resolveOrderPrePoEditable('CONFIRMED') &&
+    !resolveOrderPrePoEditable('PO_GENERATED') &&
+    !resolveOrderPrePoEditable('DISPATCHED') &&
+    !resolveOrderPrePoEditable('DELIVERED') &&
+    !resolveOrderPrePoEditable('INVOICED');
+  const masterPtrResolved = resolveMasterInclusivePtr(
+    { sku_id: 'sku_x1', unit_price: 88 }, // stale line rate should be overridden by SKU master selling_price=100
+    skus
+  );
+
+  assert(
+    'O1: Pre-PO Editable Gate & Admin Master PTR Lock Enforce Strict Stage Boundaries',
+    prePoAllowed && postPoBlocked && masterPtrResolved === 100,
+    `prePoAllowed=${prePoAllowed}, postPoBlocked=${postPoBlocked}, masterPtr=${masterPtrResolved}`
+  );
+
+  const mixedSupplyVarianceOrder: Order = {
+    ...mixedCfsOrder,
+    id: 'ord_supply_var_1',
+    order_number: 'ORD-VAR-101',
+    status: 'DELIVERED',
+    lines: [
+      {
+        ...mixedCfsOrder.lines[0],
+        id: 'ol_var_1',
+        ordered_qty: 10,
+        quantity: 10,
+        issued_qty: 12, // +2 Excess supply
+        unit_price: 92, // stale rate; Master PTR is 100 (18% incl GST)
+      },
+      {
+        ...mixedCfsOrder.lines[1],
+        id: 'ol_var_2',
+        ordered_qty: 10,
+        quantity: 10,
+        issued_qty: 8, // -2 Short supply
+        unit_price: 55, // stale rate; Master PTR is 60 (0% GST)
+      },
+    ],
+  };
+
+  const issuedSummary = computeIssuedQtyBillingSummary(mixedSupplyVarianceOrder, skus);
+  // Line 1: 12 * 100 = 1200 (18% GST incl -> tax = 183.05, taxable = 1016.95)
+  // Line 2: 8 * 60 = 480 (0% GST -> tax = 0, taxable = 480)
+  // Ordered total at Master PTR: 10*100 + 10*60 = 1600; Final Billable: 1680
+  assert(
+    'O2: computeIssuedQtyBillingSummary Locks Post-Delivery Billable Total to issued_qty x Admin Master PTR',
+    issuedSummary.orderedTotal === 1600 &&
+      issuedSummary.finalBillableAmount === 1680 &&
+      issuedSummary.hasSupplyVariance === true &&
+      issuedSummary.excessUnits === 2 &&
+      issuedSummary.shortUnits === 2 &&
+      issuedSummary.gstAmount === 183.05 &&
+      issuedSummary.taxableSubtotal === 1496.95,
+    `summary=${JSON.stringify({
+      ordered: issuedSummary.orderedTotal,
+      billable: issuedSummary.finalBillableAmount,
+      excess: issuedSummary.excessUnits,
+      short: issuedSummary.shortUnits,
+      gst: issuedSummary.gstAmount,
+    })}`
+  );
+
+  const corrLedger: StockLedgerEntry[] = [
+    {
+      id: 'sl_corr_base_in',
+      tenant_id: 't1',
+      dispatch_point_id: 'dp_a',
+      sku_id: 'sku_x1',
+      entry_type: 'INWARD',
+      quantity: 50,
+      reference_doc_type: 'INWARD_CHALLAN',
+      reference_doc_id: 'inw_1',
+      timestamp: '2026-11-21T08:00:00Z',
+      performed_by_user_id: 'usr_disp_1',
+      notes: 'Initial GRN',
+    },
+    {
+      id: 'sl_corr_base_out',
+      tenant_id: 't1',
+      dispatch_point_id: 'dp_a',
+      sku_id: 'sku_x1',
+      entry_type: 'DISPATCH_OUT',
+      quantity: 35,
+      reference_doc_type: 'ORDER',
+      reference_doc_id: 'ORD-1',
+      linked_order_id: 'ord_corr_1',
+      timestamp: '2026-11-21T09:00:00Z',
+      performed_by_user_id: 'usr_disp_1',
+      notes: 'Initial dispatch',
+    },
+    {
+      id: 'sl_corr_inward_adj',
+      tenant_id: 't1',
+      dispatch_point_id: 'dp_a',
+      sku_id: 'sku_x1',
+      entry_type: 'INWARD_CORRECTION',
+      quantity: 5,
+      delta_quantity: 5, // +5 inward typo fix (50 -> 55)
+      reference_doc_type: 'STOCK_CORRECTION',
+      reference_doc_id: 'scr_1',
+      timestamp: '2026-11-21T10:00:00Z',
+      performed_by_user_id: 'usr_admin',
+      notes: 'Approved inward typo fix',
+    },
+    {
+      id: 'sl_corr_dispatch_adj',
+      tenant_id: 't1',
+      dispatch_point_id: 'dp_a',
+      sku_id: 'sku_x1',
+      entry_type: 'DISPATCH_CORRECTION',
+      quantity: 3,
+      delta_quantity: -3, // -3 stock because dispatch qty went 35 -> 38
+      reference_doc_type: 'STOCK_CORRECTION',
+      reference_doc_id: 'scr_2',
+      timestamp: '2026-11-21T11:00:00Z',
+      performed_by_user_id: 'usr_admin',
+      notes: 'Approved dispatch typo fix',
+    },
+  ];
+  // Balance: +50 - 35 + 5 - 3 = 17 physical on hand
+  const corrStockMap = getDepotAvailableStockMap('dp_a', corrLedger, []);
+
+  // Guard checks:
+  // Total inwarded = 55, already dispatched = 38 => lowering original 50 to 20 (delta -30 => total inwarded 25 < 38) must be blocked!
+  const blockedInwardDown = validateDownwardInwardCorrection({
+    dispatchPointId: 'dp_a',
+    skuId: 'sku_x1',
+    originalInwardQty: 50,
+    correctedInwardQty: 20,
+    stockLedger: corrLedger,
+  });
+  const allowedInwardDown = validateDownwardInwardCorrection({
+    dispatchPointId: 'dp_a',
+    skuId: 'sku_x1',
+    originalInwardQty: 50,
+    correctedInwardQty: 40, // delta -10 => 45 >= 38, physical on hand 17 - 10 = 7 >= 0
+    stockLedger: corrLedger,
+  });
+  const blockedDispatchOnInvoiced = validateDispatchCorrectionAgainstInvoice({
+    order: { ...mixedSupplyVarianceOrder, status: 'INVOICED', invoice_id: 'inv_123' },
+    invoices: [],
+  });
+  const allowedDispatchPreInvoice = validateDispatchCorrectionAgainstInvoice({
+    order: mixedSupplyVarianceOrder,
+    invoices: [],
+  });
+
+  assert(
+    'O3: Signed Stock Correction Deltas & Maker-Checker Safety Guards Prevent Negative Stock & Post-Invoice Mutations',
+    getStockLedgerEntrySignedDelta(corrLedger[2]) === 5 &&
+      getStockLedgerEntrySignedDelta(corrLedger[3]) === -3 &&
+      corrStockMap['sku_x1']?.physicalOnHand === 17 &&
+      blockedInwardDown.allowed === false &&
+      allowedInwardDown.allowed === true &&
+      blockedDispatchOnInvoiced.allowed === false &&
+      allowedDispatchPreInvoice.allowed === true,
+    `onHand=${corrStockMap['sku_x1']?.physicalOnHand}, blockedInw=${blockedInwardDown.allowed}, allowedInw=${allowedInwardDown.allowed}, blockedInv=${blockedDispatchOnInvoiced.allowed}`
+  );
+
+  const grnReceiptsForDetect: InwardReceipt[] = [
+    {
+      id: 'inw_var_detect_1',
+      tenant_id: 't1',
+      dispatch_point_id: 'dp_a',
+      po_id: 'po_var_1',
+      po_number: 'PO-VAR-2026-01',
+      company_id: 'comp_x',
+      company_name: 'Company X Foods',
+      status: 'INWARDED',
+      total_quantity: 50,
+      total_received_quantity: 46,
+      total_amount: 4250,
+      linked_order_ids: [],
+      challan_photo_url: 'https://example.com/challan-46.jpg',
+      items: [
+        {
+          sku_id: 'sku_x1',
+          sku_code: 'X-BISC-10',
+          sku_name: 'Crisp Biscuit 100g',
+          pack_size: '1x24',
+          expected_quantity: 50,
+          received_quantity: 46,
+          purchase_price: 85,
+          total_amount: 3910,
+          variance_reason: '4 cases damaged in transit',
+        },
+      ],
+      created_at: '2026-11-21T08:30:00Z',
+    },
+  ];
+  const grnAlerts = detectInwardGrnVariances({
+    inwardReceipts: grnReceiptsForDetect,
+    stockLedger: [],
+    dispatchPoints,
+    companies,
+  });
+
+  const excessAllocOrder: Order = {
+    ...mixedSupplyVarianceOrder,
+    id: 'ord_excess_det_1',
+    order_number: 'ORD-EXCESS-99',
+    retailer_id: 'ret_credit_1',
+    retailer_name_raw: 'Alpha Supermart',
+    dispatch_point_id: 'dp_a',
+    total_amount: 120000,
+    lines: [mixedSupplyVarianceOrder.lines[0]],
+  };
+  const allocListForDetect: DispatchAllocation[] = [
+    {
+      id: 'da_excess_1',
+      tenant_id: 't1',
+      dispatch_point_id: 'dp_a',
+      dispatch_batch_id: 'BATCH-2026-11-21',
+      dispatch_date: '2026-11-21',
+      order_id: 'ord_excess_det_1',
+      order_number: 'ORD-EXCESS-99',
+      status: 'DELIVERED',
+      retailer_id: 'ret_credit_1',
+      retailer_name: 'Alpha Supermart',
+      company_id: 'comp_x',
+      total_quantity: 12,
+      total_amount: 1200,
+      lines: [
+        {
+          line_id: 'ol_var_1',
+          sku_id: 'sku_x1',
+          sku_name: 'Crisp Biscuit 100g',
+          quantity: 10,
+          ordered_qty: 10,
+          issued_qty: 12,
+          unit_price: 100,
+          total: 1200,
+        },
+      ],
+    },
+  ];
+  const excessAlerts = detectExcessDispatchAllocations({
+    orders: [excessAllocOrder],
+    dispatchAllocations: allocListForDetect,
+    dispatchPoints,
+    retailers: creditRetailers,
+    distributors: [],
+    users: [],
+    invoices: [],
+    payments: [],
+    defaultCreditLimit: 50000,
+  });
+
+  const mismatchTransfers: StockTransfer[] = [
+    {
+      id: 'tr_mismatch_1',
+      tenant_id: 't1',
+      transfer_number: 'TRF-KNP-OFC-01',
+      source_dispatch_point_id: spokeKNP.id,
+      source_dispatch_point_name: spokeKNP.name,
+      target_dispatch_point_id: hubOFC.id,
+      target_dispatch_point_name: hubOFC.name,
+      status: 'RECEIVED',
+      transfer_date: '2026-11-21',
+      items: [{ sku_id: 'sku_x1', sku_name: 'Crisp Biscuit 100g', quantity: 20, sent_qty: 20, received_at_central_qty: 18 }],
+      total_quantity: 20,
+      sent_qty: 20,
+      received_at_central_qty: 18,
+      discrepancy_notes: '2 cartons crushed during transfer to OFC-01',
+      proof_image_url: 'https://example.com/trf-proof.jpg',
+      created_at: '2026-11-21T18:30:00Z',
+    },
+  ];
+  const transferAlerts = detectClosingTransferDiscrepancies({
+    stockTransfers: mismatchTransfers,
+    stockLedger: [],
+    dispatchPoints: [hubOFC, spokeKNP],
+  });
+
+  assert(
+    'O4: Operational Discrepancy Detectors Surface Inward GRN Variances, Excess Dispatch Exposure & Spoke-to-OFC-01 Transfer Mismatches',
+    grnAlerts.length === 1 &&
+      grnAlerts[0].varianceQty === -4 &&
+      grnAlerts[0].proofImageUrl === 'https://example.com/challan-46.jpg' &&
+      excessAlerts.length === 1 &&
+      excessAlerts[0].excessQty === 2 &&
+      excessAlerts[0].creditExposure.fundShortage === 20000 &&
+      transferAlerts.length === 1 &&
+      transferAlerts[0].varianceQty === -2 &&
+      transferAlerts[0].proofImageUrl === 'https://example.com/trf-proof.jpg',
+    `grn=${grnAlerts.length}, excess=${excessAlerts.length}, transfer=${transferAlerts.length}`
   );
 
   const passedCount = results.filter((r) => r.passed).length;

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
+import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import {
   getFirebaseConfig,
   isFirebaseConfigured,
@@ -15,8 +16,6 @@ import {
   CheckCircle2,
   AlertTriangle,
   RefreshCw,
-  Server,
-  Key,
   Layers,
   Sparkles,
   ExternalLink,
@@ -53,7 +52,6 @@ export const FirebaseConfigModal: React.FC<FirebaseConfigModalProps> = ({ onClos
   const [saveMessage, setSaveMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [copiedEnv, setCopiedEnv] = useState(false);
 
-  // Live Connectivity Diagnostics state
   const [isTestingConn, setIsTestingConn] = useState(false);
   const [testResult, setTestResult] = useState<FirestoreConnectionTestResult | null>(null);
   const [seedStep, setSeedStep] = useState<string>('');
@@ -150,12 +148,10 @@ service cloud.firestore {
 
   const handlePasteJson = () => {
     try {
-      // Parse JSON or JS object format
       let clean = pasteJson.trim();
       if (clean.startsWith('const firebaseConfig =')) {
         clean = clean.replace('const firebaseConfig =', '').replace(/;$/, '').trim();
       }
-      // Replace unquoted keys
       clean = clean.replace(/(['"])?([a-zA-Z0-9_]+)(['"])?:/g, '"$2": ');
       const parsed = JSON.parse(clean);
 
@@ -167,8 +163,8 @@ service cloud.firestore {
       if (parsed.messagingSenderId) setMessagingSenderId(parsed.messagingSenderId);
       if (parsed.appId) setAppId(parsed.appId);
 
-      setSaveMessage({ text: 'Firebase config parsed successfully! Click "Save & Connect".', type: 'success' });
-    } catch (e) {
+      setSaveMessage({ text: 'Firebase config parsed successfully! Click "Save & Connect Firestore".', type: 'success' });
+    } catch {
       setSaveMessage({ text: 'Invalid JSON format. Please check your Firebase config snippet.', type: 'error' });
     }
   };
@@ -204,54 +200,56 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
   const configured = isFirebaseConfigured();
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-2xl text-slate-100 shadow-2xl overflow-hidden my-8">
+    <div className="fixed inset-0 z-50 bg-[rgba(9,11,14,0.55)] backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+      <div className="modal-panel rounded-2xl w-full max-w-2xl text-fg overflow-hidden my-8">
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
+        <div className="px-6 py-4 border-b border-border flex items-center justify-between bg-muted">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
+            <div className="w-10 h-10 rounded-xl bg-warning-subtle border border-warning-border flex items-center justify-center text-warning-fg">
               <Database size={20} />
             </div>
             <div>
-              <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <h2 className="text-base font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
                 Cloud Firestore Database Setup
                 <span
-                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                  className={
                     configured
                       ? firebaseStatus === 'CONNECTED'
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
-                        : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
-                      : 'bg-slate-800 border-slate-700 text-slate-400'
-                  }`}
+                        ? getStatusBadgeClasses('ACTIVE')
+                        : getStatusBadgeClasses('PENDING')
+                      : getStatusBadgeClasses('DRAFT')
+                  }
                 >
-                  {configured ? (firebaseStatus === 'CONNECTED' ? '● Connected' : `● ${firebaseStatus}`) : '○ Standby / Local Mode'}
+                  {configured ? (firebaseStatus === 'CONNECTED' ? 'Connected' : firebaseStatus) : 'Standby / Local Mode'}
                 </span>
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-fg-muted">
                 Connect your Firestore database for persistent enterprise multi-tenant distribution data.
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 text-lg font-bold"
+            className="text-fg-muted hover:text-fg p-1.5 rounded-lg hover:bg-surface text-base font-bold cursor-pointer"
           >
             ✕
           </button>
         </div>
 
-        <div className="p-6 space-y-6 max-h-[75vh] overflow-y-auto">
+        <div className="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
           {/* Live Connectivity Diagnostic Card */}
-          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+          <div className="bg-muted border border-border rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Activity size={16} className={testResult?.success ? 'text-emerald-400' : 'text-amber-400'} />
-                <span className="text-xs font-bold text-white">Live Firestore Connectivity Check</span>
+                <Activity size={16} className={testResult?.success ? 'text-success-fg' : 'text-warning-fg'} />
+                <span className="text-xs font-bold text-fg-emphasized">Live Firestore Connectivity Check</span>
               </div>
               <button
+                type="button"
                 onClick={runDiagnostics}
                 disabled={isTestingConn}
-                className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-blue-600/20 text-blue-400 border border-blue-500/30 hover:bg-blue-600/30 flex items-center gap-1.5 transition-all disabled:opacity-50"
+                className={THEME_CLASSES.buttonSecondary}
               >
                 <RefreshCw size={12} className={isTestingConn ? 'animate-spin' : ''} />
                 <span>{isTestingConn ? 'Pinging Firestore...' : 'Test Connection'}</span>
@@ -260,38 +258,38 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
 
             {testResult && (
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
-                <div className="bg-slate-900/80 border border-slate-800 p-2.5 rounded-lg text-center">
-                  <div className="text-[10px] text-slate-400 font-medium">Status</div>
-                  <div className={`text-xs font-bold mt-0.5 flex items-center justify-center gap-1 ${testResult.success ? 'text-emerald-400' : 'text-rose-400'}`}>
+                <div className="bg-surface border border-border p-2.5 rounded-lg text-center">
+                  <div className="text-[10px] text-fg-muted font-medium">Status</div>
+                  <div className={`text-xs font-bold mt-0.5 flex items-center justify-center gap-1 ${testResult.success ? 'text-success-fg' : 'text-destructive-fg'}`}>
                     {testResult.success ? <Wifi size={12} /> : <WifiOff size={12} />}
                     {testResult.success ? 'Connected' : 'Failed'}
                   </div>
                 </div>
 
-                <div className="bg-slate-900/80 border border-slate-800 p-2.5 rounded-lg text-center">
-                  <div className="text-[10px] text-slate-400 font-medium">Latency</div>
-                  <div className="text-xs font-bold text-white mt-0.5 font-mono">
+                <div className="bg-surface border border-border p-2.5 rounded-lg text-center">
+                  <div className="text-[10px] text-fg-muted font-medium">Latency</div>
+                  <div className="text-xs font-bold text-fg-emphasized mt-0.5 font-mono tabular-nums">
                     {testResult.latencyMs > 0 ? `${testResult.latencyMs} ms` : 'N/A'}
                   </div>
                 </div>
 
-                <div className="bg-slate-900/80 border border-slate-800 p-2.5 rounded-lg text-center">
-                  <div className="text-[10px] text-slate-400 font-medium">Write / Read</div>
-                  <div className="text-xs font-bold text-emerald-400 mt-0.5">
+                <div className="bg-surface border border-border p-2.5 rounded-lg text-center">
+                  <div className="text-[10px] text-fg-muted font-medium">Write / Read</div>
+                  <div className="text-xs font-bold text-success-fg mt-0.5">
                     {testResult.writeStatus === 'SUCCESS' && testResult.readStatus === 'SUCCESS' ? 'Verified OK' : `${testResult.writeStatus}/${testResult.readStatus}`}
                   </div>
                 </div>
 
-                <div className="bg-slate-900/80 border border-slate-800 p-2.5 rounded-lg text-center">
-                  <div className="text-[10px] text-slate-400 font-medium">Database ID</div>
-                  <div className="text-xs font-bold text-amber-300 mt-0.5 truncate font-mono" title={testResult.databaseId}>
+                <div className="bg-surface border border-border p-2.5 rounded-lg text-center">
+                  <div className="text-[10px] text-fg-muted font-medium">Database ID</div>
+                  <div className="text-xs font-bold text-warning-fg mt-0.5 truncate font-mono" title={testResult.databaseId}>
                     {testResult.databaseId || 'goroute-sfa-dms'}
                   </div>
                 </div>
 
-                <div className="bg-slate-900/80 border border-slate-800 p-2.5 rounded-lg text-center">
-                  <div className="text-[10px] text-slate-400 font-medium">Project ID</div>
-                  <div className="text-xs font-semibold text-blue-300 mt-0.5 truncate font-mono" title={testResult.projectId}>
+                <div className="bg-surface border border-border p-2.5 rounded-lg text-center">
+                  <div className="text-[10px] text-fg-muted font-medium">Project ID</div>
+                  <div className="text-xs font-semibold text-info-fg mt-0.5 truncate font-mono" title={testResult.projectId}>
                     {testResult.projectId}
                   </div>
                 </div>
@@ -300,9 +298,9 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
 
             {testResult && (
               <div className={`p-2.5 rounded-lg text-xs border ${
-                testResult.success 
-                  ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300' 
-                  : 'bg-rose-950/40 border-rose-500/30 text-rose-300'
+                testResult.success
+                  ? 'bg-success-subtle border-success-border text-success-fg'
+                  : 'bg-destructive-subtle border-destructive-border text-destructive-fg'
               }`}>
                 {testResult.message}
               </div>
@@ -310,14 +308,14 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
           </div>
 
           {/* Status & Quick Seeding Bar */}
-          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+          <div className="bg-muted border border-border rounded-xl p-4 space-y-3">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="space-y-1">
-                <div className="text-xs font-semibold text-white flex items-center gap-2">
-                  <Layers size={14} className="text-blue-400" />
-                  Firestore Collections & Seed Status
+                <div className="text-xs font-semibold text-fg-emphasized flex items-center gap-2">
+                  <Layers size={14} className="text-brand-fg" />
+                  Firestore Collections &amp; Seed Status
                 </div>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px] text-fg-muted">
                   {lastSyncedAt
                     ? `Last synced: ${new Date(lastSyncedAt).toLocaleTimeString()}`
                     : 'Seeds 12 enterprise collections (Tenants, SKUs, Retailers, Invoices, Stock Ledger).'}
@@ -326,9 +324,10 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
 
               <div className="flex items-center gap-2 w-full sm:w-auto">
                 <button
+                  type="button"
                   onClick={() => syncFromFirestore()}
                   disabled={isSeeding}
-                  className="flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center justify-center gap-1.5 transition-all disabled:opacity-50"
+                  className={`${THEME_CLASSES.buttonSecondary} flex-1 sm:flex-initial`}
                   title="Refresh collections from Firestore"
                 >
                   <RefreshCw size={13} className={isSeeding ? 'animate-spin' : ''} />
@@ -336,9 +335,10 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
                 </button>
 
                 <button
+                  type="button"
                   onClick={handleManualSeed}
                   disabled={isSeeding}
-                  className="flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white flex items-center justify-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
+                  className={`${THEME_CLASSES.buttonPrimary} flex-1 sm:flex-initial`}
                   title="Seed Firestore database with default FMCG enterprise dataset"
                 >
                   <Sparkles size={13} />
@@ -347,16 +347,15 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
               </div>
             </div>
 
-            {/* Live Seeding Progress Bar */}
             {isSeeding && (
-              <div className="space-y-1.5 pt-2 border-t border-slate-900">
+              <div className="space-y-1.5 pt-2 border-t border-border">
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-amber-300 font-medium animate-pulse">{seedStep || 'Writing records...'}</span>
-                  <span className="text-slate-400 font-mono">{seedProgressPercent}%</span>
+                  <span className="text-warning-fg font-medium">{seedStep || 'Writing records...'}</span>
+                  <span className="text-fg-muted font-mono tabular-nums">{seedProgressPercent}%</span>
                 </div>
-                <div className="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden">
+                <div className="w-full bg-surface border border-border rounded-full h-1.5 overflow-hidden">
                   <div
-                    className="bg-amber-500 h-full transition-all duration-300 rounded-full"
+                    className="bg-brand-solid h-full transition-all duration-300 rounded-full"
                     style={{ width: `${seedProgressPercent}%` }}
                   />
                 </div>
@@ -366,39 +365,40 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
 
           {/* Permission Denied Quick Fix Helper */}
           {(firebaseStatus === 'PERMISSION_DENIED' || (testResult && !testResult.success && testResult.message.includes('PERMISSION DENIED'))) && (
-            <div className="bg-amber-950/40 border-2 border-amber-500/60 rounded-xl p-4 space-y-3 shadow-lg">
+            <div className="bg-warning-subtle border border-warning-border rounded-xl p-4 space-y-3">
               <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2 text-amber-300 font-bold text-xs">
-                  <AlertTriangle size={16} className="text-amber-400 shrink-0" />
+                <div className="flex items-center gap-2 text-warning-fg font-bold text-xs">
+                  <AlertTriangle size={16} className="shrink-0" />
                   <span>Action Required: Enable Security Rules for Database "{databaseId || 'goroute-sfa-dms'}"</span>
                 </div>
                 <a
                   href={`https://console.firebase.google.com/project/${projectId || 'you-can-touch-me-8919838-dba1d'}/firestore/databases/${databaseId || 'goroute-sfa-dms'}/rules`}
                   target="_blank"
                   rel="noreferrer"
-                  className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 flex items-center gap-1 shrink-0 transition-all shadow"
+                  className={THEME_CLASSES.buttonPrimary}
                 >
                   <span>Open Rules in Console</span>
                   <ExternalLink size={11} />
                 </a>
               </div>
 
-              <p className="text-[11px] text-amber-200/90 leading-relaxed">
-                In Firebase, <b>each named database instance</b> (like <code className="bg-slate-900 px-1 py-0.5 rounded text-amber-300 font-mono">{databaseId || 'goroute-sfa-dms'}</code>) has its own independent Security Rules tab in Firebase Console. By default, newly created databases block all client reads and writes until published.
+              <p className="text-[11px] text-fg leading-relaxed">
+                In Firebase, <b>each named database instance</b> (<code className="bg-surface border border-border px-1 py-0.5 rounded font-mono">{databaseId || 'goroute-sfa-dms'}</code>) has its own independent Security Rules tab. Newly created databases block client reads and writes until published.
               </p>
 
-              <div className="bg-slate-950 border border-amber-500/30 rounded-lg p-3 space-y-2">
+              <div className="bg-surface border border-border rounded-lg p-3 space-y-2">
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-300 font-medium">Copy & Publish this rule in Firebase Console:</span>
+                  <span className="text-fg font-medium">Copy &amp; Publish this rule in Firebase Console:</span>
                   <button
+                    type="button"
                     onClick={copyRulesToClipboard}
-                    className="text-[11px] text-amber-400 hover:text-amber-300 font-semibold flex items-center gap-1 bg-amber-950/60 border border-amber-500/40 px-2 py-0.5 rounded"
+                    className={THEME_CLASSES.buttonSecondary}
                   >
-                    {copiedRules ? <Check size={12} /> : <Copy size={12} />}
-                    <span>{copiedRules ? 'Copied to Clipboard!' : 'Copy Rule'}</span>
+                    {copiedRules ? <Check size={12} className="text-success-fg" /> : <Copy size={12} />}
+                    <span>{copiedRules ? 'Copied!' : 'Copy Rule'}</span>
                   </button>
                 </div>
-                <pre className="text-[11px] font-mono text-emerald-300 bg-slate-900/90 p-2.5 rounded border border-slate-800 overflow-x-auto">
+                <pre className="text-[11px] font-mono text-success-fg bg-muted p-2.5 rounded border border-border overflow-x-auto">
 {`rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -410,35 +410,34 @@ service cloud.firestore {
                 </pre>
               </div>
 
-              <div className="flex items-center justify-between pt-1 text-[11px] text-slate-400">
+              <div className="flex items-center justify-between pt-1 text-[11px] text-fg-muted">
                 <span>Once published in Firebase Console, click:</span>
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => {
-                      runDiagnostics();
-                      syncFromFirestore();
-                    }}
-                    className="px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded text-xs transition-all"
-                  >
-                    Retry Connection & Sync
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    runDiagnostics();
+                    syncFromFirestore();
+                  }}
+                  className={THEME_CLASSES.buttonPrimary}
+                >
+                  Retry Connection &amp; Sync
+                </button>
               </div>
             </div>
           )}
 
-          {/* Quick Troubleshooting / Setup Helper */}
-          <div className="bg-blue-950/20 border border-blue-900/40 rounded-xl p-4 space-y-3">
+          {/* Setup Checklist */}
+          <div className="bg-info-muted border border-info-border rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-blue-300 flex items-center gap-1.5">
-                <CheckCircle2 size={14} className="text-blue-400" />
-                Firestore Setup & Seeding Checklist
+              <span className="text-xs font-bold text-info-fg flex items-center gap-1.5">
+                <CheckCircle2 size={14} />
+                Firestore Setup &amp; Seeding Checklist
               </span>
               <a
                 href={`https://console.firebase.google.com/project/${projectId || 'you-can-touch-me-8919838-dba1d'}/firestore/databases/${databaseId || 'goroute-sfa-dms'}/rules`}
                 target="_blank"
                 rel="noreferrer"
-                className="text-[11px] font-semibold text-blue-400 hover:text-blue-300 flex items-center gap-1 hover:underline"
+                className="text-[11px] font-semibold text-brand-fg hover:underline flex items-center gap-1"
               >
                 <span>Open Firebase Console Rules</span>
                 <ExternalLink size={11} />
@@ -446,54 +445,54 @@ service cloud.firestore {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-              <div className="bg-slate-950/80 border border-slate-800 p-2.5 rounded-lg space-y-1">
-                <div className="font-semibold text-slate-200 flex items-center gap-1.5">
-                  <span className="w-4 h-4 rounded-full bg-blue-600 text-white flex items-center justify-center text-[10px]">1</span>
+              <div className="bg-surface border border-border p-2.5 rounded-lg space-y-1">
+                <div className="font-semibold text-fg-emphasized flex items-center gap-1.5">
+                  <span className="w-4 h-4 rounded-full bg-brand-solid text-white flex items-center justify-center text-[10px]">1</span>
                   Create Database
                 </div>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px] text-fg-muted">
                   In Firebase Console &gt; <b>Firestore Database</b>, ensure the database is initialized.
                 </p>
               </div>
 
-              <div className="bg-slate-950/80 border border-slate-800 p-2.5 rounded-lg space-y-1.5">
-                <div className="font-semibold text-slate-200 flex items-center justify-between">
+              <div className="bg-surface border border-border p-2.5 rounded-lg space-y-1.5">
+                <div className="font-semibold text-fg-emphasized flex items-center justify-between">
                   <span className="flex items-center gap-1.5">
-                    <span className="w-4 h-4 rounded-full bg-blue-600 text-white flex items-center justify-center text-[10px]">2</span>
+                    <span className="w-4 h-4 rounded-full bg-brand-solid text-white flex items-center justify-center text-[10px]">2</span>
                     Enable Rules
                   </span>
                   <button
+                    type="button"
                     onClick={copyRulesToClipboard}
-                    className="text-[10px] text-amber-400 hover:text-amber-300 flex items-center gap-1 bg-amber-950/40 border border-amber-500/30 px-1.5 py-0.5 rounded"
+                    className="text-[10px] text-warning-fg flex items-center gap-1 bg-warning-subtle border border-warning-border px-1.5 py-0.5 rounded cursor-pointer"
                   >
                     {copiedRules ? <Check size={10} /> : <Copy size={10} />}
-                    <span>{copiedRules ? 'Copied' : 'Copy Rules'}</span>
+                    <span>{copiedRules ? 'Copied' : 'Copy'}</span>
                   </button>
                 </div>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px] text-fg-muted">
                   Under the <b>Rules</b> tab, allow read/write permissions for testing mode.
                 </p>
               </div>
 
-              <div className="bg-slate-950/80 border border-slate-800 p-2.5 rounded-lg space-y-1">
-                <div className="font-semibold text-slate-200 flex items-center gap-1.5">
-                  <span className="w-4 h-4 rounded-full bg-blue-600 text-white flex items-center justify-center text-[10px]">3</span>
+              <div className="bg-surface border border-border p-2.5 rounded-lg space-y-1">
+                <div className="font-semibold text-fg-emphasized flex items-center gap-1.5">
+                  <span className="w-4 h-4 rounded-full bg-brand-solid text-white flex items-center justify-center text-[10px]">3</span>
                   Seed Dataset
                 </div>
-                <p className="text-[11px] text-slate-400">
-                  Click <b>"Seed Static Data"</b> above to write all 12 FMCG collections to your cloud project.
+                <p className="text-[11px] text-fg-muted">
+                  Click <b>&quot;Seed Static Data&quot;</b> above to write all 12 FMCG collections to your cloud project.
                 </p>
               </div>
             </div>
           </div>
 
-          {/* Feedback banner */}
           {saveMessage && (
             <div
               className={`p-3 rounded-lg text-xs flex items-center gap-2 border ${
                 saveMessage.type === 'success'
-                  ? 'bg-emerald-950/50 border-emerald-500/30 text-emerald-300'
-                  : 'bg-rose-950/50 border-rose-500/30 text-rose-300'
+                  ? 'bg-success-subtle border-success-border text-success-fg'
+                  : 'bg-destructive-subtle border-destructive-border text-destructive-fg'
               }`}
             >
               {saveMessage.type === 'success' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
@@ -501,9 +500,9 @@ service cloud.firestore {
             </div>
           )}
 
-          {/* Option A: Paste Firebase Web Config */}
+          {/* Quick Paste Firebase Web Config */}
           <div className="space-y-2">
-            <label className="text-xs font-semibold text-slate-300 flex items-center justify-between">
+            <label className="text-xs font-semibold text-fg flex items-center justify-between">
               <span>Quick Paste Firebase Web Config (JSON or JS snippet):</span>
             </label>
             <div className="flex gap-2">
@@ -512,41 +511,41 @@ service cloud.firestore {
                 onChange={(e) => setPasteJson(e.target.value)}
                 placeholder='const firebaseConfig = { apiKey: "...", projectId: "...", ... };'
                 rows={2}
-                className="flex-1 bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-xs text-slate-200 font-mono focus:border-blue-500 focus:outline-none placeholder:text-slate-600"
+                className={`${THEME_CLASSES.input} flex-1 font-mono`}
               />
               <button
                 type="button"
                 onClick={handlePasteJson}
-                className="px-3 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-lg self-start transition-all"
+                className={`${THEME_CLASSES.buttonPrimary} self-start`}
               >
                 Fill Fields
               </button>
             </div>
           </div>
 
-          {/* Option B: Manual Form Configuration */}
+          {/* Manual Form Configuration */}
           <form onSubmit={handleSaveConfig} className="space-y-4">
-            <div className="text-xs font-bold text-slate-300 uppercase tracking-wider border-b border-slate-800 pb-1">
+            <div className="text-xs font-bold text-fg-muted uppercase tracking-wider border-b border-border pb-1">
               Firebase Project Credentials
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
-                <label className="block text-slate-400 mb-1 font-medium">Project ID *</label>
+                <label className="block text-fg-muted mb-1 font-medium">Project ID *</label>
                 <input
                   type="text"
                   value={projectId}
                   onChange={(e) => setProjectId(e.target.value)}
                   placeholder="e.g. you-can-touch-me-8919838-dba1d"
                   required
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono focus:border-blue-500 focus:outline-none"
+                  className={`${THEME_CLASSES.input} w-full font-mono`}
                 />
               </div>
 
               <div>
-                <label className="block text-amber-300 mb-1 font-medium flex items-center justify-between">
+                <label className="block text-warning-fg mb-1 font-medium flex items-center justify-between">
                   <span>Firestore Database ID *</span>
-                  <span className="text-[10px] text-amber-400/80 font-normal">Named Database</span>
+                  <span className="text-[10px] font-normal">Named Database</span>
                 </label>
                 <input
                   type="text"
@@ -554,62 +553,62 @@ service cloud.firestore {
                   onChange={(e) => setDatabaseId(e.target.value)}
                   placeholder="e.g. goroute-sfa-dms or (default)"
                   required
-                  className="w-full bg-slate-950 border border-amber-500/40 rounded-lg px-3 py-2 text-amber-200 font-mono focus:border-amber-400 focus:outline-none shadow-sm"
+                  className={`${THEME_CLASSES.input} w-full font-mono border-warning-border`}
                 />
               </div>
 
               <div>
-                <label className="block text-slate-400 mb-1 font-medium">API Key</label>
+                <label className="block text-fg-muted mb-1 font-medium">API Key</label>
                 <input
                   type="text"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder="AIzaSy..."
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono focus:border-blue-500 focus:outline-none"
+                  className={`${THEME_CLASSES.input} w-full font-mono`}
                 />
               </div>
 
               <div>
-                <label className="block text-slate-400 mb-1 font-medium">Auth Domain</label>
+                <label className="block text-fg-muted mb-1 font-medium">Auth Domain</label>
                 <input
                   type="text"
                   value={authDomain}
                   onChange={(e) => setAuthDomain(e.target.value)}
                   placeholder="project-id.firebaseapp.com"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono focus:border-blue-500 focus:outline-none"
+                  className={`${THEME_CLASSES.input} w-full font-mono`}
                 />
               </div>
 
               <div>
-                <label className="block text-slate-400 mb-1 font-medium">Storage Bucket</label>
+                <label className="block text-fg-muted mb-1 font-medium">Storage Bucket</label>
                 <input
                   type="text"
                   value={storageBucket}
                   onChange={(e) => setStorageBucket(e.target.value)}
                   placeholder="project-id.appspot.com"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono focus:border-blue-500 focus:outline-none"
+                  className={`${THEME_CLASSES.input} w-full font-mono`}
                 />
               </div>
 
               <div>
-                <label className="block text-slate-400 mb-1 font-medium">Messaging Sender ID</label>
+                <label className="block text-fg-muted mb-1 font-medium">Messaging Sender ID</label>
                 <input
                   type="text"
                   value={messagingSenderId}
                   onChange={(e) => setMessagingSenderId(e.target.value)}
                   placeholder="e.g. 1029384756"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono focus:border-blue-500 focus:outline-none"
+                  className={`${THEME_CLASSES.input} w-full font-mono`}
                 />
               </div>
 
               <div className="sm:col-span-2">
-                <label className="block text-slate-400 mb-1 font-medium">App ID</label>
+                <label className="block text-fg-muted mb-1 font-medium">App ID</label>
                 <input
                   type="text"
                   value={appId}
                   onChange={(e) => setAppId(e.target.value)}
                   placeholder="1:1029384756:web:abcd1234"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 font-mono focus:border-blue-500 focus:outline-none"
+                  className={`${THEME_CLASSES.input} w-full font-mono`}
                 />
               </div>
             </div>
@@ -618,46 +617,48 @@ service cloud.firestore {
               <button
                 type="button"
                 onClick={handleResetToEnv}
-                className="text-xs text-slate-400 hover:text-slate-200 underline"
+                className="text-xs text-fg-muted hover:text-fg underline cursor-pointer"
               >
                 Clear custom in-browser config
               </button>
 
               <button
                 type="submit"
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-lg transition-all shadow-md"
+                className={THEME_CLASSES.buttonPrimary}
               >
-                Save & Connect Firestore
+                Save &amp; Connect Firestore
               </button>
             </div>
           </form>
 
           {/* Environment Variables Reference */}
-          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
+          <div className="bg-muted border border-border rounded-xl p-4 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-300">
-                Or configure via your <code className="text-blue-400 font-mono">.env</code> file:
+              <span className="text-xs font-semibold text-fg">
+                Or configure via your <code className="text-brand-fg font-mono">.env</code> file:
               </span>
               <button
+                type="button"
                 onClick={copyToClipboard}
-                className="text-xs text-slate-400 hover:text-white flex items-center gap-1 bg-slate-900 border border-slate-800 px-2 py-1 rounded"
+                className={THEME_CLASSES.buttonSecondary}
               >
-                {copiedEnv ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                {copiedEnv ? <Check size={12} className="text-success-fg" /> : <Copy size={12} />}
                 <span>{copiedEnv ? 'Copied!' : 'Copy .env snippet'}</span>
               </button>
             </div>
-            <pre className="bg-slate-900 p-3 rounded-lg text-[11px] text-slate-300 font-mono overflow-x-auto border border-slate-800 leading-relaxed">
+            <pre className="bg-surface p-3 rounded-lg text-[11px] text-fg font-mono overflow-x-auto border border-border leading-relaxed">
               {envSnippet}
             </pre>
           </div>
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-3 border-t border-slate-800 bg-slate-950/60 flex items-center justify-between text-xs text-slate-400">
-          <span>Rules file created at <code className="text-slate-300">firestore.rules</code></span>
+        <div className="px-6 py-3 border-t border-border bg-muted flex items-center justify-between text-xs text-fg-muted">
+          <span>Rules file created at <code className="text-fg font-mono">firestore.rules</code></span>
           <button
+            type="button"
             onClick={onClose}
-            className="px-4 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-medium transition-all"
+            className={THEME_CLASSES.buttonSecondary}
           >
             Close
           </button>
