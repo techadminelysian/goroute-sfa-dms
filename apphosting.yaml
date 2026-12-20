@@ -14,4 +14,6 @@ scripts:
 
 env:
   - variable: NODE_ENV
-    value: prod
+    value: production
+  - variable: SESSION_SECRET
+    secret: SESSION_SECRET
