@@ -140,7 +140,7 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
         row.currentLedgerDue.toFixed(2),
       ]),
       ...filteredInactive.map((row) => [
-        'Did Not Order',
+        'Inactive ',
         row.name,
         row.code,
         row.roleLabel,
@@ -226,7 +226,7 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
                 [
                   { id: 'BOTH', label: 'Both Sections' },
                   { id: 'ACTIVE', label: `Active (${filteredActive.length})` },
-                  { id: 'INACTIVE', label: `Did Not Order (${filteredInactive.length})` },
+                  { id: 'INACTIVE', label: `Inactive (${filteredInactive.length})` },
                 ] as const
               ).map((opt) => (
                 <button

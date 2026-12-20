@@ -553,7 +553,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-wider font-semibold text-fg-subtle">
-                  Active Ordering Users Today
+                  Active Users
                 </div>
                 <div className="text-sm font-bold font-mono tabular-nums text-fg-emphasized">
                   {todayPulse.activeOrderingCount} / {todayPulse.totalActiveUsers}
@@ -569,7 +569,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-wider font-semibold text-fg-subtle">
-                  Did Not Order Today
+                  Inactive Users
                 </div>
                 <div className="text-sm font-bold font-mono tabular-nums text-amber-800 dark:text-amber-200">
                   {todayPulse.inactiveOrderingCount}
