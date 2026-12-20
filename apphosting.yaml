@@ -14,4 +14,4 @@ scripts:
 
 env:
   - variable: NODE_ENV
-    value: production
+    value: prod
