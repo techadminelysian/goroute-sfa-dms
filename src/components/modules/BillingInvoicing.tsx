@@ -55,6 +55,7 @@ import {
 } from '../../utils/cfsMarginLedger';
 import { KPICard } from '../common/KPICard';
 import { CreditNoteApprovalsPanel } from '../common/CreditNoteApprovalsPanel';
+import { DeliveryQuantityAdjustedCallout } from '../common/DeliveryQuantityAdjustedCallout';
 import { TablePagination, AllowedPageSize } from '../common/TablePagination';
 import { BEVerificationDashboard } from './BEVerificationDashboard';
 import {
@@ -176,6 +177,8 @@ export const BillingInvoicing: React.FC = () => {
   const [invDiscountValue, setInvDiscountValue] = useState<string>('');
   const [invCreditNoteNum, setInvCreditNoteNum] = useState<string>('');
   const [invCreditNoteReason, setInvCreditNoteReason] = useState<string>('');
+  const [invoiceModalError, setInvoiceModalError] = useState<string | null>(null);
+  const [allowZeroCfsMarginOverride, setAllowZeroCfsMarginOverride] = useState<boolean>(false);
 
   // Modals
   const [isRecordPaymentOpen, setIsRecordPaymentOpen] = useState(false);
@@ -894,6 +897,8 @@ export const BillingInvoicing: React.FC = () => {
       return;
     }
     setInvoiceModalOrder(ord);
+    setInvoiceModalError(null);
+    setAllowZeroCfsMarginOverride(false);
     setInvModalType(ord.order_invoicing_type === 'UNREGISTERED_CASH' ? 'CASH_NON_GST' : 'REGISTERED_GST');
     setInvDiscountType('NONE');
     setInvDiscountValue('');
@@ -908,15 +913,16 @@ export const BillingInvoicing: React.FC = () => {
     discountOpts?: {
       discountType: 'NONE' | 'FLAT' | 'PERCENT';
       discountValue: number;
+      rawDiscountInput?: string;
       creditNoteNumber?: string;
       creditNoteReason?: string;
     }
   ) => {
+    setInvoiceModalError(null);
     if (ord.status !== 'DELIVERED') {
-      showBillingBanner(
-        'error',
-        `Invoicing Blocked: Order ${ord.order_number} is in "${ord.status}" status. Mark it DELIVERED first.`
-      );
+      const msg = `Invoicing Blocked: Order ${ord.order_number} is in "${ord.status}" status. Mark it DELIVERED first.`;
+      setInvoiceModalError(msg);
+      showBillingBanner('error', msg);
       return;
     }
 
@@ -927,11 +933,14 @@ export const BillingInvoicing: React.FC = () => {
       distributors
     );
     if (cfsUser && !isCfsMarginRateConfigured(cfsUser, ord.company_id)) {
-      showBillingBanner(
-        'error',
-        `Invoicing Blocked: CFS Partner ${cfsUser.name} (${resolveDisplayUserCode(cfsUser)}) has no configured margin rate (0%). Please set cfs_margin_rate_percent in Setup > Users first.`
-      );
-      return;
+      if (!(isCreditNoteApprover && allowZeroCfsMarginOverride)) {
+        const msg = isCreditNoteApprover
+          ? `CFS Partner ${cfsUser.name} (${resolveDisplayUserCode(cfsUser)}) has no configured margin rate (0%). Configure cfs_margin_rate_percent in Setup > Users, or check "Proceed with 0% margin fallback" below to override.`
+          : `Invoicing Blocked: CFS Partner ${cfsUser.name} (${resolveDisplayUserCode(cfsUser)}) has no configured margin rate (0%). Please ask Admin/Sub-Admin to configure cfs_margin_rate_percent in Setup > Users or approve an override.`;
+        setInvoiceModalError(msg);
+        showBillingBanner('error', msg);
+        return;
+      }
     }
 
     const billSummary = computeIssuedQtyBillingSummary(ord, skus);
@@ -939,9 +948,48 @@ export const BillingInvoicing: React.FC = () => {
     const tax = type === 'REGISTERED_GST' ? billSummary.gstAmount : 0;
     const subtotal = type === 'REGISTERED_GST' ? billSummary.taxableSubtotal : grossTotal;
 
-    let discountAmt = 0;
     const dType = discountOpts?.discountType || 'NONE';
-    const dVal = Math.max(0, Number(discountOpts?.discountValue) || 0);
+    let dVal = Math.max(0, Number(discountOpts?.discountValue) || 0);
+    if (dType !== 'NONE') {
+      const rawStr = (discountOpts?.rawDiscountInput ?? String(discountOpts?.discountValue ?? '')).trim();
+      const parsedVal = Number(rawStr);
+      if (!rawStr || Number.isNaN(parsedVal) || parsedVal <= 0) {
+        const msg =
+          dType === 'FLAT'
+            ? 'Enter a valid flat discount amount greater than ₹0.'
+            : 'Enter a valid discount percentage greater than 0%.';
+        setInvoiceModalError(msg);
+        showBillingBanner('error', msg);
+        return;
+      }
+      if (dType === 'PERCENT' && parsedVal > 100) {
+        const msg = 'Discount percentage cannot exceed 100%.';
+        setInvoiceModalError(msg);
+        showBillingBanner('error', msg);
+        return;
+      }
+      if (dType === 'FLAT' && parsedVal > grossTotal + 0.01) {
+        const msg = `Flat discount (₹${parsedVal.toLocaleString('en-IN')}) cannot exceed gross invoice total (₹${grossTotal.toLocaleString('en-IN')}).`;
+        setInvoiceModalError(msg);
+        showBillingBanner('error', msg);
+        return;
+      }
+      if (!discountOpts?.creditNoteNumber?.trim()) {
+        const msg = 'Auto Credit Note # is required when applying a discount.';
+        setInvoiceModalError(msg);
+        showBillingBanner('error', msg);
+        return;
+      }
+      if (!discountOpts?.creditNoteReason?.trim()) {
+        const msg = 'Discount / Credit Note Reason is required when applying a discount.';
+        setInvoiceModalError(msg);
+        showBillingBanner('error', msg);
+        return;
+      }
+      dVal = Math.round(parsedVal * 100) / 100;
+    }
+
+    let discountAmt = 0;
     if (dType === 'FLAT') {
       discountAmt = Math.min(grossTotal, Math.round(dVal * 100) / 100);
     } else if (dType === 'PERCENT') {
@@ -998,16 +1046,29 @@ export const BillingInvoicing: React.FC = () => {
       credit_note_reason: hasCN ? discountOpts?.creditNoteReason?.trim() || 'Invoice Discount Credit Note' : null,
     };
 
-    const res = addInvoice(newInv, {
-      role: activeRole,
-      userId: currentUser?.id,
-      userName: currentUser?.name || activeRole,
-    });
-    if (res && !res.success) {
-      showBillingBanner('error', res.error || 'Failed to generate invoice.');
+    let res: { success: boolean; pendingApproval?: boolean; requestId?: string; error?: string };
+    try {
+      res = addInvoice(newInv, {
+        role: activeRole,
+        userId: currentUser?.id,
+        userName: currentUser?.name || activeRole,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unexpected error while posting invoice.';
+      setInvoiceModalError(msg);
+      showBillingBanner('error', msg);
       return;
     }
 
+    if (res && !res.success) {
+      const msg = res.error || 'Failed to generate invoice.';
+      setInvoiceModalError(msg);
+      showBillingBanner('error', msg);
+      return;
+    }
+
+    setInvoiceModalError(null);
+    setAllowZeroCfsMarginOverride(false);
     setInvoiceModalOrder(null);
     if (res?.pendingApproval) {
       showBillingBanner(
@@ -3416,6 +3477,11 @@ export const BillingInvoicing: React.FC = () => {
                       : 'Itemized';
                 return (
                   <div className="space-y-1.5 font-mono text-xs pt-2 tabular-nums">
+                    {printOrder && (
+                      <div className="font-sans mb-2">
+                        <DeliveryQuantityAdjustedCallout order={printOrder} skus={skus} />
+                      </div>
+                    )}
                     <div className="flex justify-between text-gray-600">
                       <span>
                         {selectedInvoiceForPrint.invoice_type === 'CASH_NON_GST'
@@ -3971,6 +4037,10 @@ export const BillingInvoicing: React.FC = () => {
                 </div>
               </div>
 
+              {linkedOrder && (
+                <DeliveryQuantityAdjustedCallout order={linkedOrder} skus={skus} />
+              )}
+
               {/* Outlet & Settlement Information Panel */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
                 {/* Outlet Info */}
@@ -4469,7 +4539,11 @@ export const BillingInvoicing: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setInvoiceModalOrder(null)}
+                  onClick={() => {
+                    setInvoiceModalError(null);
+                    setAllowZeroCfsMarginOverride(false);
+                    setInvoiceModalOrder(null);
+                  }}
                   className={`${THEME_CLASSES.buttonSecondary} text-xs py-1 px-2`}
                 >
                   ✕
@@ -4477,11 +4551,13 @@ export const BillingInvoicing: React.FC = () => {
               </div>
 
               <form
+                noValidate
                 onSubmit={(e) => {
                   e.preventDefault();
                   handleCreateInvoiceFromOrder(invoiceModalOrder, invModalType, {
                     discountType: invDiscountType,
                     discountValue: rawDiscountVal,
+                    rawDiscountInput: invDiscountValue,
                     creditNoteNumber: invCreditNoteNum,
                     creditNoteReason: invCreditNoteReason,
                   });
@@ -4609,8 +4685,31 @@ export const BillingInvoicing: React.FC = () => {
                         </div>
                       </div>
                       {cfsForModal && (
-                        <div className="p-2 rounded-lg bg-info-subtle/70 border border-info-border text-[11px] text-info-fg">
-                          <strong>CFS Partner Order ({cfsForModal.name}):</strong> Admin-configured partner margin accrues automatically into <em>CFS Margin Payable</em> on invoice creation. Leave <strong>No Discount</strong> selected unless granting an additional occasional trade discount (requires Admin approval &amp; creates a separate Credit Note).
+                        <div className="p-2.5 rounded-lg bg-info-subtle/70 border border-info-border text-[11px] text-info-fg space-y-2">
+                          <div>
+                            <strong>CFS Partner Order ({cfsForModal.name}):</strong> Admin-configured partner margin accrues automatically into <em>CFS Margin Payable</em> on invoice creation. Leave <strong>No Discount</strong> selected unless granting an additional occasional trade discount (requires Admin approval &amp; creates a separate Credit Note).
+                          </div>
+                          {!isCfsMarginRateConfigured(cfsForModal, invoiceModalOrder.company_id) && (
+                            <div className="p-2 rounded-md bg-amber-50 border border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-200 space-y-1.5">
+                              <div className="font-semibold">
+                                Margin rate is currently 0% / unset for {cfsForModal.name}. Update in Setup &gt; Users before invoicing.
+                              </div>
+                              {isCreditNoteApprover && (
+                                <label className="flex items-center gap-2 cursor-pointer font-medium">
+                                  <input
+                                    type="checkbox"
+                                    checked={allowZeroCfsMarginOverride}
+                                    onChange={(e) => {
+                                      setAllowZeroCfsMarginOverride(e.target.checked);
+                                      if (e.target.checked) setInvoiceModalError(null);
+                                    }}
+                                    className="rounded border-amber-400"
+                                  />
+                                  <span>Admin/Sub-Admin Override: Proceed with 0% margin fallback for this invoice</span>
+                                </label>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -4706,10 +4805,28 @@ export const BillingInvoicing: React.FC = () => {
                   </div>
                 )}
 
+                {invoiceModalError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-200 text-xs font-medium flex items-start gap-2">
+                    <ShieldAlert size={15} className="shrink-0 mt-0.5" />
+                    <span className="flex-1">{invoiceModalError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setInvoiceModalError(null)}
+                      className="text-rose-700 dark:text-rose-300 font-bold opacity-80 hover:opacity-100 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
                 <div className="flex justify-end gap-2 pt-2 border-t border-border">
                   <button
                     type="button"
-                    onClick={() => setInvoiceModalOrder(null)}
+                    onClick={() => {
+                      setInvoiceModalError(null);
+                      setAllowZeroCfsMarginOverride(false);
+                      setInvoiceModalOrder(null);
+                    }}
                     className={THEME_CLASSES.buttonSecondary}
                   >
                     Cancel

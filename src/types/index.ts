@@ -452,7 +452,9 @@ export type NotificationType =
   | 'MARGIN_PAYOUT_APPROVED'
   | 'MARGIN_PAYOUT_REJECTED'
   | 'MARGIN_PAYOUT_PAID'
-  | 'PARTIAL_DELIVERY_LOGGED';
+  | 'PARTIAL_DELIVERY_LOGGED'
+  | 'INWARD_VARIANCE_LOGGED'
+  | 'DELIVERY_QTY_ADJUSTED';
 
 export interface WorkflowNotification {
   id: string;
@@ -617,6 +619,8 @@ export interface Order {
   delivery_modified_at?: string | null;
   short_delivery_reason?: string | null;
   undelivered_total_qty?: number | null;
+  variance_reviewed_by?: string | null;
+  variance_reviewed_at?: string | null;
   invoiced_at?: string | null;
   confirmed_at?: string | null;
   dispatch_date?: string | null;
@@ -662,6 +666,7 @@ export interface StockLedgerEntry {
   recipient_id?: string;
   recipient_name?: string;
   linked_order_id?: string;
+  po_id?: string | null;
   source_dispatch_point_id?: string | null;
   target_dispatch_point_id?: string | null;
   transfer_id?: string | null;
@@ -676,6 +681,8 @@ export interface StockLedgerEntry {
   proof_image_url?: string;
   signature_svg?: string;
   dispute_reason?: string;
+  variance_reviewed_by?: string | null;
+  variance_reviewed_at?: string | null;
 }
 
 export type InwardReceiptStatus = 'PENDING' | 'IN_TRANSIT' | 'INWARDED' | 'CANCELLED';

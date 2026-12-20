@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useAppStore } from '../../data/store';
 import { KPICard } from '../common/KPICard';
 import { PageHeader } from '../common/PageHeader';
 import { CompanyLogo } from '../common/CompanyLogo';
+import { StockDeliveryVarianceAudit } from '../common/StockDeliveryVarianceAudit';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { buildPartyCreditRecords } from '../../utils/creditLedger';
 import { resolveEffectiveOrderSourceRole } from '../../utils/caRoutingLogic';
@@ -42,6 +43,8 @@ import {
   ReturnableCrateRegisterTab,
   SkuPerformanceTab,
 } from './reporting/ReportingExtendedTabs';
+import { DailyCollectionsWithDueTab } from './reporting/DailyCollectionsWithDueTab';
+import { DailyUserActivityTab } from './reporting/DailyUserActivityTab';
 import {
   BarChart3,
   TrendingUp,
@@ -62,6 +65,7 @@ import {
   Search,
   PackageX,
   Boxes,
+  Users,
 } from 'lucide-react';
 
 type ReportTabId =
@@ -72,7 +76,10 @@ type ReportTabId =
   | 'OUTSTANDING_CREDIT'
   | 'CLAIMS_AGING'
   | 'CRATE_REGISTER'
-  | 'DISPATCH_BATCH_HISTORY';
+  | 'DISPATCH_BATCH_HISTORY'
+  | 'VARIANCE_AUDIT'
+  | 'COLLECTIONS_WITH_LEDGER'
+  | 'DAILY_USER_ACTIVITY';
 
 const DATE_PRESETS: Array<{ id: DateRangePreset; label: string }> = [
   { id: 'TODAY', label: 'Today' },
@@ -82,10 +89,30 @@ const DATE_PRESETS: Array<{ id: DateRangePreset; label: string }> = [
   { id: 'ALL', label: 'All' },
 ];
 
-export const ReportingLayer: React.FC = () => {
+const VALID_REPORT_TABS: ReadonlySet<ReportTabId> = new Set([
+  'SALES_VS_COLLECTION',
+  'INVENTORY_VALUATION',
+  'SKU_PERFORMANCE',
+  'CHANNEL_PERFORMANCE',
+  'OUTSTANDING_CREDIT',
+  'CLAIMS_AGING',
+  'CRATE_REGISTER',
+  'DISPATCH_BATCH_HISTORY',
+  'VARIANCE_AUDIT',
+  'COLLECTIONS_WITH_LEDGER',
+  'DAILY_USER_ACTIVITY',
+]);
+
+interface ReportingLayerProps {
+  initialTab?: string;
+}
+
+export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) => {
   const {
     activeTenant,
     activeTenantSettings,
+    activeRole,
+    currentUser,
     companies,
     dispatchPoints = [],
     skus,
@@ -98,9 +125,20 @@ export const ReportingLayer: React.FC = () => {
     users = [],
     stockLedger,
     returnableAssetLedger = [],
+    salesRepRemittanceLedger = [],
   } = useAppStore();
 
-  const [activeReportTab, setActiveReportTab] = useState<ReportTabId>('SALES_VS_COLLECTION');
+  const [activeReportTab, setActiveReportTab] = useState<ReportTabId>(
+    initialTab && VALID_REPORT_TABS.has(initialTab as ReportTabId)
+      ? (initialTab as ReportTabId)
+      : 'SALES_VS_COLLECTION'
+  );
+
+  useEffect(() => {
+    if (initialTab && VALID_REPORT_TABS.has(initialTab as ReportTabId)) {
+      setActiveReportTab(initialTab as ReportTabId);
+    }
+  }, [initialTab]);
 
   // Global Business Owner Filters
   const [dateRangePreset, setDateRangePreset] = useState<DateRangePreset>('ALL');
@@ -528,6 +566,11 @@ export const ReportingLayer: React.FC = () => {
     { id: 'CLAIMS_AGING', label: '6. Claims Aging' },
     { id: 'CRATE_REGISTER', label: '7. Crate Register', icon: Boxes },
     { id: 'DISPATCH_BATCH_HISTORY', label: '8. Dispatch Batches', icon: Truck },
+    ...((currentUser?.role || activeRole) === 'ADMIN' || (currentUser?.role || activeRole) === 'SUB_ADMIN'
+      ? [{ id: 'VARIANCE_AUDIT' as ReportTabId, label: '9. Variance Audit', icon: AlertTriangle }]
+      : []),
+    { id: 'COLLECTIONS_WITH_LEDGER', label: '10. Daily Collections & Due', icon: DollarSign },
+    { id: 'DAILY_USER_ACTIVITY', label: '11. Daily Active / Inactive Users', icon: Users },
   ];
 
   // Global CSV Export Handlers for inline tabs
@@ -1677,6 +1720,38 @@ export const ReportingLayer: React.FC = () => {
           </div>
         );
       })()}
+
+      {activeReportTab === 'VARIANCE_AUDIT' && (
+        <StockDeliveryVarianceAudit />
+      )}
+
+      {activeReportTab === 'COLLECTIONS_WITH_LEDGER' && (
+        <DailyCollectionsWithDueTab
+          payments={payments}
+          users={users}
+          distributors={distributors}
+          retailers={retailers}
+          orders={orders}
+          invoices={invoices}
+          salesRepRemittanceLedger={salesRepRemittanceLedger}
+          partyCreditRecords={partyCreditRecords}
+          defaultCreditLimit={activeTenantSettings?.credit_limit_default}
+        />
+      )}
+
+      {activeReportTab === 'DAILY_USER_ACTIVITY' && (
+        <DailyUserActivityTab
+          users={users}
+          distributors={distributors}
+          retailers={retailers}
+          orders={orders}
+          invoices={invoices}
+          payments={payments}
+          salesRepRemittanceLedger={salesRepRemittanceLedger}
+          partyCreditRecords={partyCreditRecords}
+          defaultCreditLimit={activeTenantSettings?.credit_limit_default}
+        />
+      )}
     </div>
   );
 };

@@ -34,6 +34,9 @@ import { formatBestISTDateTime, sortNewestFirst } from '../../utils/dateFormat';
 import { KPICard } from '../common/KPICard';
 import { CompanyLogo } from '../common/CompanyLogo';
 import { AdminOwnerAnalytics, isPartyOverLimit, isSellableSku } from './AdminOwnerAnalytics';
+import { StockDeliveryVarianceAudit } from '../common/StockDeliveryVarianceAudit';
+import { formatINR } from '../../utils/currency';
+import { computeTodayPulseSummary } from '../../utils/dailyBusinessReports';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { resolveDisplayUserCode } from '../../utils/userCode';
 import { BEDistributorOnboardingModal } from '../common/BEDistributorOnboardingModal';
@@ -77,10 +80,15 @@ import {
 
 interface HomeViewProps {
   onNavigate: (module: string) => void;
+  onOpenReportTab?: (tabId: 'COLLECTIONS_WITH_LEDGER' | 'DAILY_USER_ACTIVITY') => void;
   onOpenOnboarding: () => void;
 }
 
-export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding }) => {
+export const HomeView: React.FC<HomeViewProps> = ({
+  onNavigate,
+  onOpenReportTab,
+  onOpenOnboarding,
+}) => {
   const {
     activeTenant,
     activeTenantSettings,
@@ -178,6 +186,32 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
         defaultCreditLimit: creditThreshold,
       }),
     [safeRetailers, distributors, users, safeOrders, safeInvoices, payments, creditThreshold]
+  );
+
+  const todayPulse = useMemo(
+    () =>
+      computeTodayPulseSummary({
+        users,
+        distributors,
+        retailers: safeRetailers,
+        orders: safeOrders,
+        invoices: safeInvoices,
+        payments,
+        salesRepRemittanceLedger,
+        defaultCreditLimit: creditThreshold,
+        precomputedPartyCreditRecords: partyCreditRecords,
+      }),
+    [
+      users,
+      distributors,
+      safeRetailers,
+      safeOrders,
+      safeInvoices,
+      payments,
+      salesRepRemittanceLedger,
+      creditThreshold,
+      partyCreditRecords,
+    ]
   );
 
   const verifiedB2BPayments = useMemo(
@@ -494,6 +528,84 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
             ))}
         </div>
 
+        {/* Compact 1-Row Daily Pulse: Collections & Active/Inactive Ordering Users */}
+        <div className={`${THEME_CLASSES.card} px-4 py-3 flex flex-wrap items-center justify-between gap-3`}>
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800">
+                <DollarSign size={14} />
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider font-semibold text-fg-subtle">
+                  Today&apos;s Verified Collections
+                </div>
+                <div className="text-sm font-bold font-mono tabular-nums text-emerald-800 dark:text-emerald-200">
+                  {formatINR(todayPulse.todayVerifiedCollections)}
+                </div>
+              </div>
+            </div>
+
+            <div className="hidden sm:block h-7 w-px bg-border" />
+
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-sky-50 text-sky-700 border border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800">
+                <UserCheck size={14} />
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider font-semibold text-fg-subtle">
+                  Active Ordering Users Today
+                </div>
+                <div className="text-sm font-bold font-mono tabular-nums text-fg-emphasized">
+                  {todayPulse.activeOrderingCount} / {todayPulse.totalActiveUsers}
+                </div>
+              </div>
+            </div>
+
+            <div className="hidden sm:block h-7 w-px bg-border" />
+
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800">
+                <Users size={14} />
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider font-semibold text-fg-subtle">
+                  Did Not Order Today
+                </div>
+                <div className="text-sm font-bold font-mono tabular-nums text-amber-800 dark:text-amber-200">
+                  {todayPulse.inactiveOrderingCount}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onOpenReportTab
+                  ? onOpenReportTab('COLLECTIONS_WITH_LEDGER')
+                  : onNavigate('reports')
+              }
+              className={`${THEME_CLASSES.buttonSecondary} !px-2.5 !py-1.5 !text-[11px] inline-flex items-center gap-1`}
+            >
+              Collections &amp; Due
+              <ChevronRight size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onOpenReportTab
+                  ? onOpenReportTab('DAILY_USER_ACTIVITY')
+                  : onNavigate('reports')
+              }
+              className={`${THEME_CLASSES.buttonSecondary} !px-2.5 !py-1.5 !text-[11px] inline-flex items-center gap-1`}
+            >
+              Active / Inactive Users
+              <ChevronRight size={13} />
+            </button>
+          </div>
+        </div>
+
         {/* Plain-English Business Owner Analytics Command Center */}
         <AdminOwnerAnalytics
           activeNonCancelledOrders={activeNonCancelledOrders}
@@ -511,6 +623,9 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
           marginPayoutRequests={marginPayoutRequests}
           onNavigate={onNavigate}
         />
+
+        {/* Unified Stock & Delivery Variance Audit (Admin / Sub-Admin) */}
+        <StockDeliveryVarianceAudit compact maxRows={8} />
 
         {/* Pending Discount & Credit Note Approvals Banner / Card */}
         <div

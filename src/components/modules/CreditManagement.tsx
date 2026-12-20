@@ -164,6 +164,7 @@ export const CreditManagement: React.FC = () => {
   const [reviewMismatchReason, setReviewMismatchReason] = useState<string>('');
   const [reviewVerificationNote, setReviewVerificationNote] = useState<string>('');
   const [isSubmittingReview, setIsSubmittingReview] = useState<boolean>(false);
+  const [reviewModalError, setReviewModalError] = useState<string | null>(null);
   const [reviewImgError, setReviewImgError] = useState<boolean>(false);
   const [rejectingShortReceiptPayment, setRejectingShortReceiptPayment] = useState<Payment | null>(null);
   const [shortReceiptRejectReason, setShortReceiptRejectReason] = useState<string>('');
@@ -535,6 +536,7 @@ export const CreditManagement: React.FC = () => {
   const handleOpenReviewModal = (pay: Payment) => {
     const initialAmt = Number(pay.verified_amount ?? pay.submitted_amount ?? pay.amount) || 0;
     setReviewingPayment(pay);
+    setReviewModalError(null);
     setReviewVerifiedAmount(String(initialAmt));
     setReviewMismatchReason(pay.mismatch_reason || '');
     setReviewVerificationNote(pay.verification_note || '');
@@ -544,32 +546,40 @@ export const CreditManagement: React.FC = () => {
   const handleSubmitReviewAndVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reviewingPayment) return;
+    setReviewModalError(null);
     const numericVerified = Math.round((Number(reviewVerifiedAmount) || 0) * 100) / 100;
     if (numericVerified <= 0) {
-      showToast('error', 'Actual verified received amount must be greater than zero.');
+      const msg = 'Actual verified received amount must be greater than zero.';
+      setReviewModalError(msg);
+      showToast('error', msg);
       return;
     }
 
-    const totalAllocated = splitAllocations.reduce((s, a) => s + (Number(a.amount) || 0), 0);
-    if (totalAllocated > numericVerified + 0.01) {
-      showToast(
-        'error',
-        `Allocated total (₹${totalAllocated.toLocaleString('en-IN')}) exceeds verified amount (₹${numericVerified.toLocaleString('en-IN')}).`
-      );
-      return;
-    }
+    const paymentPartyType = (reviewingPayment as Payment & { party_type?: string }).party_type;
+    const isSalesRepRemittancePayment =
+      reviewingPayment.payment_purpose === 'SALES_REP_REMITTANCE' ||
+      paymentPartyType === 'SALES_EXECUTIVE';
 
-    for (const alloc of splitAllocations) {
-      if (alloc.amount <= 0) continue;
-      const inv = invoices.find((i) => i.id === alloc.invoice_id);
-      if (!inv) continue;
-      const invDue = Math.max(0, getInvoiceNetTotal(inv) - (Number(inv.paid_amount) || 0));
-      if (alloc.amount > invDue + 0.01) {
-        showToast(
-          'error',
-          `Allocation for ${inv.invoice_number} (₹${alloc.amount.toLocaleString('en-IN')}) exceeds invoice due (₹${invDue.toLocaleString('en-IN')}).`
-        );
+    if (!isSalesRepRemittancePayment) {
+      const totalAllocated = splitAllocations.reduce((s, a) => s + (Number(a.amount) || 0), 0);
+      if (totalAllocated > numericVerified + 0.01) {
+        const msg = `Allocated total (₹${totalAllocated.toLocaleString('en-IN')}) exceeds verified amount (₹${numericVerified.toLocaleString('en-IN')}).`;
+        setReviewModalError(msg);
+        showToast('error', msg);
         return;
+      }
+
+      for (const alloc of splitAllocations) {
+        if (alloc.amount <= 0) continue;
+        const inv = invoices.find((i) => i.id === alloc.invoice_id);
+        if (!inv) continue;
+        const invDue = Math.max(0, getInvoiceNetTotal(inv) - (Number(inv.paid_amount) || 0));
+        if (alloc.amount > invDue + 0.01) {
+          const msg = `Allocation for ${inv.invoice_number} (₹${alloc.amount.toLocaleString('en-IN')}) exceeds invoice due (₹${invDue.toLocaleString('en-IN')}).`;
+          setReviewModalError(msg);
+          showToast('error', msg);
+          return;
+        }
       }
     }
 
@@ -586,20 +596,30 @@ export const CreditManagement: React.FC = () => {
 
     setIsSubmittingReview(true);
     try {
-      const res = await reviewAndVerifyPayment({
-        paymentId: reviewingPayment.id,
-        verifiedAmount: numericVerified,
-        mismatchReason: reviewMismatchReason,
-        verificationNote: reviewVerificationNote,
-        allocations: formattedAllocations,
-      });
+      const res: { success: boolean; error?: string; pendingAdminApproval?: boolean } =
+        isSalesRepRemittancePayment
+          ? await verifySalesRepRemittance(reviewingPayment.id, 'VERIFY')
+          : await reviewAndVerifyPayment({
+              paymentId: reviewingPayment.id,
+              verifiedAmount: numericVerified,
+              mismatchReason: reviewMismatchReason,
+              verificationNote: reviewVerificationNote,
+              allocations: formattedAllocations,
+            });
 
       if (!res.success) {
-        showToast('error', res.error || 'Unable to verify payment.');
+        const errMsg = res.error || 'Unable to verify payment.';
+        setReviewModalError(errMsg);
+        showToast('error', errMsg);
         return;
       }
 
-      if (res.pendingAdminApproval) {
+      if (isSalesRepRemittancePayment) {
+        showToast(
+          'success',
+          `Sales Rep remittance #${reviewingPayment.payment_number} verified and credited!`
+        );
+      } else if (res.pendingAdminApproval) {
         showToast(
           'info',
           `Payment #${reviewingPayment.payment_number} routed to Pending Admin Approval (short receipt ₹${numericVerified.toLocaleString('en-IN')} vs submitted ₹${(Number(reviewingPayment.submitted_amount ?? reviewingPayment.amount) || 0).toLocaleString('en-IN')}). Ledger remains uncredited until Admin approves.`
@@ -610,7 +630,12 @@ export const CreditManagement: React.FC = () => {
           `Payment #${reviewingPayment.payment_number} verified at ₹${numericVerified.toLocaleString('en-IN')} and posted to Customer Account Ledger!`
         );
       }
+      setReviewModalError(null);
       setReviewingPayment(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unexpected error while verifying payment.';
+      setReviewModalError(msg);
+      showToast('error', msg);
     } finally {
       setIsSubmittingReview(false);
     }
@@ -3330,10 +3355,27 @@ export const CreditManagement: React.FC = () => {
                   </div>
                 )}
 
+                {reviewModalError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-200 text-xs font-medium flex items-start gap-2">
+                    <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                    <span className="flex-1">{reviewModalError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setReviewModalError(null)}
+                      className="text-rose-700 dark:text-rose-300 font-bold opacity-80 hover:opacity-100 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
                 <div className="pt-2 flex justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setReviewingPayment(null)}
+                    onClick={() => {
+                      setReviewModalError(null);
+                      setReviewingPayment(null);
+                    }}
                     className={`${THEME_CLASSES.buttonSecondary} px-4 py-2`}
                   >
                     Cancel

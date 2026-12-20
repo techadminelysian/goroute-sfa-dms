@@ -58,6 +58,8 @@ import {
   RotateCcw,
   AlertOctagon,
   Lock,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { CrateTrackingSection } from './CrateTrackingSection';
 import {
@@ -84,6 +86,7 @@ import {
   isStockAdditionEntry,
   isStockSubtractionEntry,
 } from '../../utils/dispatcherSync';
+import { getDepotAvailableStockMap } from '../../utils/stockAvailability';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 
 export const InventoryTally: React.FC = () => {
@@ -173,6 +176,8 @@ export const InventoryTally: React.FC = () => {
   const [historyFilterType, setHistoryFilterType] = useState<string>('ALL');
   const [historyFilterCompany, setHistoryFilterCompany] = useState<string>('ALL');
   const [historyFilterAck, setHistoryFilterAck] = useState<string>('ALL');
+  const [historyVariancesOnly, setHistoryVariancesOnly] = useState<boolean>(false);
+  const [expandedDocKeys, setExpandedDocKeys] = useState<Record<string, boolean>>({});
   const [snapshotCompanyFilter, setSnapshotCompanyFilter] = useState<string>('ALL');
 
   // Modals & Active Selections
@@ -331,6 +336,19 @@ export const InventoryTally: React.FC = () => {
       if (historyFilterCompany !== 'ALL' && st.company_id !== historyFilterCompany) return false;
       if (historyFilterAck !== 'ALL' && st.ack_status !== historyFilterAck) return false;
 
+      if (historyVariancesOnly) {
+        const linkedOrder = st.linked_order_id
+          ? orders.find((o) => o.id === st.linked_order_id)
+          : undefined;
+        const hasLineVariance = Number(st.variance_quantity || 0) !== 0;
+        const isCorrectionEntry =
+          st.entry_type === 'INWARD_CORRECTION' || st.entry_type === 'DISPATCH_CORRECTION';
+        const isModifiedOrder = Boolean(linkedOrder?.delivery_modified);
+        if (!hasLineVariance && !isCorrectionEntry && !isModifiedOrder) {
+          return false;
+        }
+      }
+
       if (searchQuery) {
         const q = searchQuery.toLowerCase();
         const sku = skus.find((s) => s.id === st.sku_id);
@@ -339,12 +357,92 @@ export const InventoryTally: React.FC = () => {
           (st.vehicle_number || '').toLowerCase().includes(q) ||
           (st.recipient_name || '').toLowerCase().includes(q) ||
           (sku?.name || '').toLowerCase().includes(q) ||
+          (st.variance_reason || '').toLowerCase().includes(q) ||
           st.notes.toLowerCase().includes(q)
         );
       }
       return true;
     })
   );
+
+  // Document-Level Grouping for Movement History
+  const groupedHistory = (() => {
+    const groupMap = new Map<
+      string,
+      {
+        key: string;
+        refId: string;
+        timestamp: string;
+        entryType: StockEntryType;
+        entries: StockLedgerEntry[];
+        linkedOrder?: Order;
+        totalSignedDelta: number;
+        totalShort: number;
+        totalExcess: number;
+        hasCorrection: boolean;
+        skuIds: Set<string>;
+        companyNames: Set<string>;
+      }
+    >();
+
+    for (const st of filteredHistory) {
+      const docKey = st.po_id
+        ? `po_${st.po_id}`
+        : st.linked_order_id
+        ? `ord_${st.linked_order_id}`
+        : st.transfer_id
+        ? `trf_${st.transfer_id}`
+        : `doc_${st.reference_doc_id || st.id}_${st.entry_type}`;
+
+      const linkedOrder = st.linked_order_id
+        ? orders.find((o) => o.id === st.linked_order_id)
+        : undefined;
+      const sku = skus.find((s) => s.id === st.sku_id);
+      const comp = companies.find((c) => c.id === (st.company_id || sku?.company_id));
+      const signedDelta = getStockLedgerEntrySignedDelta(st);
+      const variance = Number(st.variance_quantity || 0);
+
+      const existing = groupMap.get(docKey);
+      if (!existing) {
+        groupMap.set(docKey, {
+          key: docKey,
+          refId: linkedOrder?.order_number || st.reference_doc_id || st.id,
+          timestamp: st.timestamp,
+          entryType: st.entry_type,
+          entries: [st],
+          linkedOrder,
+          totalSignedDelta: signedDelta,
+          totalShort: variance < 0 ? Math.abs(variance) : 0,
+          totalExcess: variance > 0 ? variance : 0,
+          hasCorrection:
+            st.entry_type === 'INWARD_CORRECTION' || st.entry_type === 'DISPATCH_CORRECTION',
+          skuIds: new Set([st.sku_id]),
+          companyNames: new Set(comp?.name ? [comp.name] : []),
+        });
+      } else {
+        existing.entries.push(st);
+        existing.totalSignedDelta += signedDelta;
+        if (variance < 0) existing.totalShort += Math.abs(variance);
+        if (variance > 0) existing.totalExcess += variance;
+        if (st.entry_type === 'INWARD_CORRECTION' || st.entry_type === 'DISPATCH_CORRECTION') {
+          existing.hasCorrection = true;
+        }
+        existing.skuIds.add(st.sku_id);
+        if (comp?.name) existing.companyNames.add(comp.name);
+        if (new Date(st.timestamp).getTime() > new Date(existing.timestamp).getTime()) {
+          existing.timestamp = st.timestamp;
+        }
+      }
+    }
+
+    return Array.from(groupMap.values()).sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    );
+  })();
+
+  const toggleDocExpanded = (key: string) => {
+    setExpandedDocKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   // --- HANDLER: SUBMIT INWARD ---
   const handleInwardSubmit = (e: React.FormEvent) => {
@@ -1856,6 +1954,19 @@ export const InventoryTally: React.FC = () => {
                   <option value="DISPUTED">DISPUTED (Flagged)</option>
                 </select>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setHistoryVariancesOnly((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                  historyVariancesOnly
+                    ? 'bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/40 dark:border-amber-700 dark:text-amber-100'
+                    : 'bg-surface border-border text-fg-muted hover:text-fg-emphasized hover:bg-muted'
+                }`}
+              >
+                <AlertTriangle size={12} />
+                Variances &amp; Adjustments Only
+              </button>
             </div>
 
             <div className="relative w-full sm:w-64">
@@ -1870,140 +1981,304 @@ export const InventoryTally: React.FC = () => {
             </div>
           </div>
 
-          {/* Movement History Table */}
+          {/* Movement History Table (Grouped by Document / Reference) */}
           <div className={THEME_CLASSES.tableWrapper}>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className={`${THEME_CLASSES.tableHeadRow} text-[10px]`}>
-                    <th className="py-3 px-4">Date & Ref #</th>
+                    <th className="py-3 px-4">Ref # &amp; Timestamp (IST)</th>
                     <th className="py-3 px-4">Movement Type</th>
-                    <th className="py-3 px-4">Company & SKU</th>
-                    <th className="py-3 px-4 text-right">Quantity</th>
-                    <th className="py-3 px-4">Transporter / Vehicle #</th>
-                    <th className="py-3 px-4">Recipient / Source</th>
-                    <th className="py-3 px-4">Receiver Proof / Ack</th>
-                    <th className="py-3 px-4 text-right">Actions</th>
+                    <th className="py-3 px-4">Party / Source &amp; Role</th>
+                    <th className="py-3 px-4 text-right">SKUs &amp; Units</th>
+                    <th className="py-3 px-4">Variance</th>
+                    <th className="py-3 px-4">Ack Status</th>
+                    <th className="py-3 px-4 text-right">Details</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border text-fg">
-                  {filteredHistory.length === 0 ? (
+                  {groupedHistory.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 text-center text-fg-subtle">
-                        No stock ledger entries found for this filter.
+                      <td colSpan={7} className="py-8 text-center text-fg-subtle">
+                        No stock ledger documents found for this filter.
                       </td>
                     </tr>
                   ) : (
-                    filteredHistory.map((st) => {
-                      const sku = skus.find((s) => s.id === st.sku_id);
-                      const comp = companies.find((c) => c.id === (st.company_id || sku?.company_id));
-                      const signedDelta = getStockLedgerEntrySignedDelta(st);
-                      const isInward = signedDelta >= 0;
+                    groupedHistory.map((grp) => {
+                      const isExpanded = Boolean(expandedDocKeys[grp.key]);
+                      const primary = grp.entries[0];
+                      const isInward = grp.totalSignedDelta >= 0;
+                      const skuCount = grp.skuIds.size;
+                      const hasDispute = grp.entries.some((e) => e.ack_status === 'DISPUTED');
+                      const hasPendingAck = grp.entries.some((e) => e.ack_status === 'PENDING');
+                      const groupAckStatus: AckStatus = hasDispute
+                        ? 'DISPUTED'
+                        : hasPendingAck
+                        ? 'PENDING'
+                        : 'RECEIVED';
+                      const hasVariance =
+                        grp.totalShort > 0 ||
+                        grp.totalExcess > 0 ||
+                        grp.hasCorrection ||
+                        Boolean(grp.linkedOrder?.delivery_modified);
+                      const companyLabel =
+                        grp.companyNames.size === 0
+                          ? 'Depot Inventory'
+                          : grp.companyNames.size === 1
+                          ? Array.from(grp.companyNames)[0]
+                          : `${grp.companyNames.size} Companies`;
+                      const adjustedLabel = (() => {
+                        const parts: string[] = [];
+                        if (grp.totalShort > 0) parts.push(`-${grp.totalShort}`);
+                        if (grp.totalExcess > 0) parts.push(`+${grp.totalExcess}`);
+                        return parts.length > 0
+                          ? `Adjusted (${parts.join(' / ')})`
+                          : 'Adjusted';
+                      })();
 
                       return (
-                        <tr
-                          key={st.id}
-                          className={`${THEME_CLASSES.tableRow} ${
-                            st.ack_status === 'DISPUTED' ? 'bg-destructive-subtle/40' : ''
-                          }`}
-                        >
-                          <td className="py-3 px-4 font-mono font-bold text-fg-emphasized">
-                            {st.reference_doc_id}
-                            <div className="text-[10px] text-fg-subtle font-sans tabular-nums">
-                              {formatISTDateTime(st.timestamp)}
-                            </div>
-                          </td>
-
-                          <td className="py-3 px-4">
-                            <span
-                              className={
-                                isInward
-                                  ? THEME_CLASSES.badgeSuccess
-                                  : THEME_CLASSES.badgeBrand
-                              }
-                            >
-                              {isInward ? <ArrowDownRight size={12} /> : <ArrowUpRight size={12} />}
-                              {formatHumanStatus(st.entry_type)}
-                            </span>
-                          </td>
-
-                          <td className="py-3 px-4 font-semibold text-fg-emphasized">
-                            {sku?.name || 'FMCG Product'}
-                            <div className="text-[10px] text-fg-subtle">{comp?.name || 'Principal'}</div>
-                          </td>
-
-                          <td
-                            className={`py-3 px-4 text-right font-mono font-bold text-sm tabular-nums ${
-                              isInward ? 'text-success-fg' : 'text-brand-fg'
+                        <React.Fragment key={grp.key}>
+                          <tr
+                            onClick={() => toggleDocExpanded(grp.key)}
+                            className={`${THEME_CLASSES.tableRow} cursor-pointer ${
+                              hasDispute
+                                ? 'bg-destructive-subtle/40'
+                                : hasVariance
+                                ? 'bg-amber-50/35 dark:bg-amber-950/10'
+                                : ''
                             }`}
                           >
-                            {signedDelta >= 0 ? `+${signedDelta}` : signedDelta}
-                            {st.variance_quantity ? (
-                              <div className="text-[10px] text-destructive-fg font-normal">
-                                Var: {st.variance_quantity}
+                            <td className="py-3 px-4 font-mono font-bold text-fg-emphasized">
+                              <div className="flex items-center gap-1.5">
+                                {isExpanded ? (
+                                  <ChevronDown size={14} className="text-fg-muted shrink-0" />
+                                ) : (
+                                  <ChevronRight size={14} className="text-fg-muted shrink-0" />
+                                )}
+                                <span>{grp.refId}</span>
                               </div>
-                            ) : null}
-                          </td>
+                              <div className="text-[10px] text-fg-subtle font-sans tabular-nums pl-5">
+                                {formatISTDateTime(grp.timestamp)}
+                              </div>
+                            </td>
 
-                          <td className="py-3 px-4 font-mono text-fg-muted">
-                            {st.vehicle_number || 'Depot Dock'}
-                          </td>
+                            <td className="py-3 px-4">
+                              <span
+                                className={
+                                  isInward
+                                    ? THEME_CLASSES.badgeSuccess
+                                    : THEME_CLASSES.badgeBrand
+                                }
+                              >
+                                {isInward ? <ArrowDownRight size={12} /> : <ArrowUpRight size={12} />}
+                                {formatHumanStatus(grp.entryType)}
+                              </span>
+                            </td>
 
-                          <td className="py-3 px-4 font-medium text-fg">
-                            {st.recipient_name || 'Principal Factory'}
-                            {st.recipient_type && (
-                              <div className="text-[10px] text-fg-subtle uppercase">{st.recipient_type}</div>
-                            )}
-                          </td>
+                            <td className="py-3 px-4 font-medium text-fg">
+                              <div className="font-semibold text-fg-emphasized">
+                                {primary?.recipient_name ||
+                                  grp.linkedOrder?.retailer_name_raw ||
+                                  'Principal Factory'}
+                              </div>
+                              <div className="text-[10px] text-fg-subtle uppercase">
+                                {primary?.recipient_type
+                                  ? formatHumanRole(primary.recipient_type)
+                                  : companyLabel}
+                                {primary?.vehicle_number ? ` · ${primary.vehicle_number}` : ''}
+                              </div>
+                            </td>
 
-                          <td className="py-3 px-4">
-                            <div className="flex flex-col gap-0.5">
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">
+                              <div
+                                className={`font-bold text-xs ${
+                                  isInward ? 'text-success-fg' : 'text-brand-fg'
+                                }`}
+                              >
+                                {skuCount} {skuCount === 1 ? 'SKU' : 'SKUs'} &middot;{' '}
+                                {grp.totalSignedDelta >= 0
+                                  ? `+${grp.totalSignedDelta}`
+                                  : grp.totalSignedDelta}{' '}
+                                units
+                              </div>
+                              <div className="text-[10px] text-fg-subtle font-sans">
+                                {companyLabel}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-4">
+                              {hasVariance ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800 whitespace-nowrap">
+                                  <AlertTriangle size={11} />
+                                  {adjustedLabel}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800 whitespace-nowrap">
+                                  <CheckCircle2 size={11} />
+                                  Matched
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4">
                               <span
                                 className={`${
-                                  st.ack_status === 'RECEIVED'
+                                  groupAckStatus === 'RECEIVED'
                                     ? THEME_CLASSES.badgeSuccess
-                                    : st.ack_status === 'DISPUTED'
+                                    : groupAckStatus === 'DISPUTED'
                                     ? THEME_CLASSES.badgeAlert
                                     : THEME_CLASSES.badgePending
                                 } w-max`}
                               >
-                                {st.ack_status || 'RECEIVED'}
+                                {groupAckStatus}
                               </span>
+                            </td>
 
-                              {st.ack_type && (
-                                <span className="text-[10px] text-fg-subtle font-mono">
-                                  Via: {st.ack_type}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-
-                          <td className="py-3 px-4 text-right space-x-1">
-                            {st.entry_type === 'DISPATCH_OUT' && st.ack_status === 'PENDING' && (
+                            <td className="py-3 px-4 text-right">
                               <button
-                                onClick={() => {
-                                  setSelectedEntryForAckModal(st);
-                                  setReceiverNameInput(st.recipient_name || '');
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleDocExpanded(grp.key);
                                 }}
-                                className={`${THEME_CLASSES.buttonPrimary} !px-2.5 !py-1 !text-[10px]`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-border bg-surface text-fg-muted hover:text-fg-emphasized hover:bg-muted text-[10px] font-bold cursor-pointer"
                               >
-                                Capture Proof
+                                {isExpanded ? 'Collapse' : 'Expand'}
+                                {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                               </button>
-                            )}
+                            </td>
+                          </tr>
 
-                            {st.ack_status !== 'DISPUTED' && (
-                              <button
-                                onClick={() => {
-                                  setDisputingEntry(st);
-                                  setDisputeReasonText('');
-                                }}
-                                className={`${THEME_CLASSES.buttonDestructiveSubtle} !px-2 !py-1 !text-[10px]`}
-                              >
-                                Flag Dispute
-                              </button>
-                            )}
-                          </td>
-                        </tr>
+                          {isExpanded && (
+                            <tr className="bg-muted/35">
+                              <td colSpan={7} className="p-3 sm:px-6 sm:py-3">
+                                <div className="border border-border rounded-xl overflow-hidden bg-surface">
+                                  <table className="w-full text-left border-collapse text-[11px]">
+                                    <thead>
+                                      <tr className="bg-muted border-b border-border text-[10px] uppercase tracking-wider text-fg-subtle font-bold">
+                                        <th className="py-2 px-3">SKU</th>
+                                        <th className="py-2 px-3 text-right">Expected / Ordered</th>
+                                        <th className="py-2 px-3 text-right">Actual / Delivered</th>
+                                        <th className="py-2 px-3 text-right">Variance</th>
+                                        <th className="py-2 px-3">Modified By</th>
+                                        <th className="py-2 px-3">Reason</th>
+                                        <th className="py-2 px-3 text-right">Actions</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-border text-fg">
+                                      {grp.entries.map((st) => {
+                                        const sku = skus.find((s) => s.id === st.sku_id);
+                                        const comp = companies.find(
+                                          (c) => c.id === (st.company_id || sku?.company_id)
+                                        );
+                                        const actualQty = Number(st.quantity) || 0;
+                                        const expectedQty =
+                                          st.expected_quantity !== undefined &&
+                                          st.expected_quantity !== null
+                                            ? Number(st.expected_quantity)
+                                            : actualQty;
+                                        const varianceQty =
+                                          st.variance_quantity !== undefined &&
+                                          st.variance_quantity !== null
+                                            ? Number(st.variance_quantity)
+                                            : actualQty - expectedQty;
+                                        const modifiedBy =
+                                          st.dispatcher_name ||
+                                          grp.linkedOrder?.delivery_modified_by ||
+                                          'Depot Staff';
+                                        const reasonText =
+                                          st.dispute_reason ||
+                                          st.variance_reason ||
+                                          (varianceQty !== 0
+                                            ? st.notes || 'Quantity variance logged'
+                                            : 'Matched document');
+
+                                        return (
+                                          <tr
+                                            key={st.id}
+                                            className={
+                                              st.ack_status === 'DISPUTED'
+                                                ? 'bg-destructive-subtle/30'
+                                                : varianceQty !== 0
+                                                ? 'bg-amber-50/30 dark:bg-amber-950/10'
+                                                : ''
+                                            }
+                                          >
+                                            <td className="py-2 px-3">
+                                              <div className="font-semibold text-fg-emphasized">
+                                                {sku?.name || 'FMCG Product'}
+                                              </div>
+                                              <div className="text-[10px] text-fg-subtle font-mono">
+                                                {sku?.code || st.sku_id}
+                                                {comp?.name ? ` · ${comp.name}` : ''}
+                                              </div>
+                                            </td>
+                                            <td className="py-2 px-3 text-right font-mono tabular-nums text-fg-muted">
+                                              {expectedQty}
+                                            </td>
+                                            <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-fg-emphasized">
+                                              {actualQty}
+                                            </td>
+                                            <td className="py-2 px-3 text-right font-mono tabular-nums font-bold">
+                                              {varianceQty === 0 ? (
+                                                <span className="text-emerald-700 dark:text-emerald-300">
+                                                  0
+                                                </span>
+                                              ) : varianceQty > 0 ? (
+                                                <span className="text-sky-700 dark:text-sky-300">
+                                                  +{varianceQty}
+                                                </span>
+                                              ) : (
+                                                <span className="text-amber-700 dark:text-amber-300">
+                                                  {varianceQty}
+                                                </span>
+                                              )}
+                                            </td>
+                                            <td className="py-2 px-3 text-fg-muted">
+                                              {modifiedBy}
+                                            </td>
+                                            <td className="py-2 px-3 text-fg-muted max-w-[220px]">
+                                              <div className="truncate" title={reasonText}>
+                                                {reasonText}
+                                              </div>
+                                            </td>
+                                            <td className="py-2 px-3 text-right space-x-1 whitespace-nowrap">
+                                              {st.entry_type === 'DISPATCH_OUT' &&
+                                                st.ack_status === 'PENDING' && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      setSelectedEntryForAckModal(st);
+                                                      setReceiverNameInput(st.recipient_name || '');
+                                                    }}
+                                                    className={`${THEME_CLASSES.buttonPrimary} !px-2 !py-1 !text-[10px]`}
+                                                  >
+                                                    Capture Proof
+                                                  </button>
+                                                )}
+                                              {st.ack_status !== 'DISPUTED' && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setDisputingEntry(st);
+                                                    setDisputeReasonText('');
+                                                  }}
+                                                  className={`${THEME_CLASSES.buttonDestructiveSubtle} !px-2 !py-1 !text-[10px]`}
+                                                >
+                                                  Flag Dispute
+                                                </button>
+                                              )}
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       );
                     })
                   )}
@@ -2553,6 +2828,13 @@ export const InventoryTally: React.FC = () => {
       {/* ============================================================= */}
       {deliveryModalOrder && (() => {
         const orderLines = deliveryModalOrder.lines || [];
+        const modalDpId = resolveEffectiveOrderDpId(deliveryModalOrder);
+        const modalAvailableStockMap = getDepotAvailableStockMap(
+          modalDpId,
+          stockLedger,
+          orders,
+          [deliveryModalOrder.id]
+        );
         const totalExpected = orderLines.reduce(
           (s, l) => s + Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0),
           0
@@ -2560,10 +2842,28 @@ export const InventoryTally: React.FC = () => {
         const totalDelivered = orderLines.reduce((s, l) => {
           const exp = Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0);
           const val = modalLineDeliveredQty[l.id] !== undefined ? modalLineDeliveredQty[l.id] : exp;
-          return s + Math.min(exp, Math.max(0, Math.round(Number(val) || 0)));
+          return s + Math.max(0, Math.round(Number(val) || 0));
         }, 0);
-        const totalUndelivered = Math.max(0, totalExpected - totalDelivered);
-        const hasShortDelivery = totalUndelivered > 0;
+        const totalUndelivered = orderLines.reduce((s, l) => {
+          const exp = Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0);
+          const val = modalLineDeliveredQty[l.id] !== undefined ? modalLineDeliveredQty[l.id] : exp;
+          const del = Math.max(0, Math.round(Number(val) || 0));
+          return s + Math.max(0, exp - del);
+        }, 0);
+        const totalExcess = orderLines.reduce((s, l) => {
+          const exp = Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0);
+          const val = modalLineDeliveredQty[l.id] !== undefined ? modalLineDeliveredQty[l.id] : exp;
+          const del = Math.max(0, Math.round(Number(val) || 0));
+          return s + Math.max(0, del - exp);
+        }, 0);
+        const hasQuantityChange = totalUndelivered > 0 || totalExcess > 0;
+        const netDelta = totalDelivered - totalExpected;
+        const netDeltaLabel =
+          netDelta > 0
+            ? `+${netDelta}`
+            : netDelta < 0
+            ? `${netDelta}`
+            : `+${totalExcess} / -${totalUndelivered}`;
 
         return (
           <div className={THEME_CLASSES.modalBackdrop}>
@@ -2599,22 +2899,33 @@ export const InventoryTally: React.FC = () => {
                 onSubmit={(e) => {
                   e.preventDefault();
                   setModalDeliveryError(null);
-                  if (hasShortDelivery && !modalShortDeliveryReason.trim()) {
-                    setModalDeliveryError('Select a Short-Delivery Reason because Delivered Qty is less than Expected Qty.');
+                  if (hasQuantityChange && !modalShortDeliveryReason.trim()) {
+                    setModalDeliveryError(
+                      'Select a Delivery Modification Reason because Delivered Qty differs from Expected Qty.'
+                    );
                     return;
                   }
                   const lineDeliveries: Record<string, { deliveredQty: number; reason?: string }> = {};
-                  orderLines.forEach((l) => {
+                  for (const l of orderLines) {
                     const exp = Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0);
                     const del =
                       modalLineDeliveredQty[l.id] !== undefined
-                        ? Math.min(exp, Math.max(0, Math.round(Number(modalLineDeliveredQty[l.id]) || 0)))
+                        ? Math.max(0, Math.round(Number(modalLineDeliveredQty[l.id]) || 0))
                         : exp;
+                    if (del > exp) {
+                      const avail = modalAvailableStockMap[l.sku_id]?.availableForConfirmation ?? 0;
+                      if (del > avail) {
+                        setModalDeliveryError(
+                          `Insufficient depot stock for ${l.sku_name}: requested ${del} units (excess +${del - exp}), but only ${avail} units are available at this depot.`
+                        );
+                        return;
+                      }
+                    }
                     lineDeliveries[l.id] = {
                       deliveredQty: del,
-                      reason: del < exp ? modalShortDeliveryReason.trim() : undefined,
+                      reason: del !== exp ? modalShortDeliveryReason.trim() : undefined,
                     };
-                  });
+                  }
 
                   const res = markOrdersDelivered({
                     orderIds: [deliveryModalOrder.id],
@@ -2623,7 +2934,7 @@ export const InventoryTally: React.FC = () => {
                     deliveredByRole: currentUser?.role || activeRole,
                     proofRef: modalProofRef,
                     proofPhotoUrl: modalProofPhotoUrl || undefined,
-                    shortDeliveryReason: hasShortDelivery ? modalShortDeliveryReason.trim() : undefined,
+                    shortDeliveryReason: hasQuantityChange ? modalShortDeliveryReason.trim() : undefined,
                     notes: modalNotes,
                     cratesIssued: modalCratesIssued,
                     cratesReturned: modalCratesReturned,
@@ -2638,7 +2949,7 @@ export const InventoryTally: React.FC = () => {
                 }}
                 className="space-y-4 text-xs"
               >
-                {/* Line-by-line Expected vs Delivered vs Undelivered */}
+                {/* Line-by-line Expected vs Delivered vs Variance */}
                 <div className={THEME_CLASSES.tableWrapper}>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-xs">
@@ -2647,7 +2958,7 @@ export const InventoryTally: React.FC = () => {
                           <th className="py-2 px-3">SKU Product</th>
                           <th className="py-2 px-3 text-right">Expected Qty</th>
                           <th className="py-2 px-3 text-right w-32">Delivered Qty</th>
-                          <th className="py-2 px-3 text-right">Undelivered</th>
+                          <th className="py-2 px-3 text-right">Variance</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border text-fg">
@@ -2655,15 +2966,16 @@ export const InventoryTally: React.FC = () => {
                           const expected = Math.max(0, Number(line.verified_quantity ?? line.quantity) || 0);
                           const delivered =
                             modalLineDeliveredQty[line.id] !== undefined
-                              ? Math.min(expected, Math.max(0, Math.round(Number(modalLineDeliveredQty[line.id]) || 0)))
+                              ? Math.max(0, Math.round(Number(modalLineDeliveredQty[line.id]) || 0))
                               : expected;
-                          const undelivered = Math.max(0, expected - delivered);
+                          const diff = delivered - expected;
+                          const availAtDepot = modalAvailableStockMap[line.sku_id]?.availableForConfirmation ?? 0;
                           return (
                             <tr key={line.id} className={THEME_CLASSES.tableRow}>
                               <td className="py-2 px-3">
                                 <div className="font-semibold text-fg-emphasized">{line.sku_name}</div>
                                 <div className="text-[10px] font-mono text-fg-subtle">
-                                  {skus.find((s) => s.id === line.sku_id)?.code || line.sku_id}
+                                  {skus.find((s) => s.id === line.sku_id)?.code || line.sku_id} • Avail: {availAtDepot}
                                 </div>
                               </td>
                               <td className="py-2 px-3 text-right font-mono font-semibold text-fg-muted tabular-nums">
@@ -2673,10 +2985,10 @@ export const InventoryTally: React.FC = () => {
                                 <input
                                   type="number"
                                   min={0}
-                                  max={expected}
                                   value={delivered}
                                   onChange={(e) => {
-                                    const val = Math.min(expected, Math.max(0, Math.round(Number(e.target.value) || 0)));
+                                    const val = Math.max(0, Math.round(Number(e.target.value) || 0));
+                                    setModalDeliveryError(null);
                                     setModalLineDeliveredQty((prev) => ({
                                       ...prev,
                                       [line.id]: val,
@@ -2686,9 +2998,13 @@ export const InventoryTally: React.FC = () => {
                                 />
                               </td>
                               <td className="py-2 px-3 text-right font-mono font-bold tabular-nums">
-                                {undelivered > 0 ? (
+                                {diff < 0 ? (
                                   <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800 text-[10px]">
-                                    -{undelivered}
+                                    {diff}
+                                  </span>
+                                ) : diff > 0 ? (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200 dark:bg-sky-950/40 dark:text-sky-200 dark:border-sky-800 text-[10px]">
+                                    +{diff}
                                   </span>
                                 ) : (
                                   <span className="text-fg-subtle">0</span>
@@ -2702,17 +3018,17 @@ export const InventoryTally: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Mandatory Reason & Proof Photo when reduced */}
-                {hasShortDelivery && (
+                {/* Mandatory Reason & Proof Photo when reduced OR increased */}
+                {hasQuantityChange && (
                   <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 space-y-3">
                     <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
                       <AlertTriangle size={14} />
-                      Modified at Delivery (-{totalUndelivered} units) — Original order qty stays preserved &amp; Admin/Accountant will be notified.
+                      Modified at Delivery ({netDeltaLabel} units) — Original order qty stays preserved &amp; Admin/Sub-Admin/Accountant will be notified.
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="block text-amber-900 dark:text-amber-200 mb-1 font-semibold">
-                          Short-Delivery Reason *
+                          Delivery Modification Reason *
                         </label>
                         <select
                           value={modalShortDeliveryReason}
@@ -2725,6 +3041,9 @@ export const InventoryTally: React.FC = () => {
                           <option value="Customer Refused">Customer Refused</option>
                           <option value="Damaged in Transit">Damaged in Transit</option>
                           <option value="Short Loaded at Depot">Short Loaded at Depot</option>
+                          <option value="Additional Customer Demand">Additional Customer Demand</option>
+                          <option value="Bonus / Scheme Units">Bonus / Scheme Units</option>
+                          <option value="Truck Load Variance">Truck Load Variance</option>
                         </select>
                       </div>
                       <div>
@@ -2816,7 +3135,8 @@ export const InventoryTally: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border">
                   <div className="text-[11px] text-fg-muted font-mono tabular-nums">
                     Expected {totalExpected} → Delivered {totalDelivered}
-                    {hasShortDelivery ? ` (${totalUndelivered} stay in depot)` : ''}
+                    {totalUndelivered > 0 ? ` (${totalUndelivered} stay in depot)` : ''}
+                    {totalExcess > 0 ? ` (+${totalExcess} excess from depot)` : ''}
                   </div>
                   <div className="flex items-center gap-2">
                     <button

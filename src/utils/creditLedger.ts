@@ -142,6 +142,29 @@ export function normalizePaymentReference(ref?: string | null): string {
   return String(ref || '').trim().toUpperCase();
 }
 
+const PLACEHOLDER_PAYMENT_REFERENCES = new Set([
+  'cash',
+  'bycash',
+  'na',
+  'n/a',
+  'none',
+  'nil',
+  'null',
+  'self',
+  '-',
+  '0',
+]);
+
+export function isPlaceholderPaymentReference(ref?: string | null): boolean {
+  const normalized = normalizePaymentReference(ref).toLowerCase();
+  if (!normalized) return true;
+  const compact = normalized.replace(/\s+/g, '');
+  return (
+    PLACEHOLDER_PAYMENT_REFERENCES.has(normalized) ||
+    PLACEHOLDER_PAYMENT_REFERENCES.has(compact)
+  );
+}
+
 export function findDuplicatePaymentReference(params: {
   payments: Payment[];
   paymentMode: Payment['payment_mode'] | string;
@@ -152,7 +175,7 @@ export function findDuplicatePaymentReference(params: {
   const mode = String(params.paymentMode || '').trim().toUpperCase();
   if (mode === 'CASH') return undefined;
   const cleanRef = normalizePaymentReference(params.referenceNumber);
-  if (!cleanRef) return undefined;
+  if (!cleanRef || isPlaceholderPaymentReference(cleanRef)) return undefined;
 
   return (params.payments || []).find((p) => {
     if (params.excludePaymentId && p.id === params.excludePaymentId) return false;
@@ -162,7 +185,8 @@ export function findDuplicatePaymentReference(params: {
     const st = normalizePaymentStatusValue(p.status);
     if (st === 'REJECTED' || st === 'FLAGGED') return false;
     const existingRef = normalizePaymentReference(p.reference_number || p.utr_number);
-    return Boolean(existingRef && existingRef === cleanRef);
+    if (!existingRef || isPlaceholderPaymentReference(existingRef)) return false;
+    return existingRef === cleanRef;
   });
 }
 

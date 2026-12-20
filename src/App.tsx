@@ -30,6 +30,7 @@ export default function App() {
   const isOnboardingAllowed = isOnboardingAuthorized(currentUser);
 
   const [activeModule, setActiveModule] = useState<string>('home');
+  const [reportInitialTab, setReportInitialTab] = useState<string | undefined>(undefined);
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isFirebaseOpen, setIsFirebaseOpen] = useState(false);
@@ -230,6 +231,10 @@ export default function App() {
                   {activeModule === 'home' && (
                     <HomeView
                       onNavigate={setActiveModule}
+                      onOpenReportTab={(tabId) => {
+                        setReportInitialTab(tabId);
+                        setActiveModule('reports');
+                      }}
                       onOpenOnboarding={() => {
                         if (isOnboardingAllowed) setIsOnboardingOpen(true);
                       }}
@@ -246,7 +251,9 @@ export default function App() {
 
                   {activeModule === 'claims' && <ClaimsDashboard />}
 
-                  {activeModule === 'reports' && <ReportingLayer />}
+                  {activeModule === 'reports' && (
+                    <ReportingLayer initialTab={reportInitialTab} />
+                  )}
 
                   {activeModule === 'setup' && (
                     <SetupView

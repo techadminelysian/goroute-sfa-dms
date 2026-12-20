@@ -2115,6 +2115,19 @@ const recordDepotStockDispatchOutIfMissing = (
         memoryStore.dispatchPoints
       );
 
+    const expectedQtyNum =
+      line.expected_qty !== undefined && line.expected_qty !== null
+        ? Number(line.expected_qty)
+        : line.verified_quantity !== undefined && line.verified_quantity !== null
+        ? Number(line.verified_quantity)
+        : Number(line.quantity) || qty;
+    const computedVariance =
+      line.delivered_qty !== undefined && line.delivered_qty !== null
+        ? Math.round((qty - expectedQtyNum) * 100) / 100
+        : line.undelivered_qty !== undefined && line.undelivered_qty !== null
+        ? -Math.max(0, Number(line.undelivered_qty))
+        : 0;
+
     const entry: StockLedgerEntry = {
       id: deterministicId,
       tenant_id: order.tenant_id || memoryStore.activeTenantId,
@@ -2123,16 +2136,8 @@ const recordDepotStockDispatchOutIfMissing = (
       sku_id: line.sku_id,
       entry_type: 'DISPATCH_OUT',
       quantity: qty,
-      expected_quantity:
-        line.expected_qty !== undefined && line.expected_qty !== null
-          ? Number(line.expected_qty)
-          : line.verified_quantity !== undefined && line.verified_quantity !== null
-          ? Number(line.verified_quantity)
-          : Number(line.quantity) || qty,
-      variance_quantity:
-        line.undelivered_qty !== undefined && line.undelivered_qty !== null
-          ? -Math.max(0, Number(line.undelivered_qty))
-          : 0,
+      expected_quantity: expectedQtyNum,
+      variance_quantity: computedVariance,
       variance_reason: line.short_delivery_reason || undefined,
       reference_doc_type: params.refDocType,
       reference_doc_id: params.refDocId,
@@ -2150,8 +2155,10 @@ const recordDepotStockDispatchOutIfMissing = (
       performed_by_user_id: memoryStore.currentUserId || 'usr_billing_1',
       dispatcher_name: params.actorName || 'Depot Fulfillment',
       notes: `Auto-adjusted stock (${params.refDocType === 'ORDER' ? 'Billed' : 'Delivered'}) for #${order.order_number} (${params.refDocId})${
-        line.undelivered_qty && line.undelivered_qty > 0
-          ? ` · Short delivered ${line.undelivered_qty} units (${line.short_delivery_reason || 'Partial Delivery'})`
+        computedVariance < 0
+          ? ` · Short delivered ${Math.abs(computedVariance)} units (${line.short_delivery_reason || 'Partial Delivery'})`
+          : computedVariance > 0
+          ? ` · Excess delivered +${computedVariance} units (${line.short_delivery_reason || 'Excess Delivery'})`
           : ''
       }`,
       ack_status: 'PENDING',
@@ -4658,6 +4665,7 @@ export const useAppStore = () => {
         let totalExpectedUnits = 0;
         let totalDeliveredUnits = 0;
         let totalUndeliveredUnits = 0;
+        let totalExcessUnits = 0;
         const collectedReasons = new Set<string>();
 
         const nextLines: OrderLine[] = isSingleLineOverride
@@ -4667,18 +4675,24 @@ export const useAppStore = () => {
                 params.lineDeliveries?.[l.id] ?? params.lineDeliveries?.[l.sku_id];
               const deliveredQty =
                 override !== undefined
-                  ? Math.min(expectedQty, Math.max(0, Math.round(Number(override.deliveredQty) || 0)))
+                  ? Math.max(0, Math.round(Number(override.deliveredQty) || 0))
                   : expectedQty;
               const undeliveredQty = Math.max(0, expectedQty - deliveredQty);
+              const excessQty = Math.max(0, deliveredQty - expectedQty);
               const lineReason =
-                undeliveredQty > 0
-                  ? (override?.reason || shortReasonDefault || 'Short delivery').trim()
+                deliveredQty !== expectedQty
+                  ? (
+                      override?.reason ||
+                      shortReasonDefault ||
+                      (excessQty > 0 ? 'Excess delivery' : 'Short delivery')
+                    ).trim()
                   : null;
               if (lineReason) collectedReasons.add(lineReason);
 
               totalExpectedUnits += expectedQty;
               totalDeliveredUnits += deliveredQty;
               totalUndeliveredUnits += undeliveredQty;
+              totalExcessUnits += excessQty;
 
               // NEVER overwrite original `quantity` or `verified_quantity`
               return {
@@ -4693,9 +4707,19 @@ export const useAppStore = () => {
             })
           : o.lines;
 
-        const isModified = isSingleLineOverride && totalUndeliveredUnits > 0;
+        const isModified =
+          isSingleLineOverride && (totalUndeliveredUnits > 0 || totalExcessUnits > 0);
+        const netDeltaUnits = totalDeliveredUnits - totalExpectedUnits;
+        const netDeltaLabel =
+          netDeltaUnits > 0
+            ? `+${netDeltaUnits} units`
+            : netDeltaUnits < 0
+            ? `${netDeltaUnits} units`
+            : `+${totalExcessUnits} / -${totalUndeliveredUnits} units`;
         const combinedReason = isModified
-          ? Array.from(collectedReasons).join(', ') || shortReasonDefault || 'Partial Delivery'
+          ? Array.from(collectedReasons).join(', ') ||
+            shortReasonDefault ||
+            (totalExcessUnits > 0 && totalUndeliveredUnits === 0 ? 'Excess Delivery' : 'Partial Delivery')
           : null;
 
         const billSummary = isSingleLineOverride
@@ -4705,7 +4729,7 @@ export const useAppStore = () => {
         const noteSuffix = [
           `Delivered by ${actorDisplayWithCode} · ${formatISTDateTime(now)}`,
           proofRef ? `Challan: ${proofRef}` : '',
-          isModified ? `Modified at Delivery (-${totalUndeliveredUnits} units: ${combinedReason})` : '',
+          isModified ? `Modified at Delivery (${netDeltaLabel}: ${combinedReason})` : '',
           deliveryNotes || '',
         ]
           .filter(Boolean)
@@ -4743,14 +4767,24 @@ export const useAppStore = () => {
         };
 
         if (isModified) {
+          const varianceBreakdown = [
+            totalUndeliveredUnits > 0 ? `${totalUndeliveredUnits} undelivered` : '',
+            totalExcessUnits > 0 ? `+${totalExcessUnits} excess` : '',
+          ]
+            .filter(Boolean)
+            .join(', ');
+          const tenantScope = o.tenant_id || activeTenantId;
+          const billingDisplay = billSummary
+            ? ` Revised billed total: ₹${Math.round(billSummary.finalBillableAmount).toLocaleString('en-IN')}.`
+            : '';
           partialDeliveryNotifs.push({
             id: `notif_part_${o.id}_${Date.now()}`,
             timestamp: now,
             created_at: now,
-            tenant_id: o.tenant_id || activeTenantId,
-            title: `Modified at Delivery (-${totalUndeliveredUnits} units) · #${o.order_number}`,
-            message: `${o.retailer_name_raw || 'Outlet'}: Expected ${totalExpectedUnits} → Delivered ${totalDeliveredUnits} (${totalUndeliveredUnits} undelivered) by ${actorDisplayWithCode}. Reason: ${combinedReason}.`,
-            type: 'PARTIAL_DELIVERY_LOGGED',
+            tenant_id: tenantScope,
+            title: `Delivery Qty Adjusted (${netDeltaLabel}) · #${o.order_number}`,
+            message: `${o.retailer_name_raw || 'Outlet'}: Expected ${totalExpectedUnits} → Delivered ${totalDeliveredUnits} (${varianceBreakdown}) by ${actorDisplayWithCode}. Reason: ${combinedReason}.${billingDisplay}`,
+            type: 'DELIVERY_QTY_ADJUSTED',
             target_roles: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'],
             related_entity_id: o.order_number,
             related_entity_type: 'ORDER',
@@ -4759,6 +4793,27 @@ export const useAppStore = () => {
             retailer_name: o.retailer_name_raw,
             is_read: false,
           });
+          const concernedPartyUserId =
+            o.retailer_id || o.commission_agent_id || o.created_by_user_id || '';
+          if (concernedPartyUserId) {
+            partialDeliveryNotifs.push({
+              id: `notif_part_party_${o.id}_${Date.now()}`,
+              timestamp: now,
+              created_at: now,
+              tenant_id: tenantScope,
+              title: `Delivery Quantity Adjusted (${netDeltaLabel}) · #${o.order_number}`,
+              message: `Your order #${o.order_number} was adjusted at delivery: Expected ${totalExpectedUnits} → Delivered ${totalDeliveredUnits} (${varianceBreakdown}). Reason: ${combinedReason}. Updated by ${actorDisplayWithCode}.${billingDisplay}`,
+              type: 'DELIVERY_QTY_ADJUSTED',
+              target_roles: ['DISTRIBUTOR', 'COMMISSION_AGENT', 'SALES_EXECUTIVE'],
+              target_user_id: concernedPartyUserId,
+              related_entity_id: o.order_number,
+              related_entity_type: 'ORDER',
+              order_id: o.id,
+              order_number: o.order_number,
+              retailer_name: o.retailer_name_raw,
+              is_read: false,
+            });
+          }
         }
 
         updatedOrders.push(next);
@@ -5378,6 +5433,11 @@ export const useAppStore = () => {
 
       const now = new Date().toISOString();
       let computedTotalReceived = 0;
+      let inwardVarianceUnits = 0;
+      let inwardVarianceSkuCount = 0;
+      const inwardVarianceReasons = new Set<string>();
+      const effectiveChallanRef =
+        challanRef || `CH-${targetPO.company_code}-${Date.now().toString().slice(-4)}`;
 
       // Create inward stock ledger entries for each SKU in PO
       targetPO.items.forEach((item) => {
@@ -5392,6 +5452,11 @@ export const useAppStore = () => {
         const variance = itemActual - itemExpected;
         const lineReason = skuVarianceReasonMap?.[item.sku_id] || varianceReason;
         computedTotalReceived += itemActual;
+        if (variance !== 0) {
+          inwardVarianceUnits += variance;
+          inwardVarianceSkuCount += 1;
+          if (lineReason) inwardVarianceReasons.add(lineReason);
+        }
 
         const inwardEntry: StockLedgerEntry = {
           id: `stk_inward_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -5405,7 +5470,8 @@ export const useAppStore = () => {
           variance_quantity: variance,
           variance_reason: variance !== 0 ? (lineReason || 'Dock variance recorded') : undefined,
           reference_doc_type: 'INWARD_CHALLAN',
-          reference_doc_id: challanRef || `CH-${targetPO.company_code}-${Date.now().toString().slice(-4)}`,
+          reference_doc_id: effectiveChallanRef,
+          po_id: targetPO.id,
           vehicle_number: vehicleNo || 'Factory Transit Truck',
           timestamp: now,
           performed_by_user_id: memoryStore.currentUserId || 'usr_dispatcher_1',
@@ -5433,7 +5499,7 @@ export const useAppStore = () => {
         depot_id: dpId || targetPO.depot_id,
         inwarded_at: now,
         vehicle_no: vehicleNo || targetPO.vehicle_no,
-        transporter_lr_no: challanRef || targetPO.transporter_lr_no,
+        transporter_lr_no: effectiveChallanRef || targetPO.transporter_lr_no,
         challan_photo_url: challanPhotoUrl || targetPO.challan_photo_url || null,
       };
       memoryStore.purchaseOrders = (memoryStore.purchaseOrders || []).map((po) => {
@@ -5444,7 +5510,7 @@ export const useAppStore = () => {
             depot_id: dpId || po.depot_id,
             inwarded_at: now,
             vehicle_no: vehicleNo || po.vehicle_no,
-            transporter_lr_no: challanRef || po.transporter_lr_no,
+            transporter_lr_no: effectiveChallanRef || po.transporter_lr_no,
             challan_photo_url: challanPhotoUrl || po.challan_photo_url || null,
           };
           return inwardedPo;
@@ -5453,23 +5519,45 @@ export const useAppStore = () => {
       });
       upsertInwardReceiptFromPO(inwardedPo, computedTotalReceived);
 
-      // Create notification
-      const inwardNotif: WorkflowNotification = {
-        id: `notif_inward_${Date.now()}`,
-        timestamp: now,
-        created_at: now,
-        tenant_id: targetPO.tenant_id,
-        title: `Stock Inward Completed (${targetPO.company_name})`,
-        message: `PO #${targetPO.po_number} stock received (${computedTotalReceived} / ${targetPO.total_quantity} units) & inwarded into depot inventory by ${dispatcherName || currentUser?.name || 'Depot Staff'}.`,
-        type: 'INWARD_COMPLETED',
-        target_roles: ['DISPATCHER', 'ORDER_PUNCHER', 'BILLING', 'ADMIN'],
-        related_entity_id: targetPO.po_number,
-        related_entity_type: 'PURCHASE_ORDER',
-        company_name: targetPO.company_name,
-        is_read: false
-      };
-      memoryStore.workflowNotifications = [inwardNotif, ...(memoryStore.workflowNotifications || [])];
-      saveWorkflowNotificationsToFirestore([inwardNotif]);
+      // Create notifications
+      const inwardNotifs: WorkflowNotification[] = [
+        {
+          id: `notif_inward_${Date.now()}`,
+          timestamp: now,
+          created_at: now,
+          tenant_id: targetPO.tenant_id,
+          title: `Stock Inward Completed (${targetPO.company_name})`,
+          message: `PO #${targetPO.po_number} stock received (${computedTotalReceived} / ${targetPO.total_quantity} units) & inwarded into depot inventory by ${dispatcherName || currentUser?.name || 'Depot Staff'}.`,
+          type: 'INWARD_COMPLETED',
+          target_roles: ['DISPATCHER', 'ORDER_PUNCHER', 'BILLING', 'ADMIN'],
+          related_entity_id: targetPO.po_number,
+          related_entity_type: 'PURCHASE_ORDER',
+          company_name: targetPO.company_name,
+          is_read: false,
+        },
+      ];
+      if (inwardVarianceSkuCount > 0) {
+        const varLabel =
+          inwardVarianceUnits > 0 ? `+${inwardVarianceUnits}` : `${inwardVarianceUnits}`;
+        const combinedReason =
+          Array.from(inwardVarianceReasons).join(', ') || varianceReason || 'Dock variance recorded';
+        inwardNotifs.push({
+          id: `notif_inward_var_${targetPO.id}_${Date.now()}`,
+          timestamp: now,
+          created_at: now,
+          tenant_id: targetPO.tenant_id,
+          title: `PO Inward Variance (${varLabel} units) · #${targetPO.po_number}`,
+          message: `${targetPO.company_name} PO #${targetPO.po_number}: ${inwardVarianceSkuCount} SKU(s) adjusted (${computedTotalReceived} received vs ${targetPO.total_quantity} expected). Reason: ${combinedReason}.`,
+          type: 'INWARD_VARIANCE_LOGGED',
+          target_roles: ['ADMIN', 'SUB_ADMIN'],
+          related_entity_id: targetPO.po_number,
+          related_entity_type: 'PURCHASE_ORDER',
+          company_name: targetPO.company_name,
+          is_read: false,
+        });
+      }
+      memoryStore.workflowNotifications = [...inwardNotifs, ...(memoryStore.workflowNotifications || [])];
+      saveWorkflowNotificationsToFirestore(inwardNotifs);
 
       persist();
     },
@@ -5720,6 +5808,81 @@ export const useAppStore = () => {
 
       if (isFirebaseConfigured() && updatedEntry) {
         saveRecordToFirestore(COLLECTIONS.STOCK_LEDGER, entryId, updatedEntry);
+      }
+    },
+
+    acknowledgeVarianceAudit: (params: {
+      kind: 'PO_INWARD' | 'DELIVERY_ADJUSTMENT';
+      refId: string;
+      entryIds?: string[];
+      orderId?: string;
+    }) => {
+      const now = new Date().toISOString();
+      const actor =
+        (memoryStore.users || []).find(
+          (u) => u.id === memoryStore.currentUserId || u.firestore_doc_id === memoryStore.currentUserId
+        );
+      const actorLabel = actor?.name
+        ? `${actor.name}${actor.user_code ? ` (${actor.user_code})` : ''}`
+        : memoryStore.activeRole;
+
+      const entryIdSet = new Set(params.entryIds || []);
+      const touchedLedger: StockLedgerEntry[] = [];
+      if (entryIdSet.size > 0) {
+        memoryStore.stockLedger = (memoryStore.stockLedger || []).map((st) => {
+          if (!entryIdSet.has(st.id)) return st;
+          const nextSt: StockLedgerEntry = {
+            ...st,
+            variance_reviewed_by: actorLabel,
+            variance_reviewed_at: now,
+          };
+          touchedLedger.push(nextSt);
+          return nextSt;
+        });
+      }
+
+      let touchedOrder: Order | undefined;
+      if (params.orderId) {
+        memoryStore.orders = (memoryStore.orders || []).map((o) => {
+          if (o.id !== params.orderId) return o;
+          touchedOrder = {
+            ...o,
+            variance_reviewed_by: actorLabel,
+            variance_reviewed_at: now,
+          };
+          return touchedOrder;
+        });
+      }
+
+      const updatedNotifs: WorkflowNotification[] = [];
+      memoryStore.workflowNotifications = (memoryStore.workflowNotifications || []).map((n) => {
+        const isVarianceType =
+          n.type === 'INWARD_VARIANCE_LOGGED' ||
+          n.type === 'DELIVERY_QTY_ADJUSTED' ||
+          n.type === 'PARTIAL_DELIVERY_LOGGED';
+        const matchesRef =
+          n.related_entity_id === params.refId ||
+          n.order_number === params.refId ||
+          (params.orderId && n.order_id === params.orderId);
+        if (isVarianceType && matchesRef && !n.is_read) {
+          const nextN = { ...n, is_read: true };
+          updatedNotifs.push(nextN);
+          return nextN;
+        }
+        return n;
+      });
+
+      persist();
+      if (isFirebaseConfigured()) {
+        touchedLedger.forEach((st) =>
+          saveRecordToFirestore(COLLECTIONS.STOCK_LEDGER, st.id, st)
+        );
+        if (touchedOrder) {
+          saveRecordToFirestore(COLLECTIONS.ORDERS, touchedOrder.id, touchedOrder);
+        }
+        if (updatedNotifs.length > 0) {
+          saveWorkflowNotificationsToFirestore(updatedNotifs);
+        }
       }
     },
 
@@ -5982,6 +6145,7 @@ export const useAppStore = () => {
       invoice: Invoice,
       actorOpts?: { role?: UserRole; userId?: string; userName?: string }
     ): { success: boolean; pendingApproval?: boolean; requestId?: string; error?: string } => {
+      try {
       const targetOrder = memoryStore.orders.find((o) => o.id === invoice.order_id);
       const invoiceableStatuses: Order['status'][] = ['DELIVERED'];
       if (targetOrder && !invoiceableStatuses.includes(targetOrder.status)) {
@@ -6010,12 +6174,15 @@ export const useAppStore = () => {
         ? computeIssuedQtyBillingSummary(targetOrder, memoryStore.skus || [])
         : null;
 
-      const baseGross = lockedBilling
+      const safeInvoiceTotal = Number(invoice.total_amount) || 0;
+      const safeInvoiceGross = Number(invoice.gross_amount);
+      const hasValidGross = invoice.gross_amount !== undefined && invoice.gross_amount !== null && !Number.isNaN(safeInvoiceGross);
+      const baseGross = lockedBilling && lockedBilling.finalBillableAmount > 0
         ? lockedBilling.finalBillableAmount
         : cnDiscountAmt > 0
-          ? invoice.gross_amount ?? Math.max(invoice.total_amount + cnDiscountAmt, invoice.total_amount)
-          : invoice.gross_amount ?? invoice.total_amount;
-      const proposedNet = Math.max(0, baseGross - cnDiscountAmt);
+          ? hasValidGross ? safeInvoiceGross : Math.max(safeInvoiceTotal + cnDiscountAmt, safeInvoiceTotal)
+          : hasValidGross ? safeInvoiceGross : safeInvoiceTotal;
+      const proposedNet = Math.max(0, Math.round((baseGross - cnDiscountAmt) * 100) / 100);
       const cnNumber =
         cnDiscountAmt > 0
           ? invoice.credit_note_number?.trim() || `CN-${Date.now().toString().slice(-6)}`
@@ -6157,21 +6324,21 @@ export const useAppStore = () => {
       if (cnDiscountAmt > 0 && requestId) {
         const cnRequest: CreditNoteRequest = {
           id: requestId,
-          tenant_id: normalizedInvoice.tenant_id,
+          tenant_id: normalizedInvoice.tenant_id || memoryStore.activeTenantId,
           source_type: 'INVOICE_TIME_DISCOUNT',
           invoice_id: normalizedInvoice.id,
           invoice_number: normalizedInvoice.invoice_number,
           order_id: normalizedInvoice.order_id || null,
           order_number: updatedOrder?.order_number || null,
           party_id: normalizedInvoice.retailer_id || '',
-          party_name: normalizedInvoice.retailer_name,
+          party_name: normalizedInvoice.retailer_name || targetOrder?.retailer_name_raw || 'Customer Account',
           gross_amount: baseGross,
           discount_type: normalizedInvoice.discount_type && normalizedInvoice.discount_type !== 'NONE' ? normalizedInvoice.discount_type : 'FLAT',
           discount_value: Number(normalizedInvoice.discount_value) || cnDiscountAmt,
           discount_amount: cnDiscountAmt,
           requested_discount_amount: cnDiscountAmt,
           proposed_net_amount: proposedNet,
-          credit_note_number: cnNumber!,
+          credit_note_number: cnNumber || `CN-${Date.now().toString().slice(-6)}`,
           reason: cnReason || 'Invoice Credit Note Discount',
           status: isPendingApproval ? 'PENDING_ADMIN_APPROVAL' : 'APPROVED',
           requested_by_user_id: actorUserId,
@@ -6193,27 +6360,35 @@ export const useAppStore = () => {
         if (isFirebaseConfigured()) {
           saveRecordToFirestore(COLLECTIONS.CREDIT_NOTE_REQUESTS, cnRequest.id, cnRequest);
         }
-        syncCreditNoteRequestToServer(cnRequest, normalizedInvoice);
+        try {
+          syncCreditNoteRequestToServer(cnRequest, normalizedInvoice);
+        } catch (syncErr) {
+          console.warn('[DB SYNC] Background syncCreditNoteRequestToServer error:', syncErr);
+        }
 
         if (isPendingApproval) {
           const notif: WorkflowNotification = {
             id: `notif_cn_pending_${requestId}`,
             timestamp: now,
             created_at: now,
-            tenant_id: normalizedInvoice.tenant_id,
+            tenant_id: normalizedInvoice.tenant_id || memoryStore.activeTenantId,
             title: `Discount Approval Needed — ${normalizedInvoice.invoice_number}`,
-            message: `${actorName} (${actingRole}) requested Credit Note #${cnNumber} of ₹${cnDiscountAmt.toLocaleString('en-IN')} on Invoice #${normalizedInvoice.invoice_number} (${normalizedInvoice.retailer_name}). Invoice is locked pending Admin / Sub-Admin approval.`,
+            message: `${actorName} (${actingRole}) requested Credit Note #${cnRequest.credit_note_number} of ₹${cnDiscountAmt.toLocaleString('en-IN')} on Invoice #${normalizedInvoice.invoice_number} (${cnRequest.party_name}). Invoice is locked pending Admin / Sub-Admin approval.`,
             type: 'CREDIT_NOTE_PENDING_APPROVAL',
             target_roles: ['ADMIN', 'SUB_ADMIN'],
             related_entity_id: requestId,
             related_entity_type: 'CREDIT_NOTE_REQUEST',
             order_id: normalizedInvoice.order_id || undefined,
             order_number: updatedOrder?.order_number || undefined,
-            retailer_name: normalizedInvoice.retailer_name,
+            retailer_name: cnRequest.party_name,
             is_read: false,
           };
           memoryStore.workflowNotifications = [notif, ...(memoryStore.workflowNotifications || [])];
-          saveWorkflowNotificationsToFirestore([notif]);
+          try {
+            saveWorkflowNotificationsToFirestore([notif]);
+          } catch (notifErr) {
+            console.warn('[DB SYNC] Failed to save CN approval notification:', notifErr);
+          }
         }
       }
 
@@ -6342,6 +6517,11 @@ export const useAppStore = () => {
       }
 
       return { success: true, pendingApproval: isPendingApproval, requestId };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unexpected error while posting invoice.';
+        console.error('[INVOICING ERROR] addInvoice failed:', err);
+        return { success: false, error: msg };
+      }
     },
 
     // Claim Updates
@@ -6818,9 +6998,20 @@ export const useAppStore = () => {
               flag_reason: action === 'FLAG' ? flagReason : undefined,
             }),
           });
-          if (resp.status === 403) {
+          if (!resp.ok) {
             const errJson = await resp.json().catch(() => ({}));
-            return { success: false, error: errJson?.error || 'Server RBAC denied remittance verification.' };
+            // Revert optimistic local status change if the backend rejected verification
+            memoryStore.payments = memoryStore.payments.map((p) =>
+              p.id === paymentId ? target : p
+            );
+            persist();
+            if (isFirebaseConfigured()) {
+              saveRecordToFirestore(COLLECTIONS.PAYMENTS, paymentId, target);
+            }
+            return {
+              success: false,
+              error: errJson?.error || `Server rejected remittance verification (HTTP ${resp.status}).`,
+            };
           }
         } catch (err) {
           console.warn('[DB SYNC] Background /api/remittances verify call failed (local & Firestore saved):', err);
@@ -7073,18 +7264,20 @@ export const useAppStore = () => {
         return { success: false, error: 'This payment is already verified and locked.' };
       }
 
-      const duplicateRef = findDuplicatePaymentReference({
-        payments: memoryStore.payments || [],
-        paymentMode: target.payment_mode,
-        referenceNumber: target.reference_number || target.utr_number,
-        excludePaymentId: target.id,
-        tenantId: target.tenant_id,
-      });
-      if (duplicateRef) {
-        return {
-          success: false,
-          error: `Duplicate Reference / UTR "${target.reference_number || target.utr_number}" already exists on Payment #${duplicateRef.payment_number}. Flag or resolve the duplicate first.`,
-        };
+      if (target.payment_purpose !== 'SALES_REP_REMITTANCE') {
+        const duplicateRef = findDuplicatePaymentReference({
+          payments: memoryStore.payments || [],
+          paymentMode: target.payment_mode,
+          referenceNumber: target.reference_number || target.utr_number,
+          excludePaymentId: target.id,
+          tenantId: target.tenant_id,
+        });
+        if (duplicateRef) {
+          return {
+            success: false,
+            error: `Duplicate Reference / UTR "${target.reference_number || target.utr_number}" already exists on Payment #${duplicateRef.payment_number}. Flag or resolve the duplicate first.`,
+          };
+        }
       }
 
       const submittedAmount = Math.max(
@@ -7180,56 +7373,8 @@ export const useAppStore = () => {
           verification_audit_log: nextAuditTrail,
         };
 
-        memoryStore.payments = memoryStore.payments.map((p) =>
-          p.id === target.id ? pendingApprovalPmt : p
-        );
-
-        const adminAlert: WorkflowNotification = {
-          id: `notif_pay_short_${target.id}_${Date.now()}`,
-          timestamp: now,
-          created_at: now,
-          tenant_id: target.tenant_id,
-          title: `Short-Receipt Verification Approval Needed — #${target.payment_number}`,
-          message: `${actorName} (${memoryStore.activeRole}) flagged short receipt for ${resolvedPartyName || 'Customer'}: Submitted ₹${submittedAmount.toLocaleString('en-IN')}, Actual Received ₹${evaluation.verifiedAmount.toLocaleString('en-IN')} (${evaluation.variance.toLocaleString('en-IN')}). Reason: ${cleanReason}. Ledger uncredited pending Admin / Sub-Admin approval.`,
-          type: 'PAYMENT_SHORT_RECEIPT_PENDING',
-          target_roles: ['ADMIN', 'SUB_ADMIN'],
-          related_entity_id: target.id,
-          related_entity_type: 'PAYMENT',
-          retailer_name: resolvedPartyName,
-          is_read: false,
-        };
-
-        const notifsToSave: WorkflowNotification[] = [adminAlert];
-        if (submitterUserId) {
-          notifsToSave.push({
-            id: `notif_pay_sub_${target.id}_${Date.now()}`,
-            timestamp: now,
-            created_at: now,
-            tenant_id: target.tenant_id,
-            title: `Payment Under Admin Review — #${target.payment_number}`,
-            message: `Your submitted payment #${target.payment_number} (Submitted ₹${submittedAmount.toLocaleString('en-IN')}) is under Admin review at ₹${evaluation.verifiedAmount.toLocaleString('en-IN')} (${cleanReason}).`,
-            type: 'PAYMENT_SHORT_RECEIPT_PENDING',
-            target_roles: ['DISTRIBUTOR', 'COMMISSION_AGENT', 'SALES_EXECUTIVE', 'ADMIN'],
-            target_user_id: submitterUserId,
-            related_entity_id: target.id,
-            related_entity_type: 'PAYMENT',
-            retailer_name: resolvedPartyName,
-            is_read: false,
-          });
-        }
-
-        memoryStore.workflowNotifications = [
-          ...notifsToSave,
-          ...(memoryStore.workflowNotifications || []),
-        ];
-
-        persist();
-
-        if (isFirebaseConfigured()) {
-          saveRecordToFirestore(COLLECTIONS.PAYMENTS, pendingApprovalPmt.id, pendingApprovalPmt);
-          saveRecordToFirestore(COLLECTIONS.PAYMENT_AUDIT_LOGS, auditEntry.id, auditEntry);
-          saveWorkflowNotificationsToFirestore(notifsToSave);
-        }
+        let serverHandledPending = false;
+        let resolvedPendingPmt: Payment = pendingApprovalPmt;
 
         if (memoryStore.authToken && typeof window !== 'undefined') {
           try {
@@ -7246,14 +7391,75 @@ export const useAppStore = () => {
                 allocations: requestedAllocations,
               }),
             });
-            if (resp.status === 403) {
+            if (!resp.ok) {
               const errJson = await resp.json().catch(() => ({}));
-              return { success: false, error: errJson?.error || 'Server RBAC rejected payment verification.' };
+              return {
+                success: false,
+                error: errJson?.error || `Server rejected payment verification (HTTP ${resp.status}).`,
+              };
             }
+            const respJson = await resp.json().catch(() => ({}));
+            if (respJson?.payment) {
+              resolvedPendingPmt = respJson.payment as Payment;
+            }
+            serverHandledPending = true;
           } catch (err) {
-            console.warn('[DB SYNC] Background /api/payments verify call failed (local & Firestore saved):', err);
+            console.warn('[DB SYNC] /api/payments verify unreachable — using offline local & Firestore fallback:', err);
           }
         }
+
+        memoryStore.payments = memoryStore.payments.map((p) =>
+          p.id === target.id ? resolvedPendingPmt : p
+        );
+
+        if (!serverHandledPending) {
+          const adminAlert: WorkflowNotification = {
+            id: `notif_pay_short_${target.id}_${Date.now()}`,
+            timestamp: now,
+            created_at: now,
+            tenant_id: target.tenant_id,
+            title: `Short-Receipt Verification Approval Needed — #${target.payment_number}`,
+            message: `${actorName} (${memoryStore.activeRole}) flagged short receipt for ${resolvedPartyName || 'Customer'}: Submitted ₹${submittedAmount.toLocaleString('en-IN')}, Actual Received ₹${evaluation.verifiedAmount.toLocaleString('en-IN')} (${evaluation.variance.toLocaleString('en-IN')}). Reason: ${cleanReason}. Ledger uncredited pending Admin / Sub-Admin approval.`,
+            type: 'PAYMENT_SHORT_RECEIPT_PENDING',
+            target_roles: ['ADMIN', 'SUB_ADMIN'],
+            related_entity_id: target.id,
+            related_entity_type: 'PAYMENT',
+            retailer_name: resolvedPartyName,
+            is_read: false,
+          };
+
+          const notifsToSave: WorkflowNotification[] = [adminAlert];
+          if (submitterUserId) {
+            notifsToSave.push({
+              id: `notif_pay_sub_${target.id}_${Date.now()}`,
+              timestamp: now,
+              created_at: now,
+              tenant_id: target.tenant_id,
+              title: `Payment Under Admin Review — #${target.payment_number}`,
+              message: `Your submitted payment #${target.payment_number} (Submitted ₹${submittedAmount.toLocaleString('en-IN')}) is under Admin review at ₹${evaluation.verifiedAmount.toLocaleString('en-IN')} (${cleanReason}).`,
+              type: 'PAYMENT_SHORT_RECEIPT_PENDING',
+              target_roles: ['DISTRIBUTOR', 'COMMISSION_AGENT', 'SALES_EXECUTIVE', 'ADMIN'],
+              target_user_id: submitterUserId,
+              related_entity_id: target.id,
+              related_entity_type: 'PAYMENT',
+              retailer_name: resolvedPartyName,
+              is_read: false,
+            });
+          }
+
+          memoryStore.workflowNotifications = [
+            ...notifsToSave,
+            ...(memoryStore.workflowNotifications || []),
+          ];
+
+          if (isFirebaseConfigured()) {
+            saveRecordToFirestore(COLLECTIONS.PAYMENTS, resolvedPendingPmt.id, resolvedPendingPmt);
+            saveRecordToFirestore(COLLECTIONS.PAYMENT_AUDIT_LOGS, auditEntry.id, auditEntry);
+            saveWorkflowNotificationsToFirestore(notifsToSave);
+          }
+        }
+
+        persist();
 
         return {
           success: true,
@@ -7281,44 +7487,120 @@ export const useAppStore = () => {
         verification_audit_log: nextAuditTrail,
       };
 
-      if (verifiedPaymentRecord.payment_purpose === 'SALES_REP_REMITTANCE') {
-        memoryStore.payments = memoryStore.payments.map((p) =>
-          p.id === target.id ? verifiedPaymentRecord : p
-        );
-        syncSalesRepRemittanceCreditIfMissing(verifiedPaymentRecord, {
-          actorUserId,
-          actorName,
-        });
-      } else {
-        const appliedAllocs = applyVerifiedPaymentToInvoices(
-          verifiedPaymentRecord,
-          requestedAllocations
-        );
-        if (appliedAllocs.length > 0) {
-          verifiedPaymentRecord = { ...verifiedPaymentRecord, allocations: appliedAllocs };
+      // Server-first when online with auth token: prevent write-before-fetch self-collision
+      // (verifyB2BPaymentInDb re-reads Firestore and rejects status === 'VERIFIED').
+      let serverHandledVerify = false;
+      let serverLedgerEntry: PartyLedgerEntry | undefined;
+
+      if (memoryStore.authToken && typeof window !== 'undefined') {
+        try {
+          const resp = await fetch(`/api/payments/${encodeURIComponent(target.id)}/verify`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${memoryStore.authToken}`,
+            },
+            body: JSON.stringify({
+              verified_amount: evaluation.verifiedAmount,
+              mismatch_reason: evaluation.hasMismatch ? cleanReason : null,
+              verification_note: cleanNote || null,
+              allocations: requestedAllocations,
+            }),
+          });
+          if (!resp.ok) {
+            const errJson = await resp.json().catch(() => ({}));
+            return {
+              success: false,
+              error: errJson?.error || `Server rejected payment verification (HTTP ${resp.status}).`,
+            };
+          }
+          const respJson = await resp.json().catch(() => ({}));
+          if (respJson?.payment) {
+            verifiedPaymentRecord = respJson.payment as Payment;
+          }
+          if (respJson?.ledgerEntry) {
+            serverLedgerEntry = respJson.ledgerEntry as PartyLedgerEntry;
+          }
+          serverHandledVerify = true;
+        } catch (err) {
+          console.warn('[DB SYNC] /api/payments verify unreachable — using offline local & Firestore fallback:', err);
         }
+      }
+
+      if (serverHandledVerify) {
         memoryStore.payments = memoryStore.payments.map((p) =>
           p.id === target.id ? verifiedPaymentRecord : p
         );
 
-        syncPartyCreditAndWriteLedger({
-          tenantId: verifiedPaymentRecord.tenant_id,
-          partyId: verifiedPaymentRecord.retailer_id,
-          partyName: resolvedPartyName,
-          entryType: 'PAYMENT_CREDIT',
-          ledgerId: `pl_pay_${verifiedPaymentRecord.id}`,
-          payment: verifiedPaymentRecord,
-          debitAmount: 0,
-          creditAmount: evaluation.verifiedAmount,
-          notes: formatCleanPaymentDescription({
-            paymentMode: verifiedPaymentRecord.payment_mode,
-            referenceNumber: verifiedPaymentRecord.reference_number,
-            submittedAmount,
-            verifiedAmount: evaluation.verifiedAmount,
-          }),
-          actorUserId,
-          actorName,
-        });
+        if (verifiedPaymentRecord.payment_purpose === 'SALES_REP_REMITTANCE') {
+          syncSalesRepRemittanceCreditIfMissing(verifiedPaymentRecord, {
+            actorUserId,
+            actorName,
+          });
+        } else if (serverLedgerEntry) {
+          // Idempotent canonical upsert by server ledger ID (pl_pay_${payment.id})
+          const canonicalId = serverLedgerEntry.id || `pl_pay_${verifiedPaymentRecord.id}`;
+          const upperPayNum = verifiedPaymentRecord.payment_number
+            ? String(verifiedPaymentRecord.payment_number).trim().toUpperCase()
+            : '';
+          memoryStore.partyLedger = [
+            serverLedgerEntry,
+            ...(memoryStore.partyLedger || []).filter((e) => {
+              if (e.id === canonicalId) return false;
+              const t = String(e.entry_type || '').toUpperCase();
+              if (t !== 'PAYMENT_CREDIT' && t !== 'CREDIT') return true;
+              if (e.payment_id === verifiedPaymentRecord.id) return false;
+              const ePayNum = String(e.payment_number || '').trim().toUpperCase();
+              return !(upperPayNum && ePayNum && ePayNum === upperPayNum);
+            }),
+          ];
+        }
+      } else {
+        // Explicit offline / no-token fallback when API server is unreachable
+        if (verifiedPaymentRecord.payment_purpose === 'SALES_REP_REMITTANCE') {
+          memoryStore.payments = memoryStore.payments.map((p) =>
+            p.id === target.id ? verifiedPaymentRecord : p
+          );
+          syncSalesRepRemittanceCreditIfMissing(verifiedPaymentRecord, {
+            actorUserId,
+            actorName,
+          });
+        } else {
+          const appliedAllocs = applyVerifiedPaymentToInvoices(
+            verifiedPaymentRecord,
+            requestedAllocations
+          );
+          if (appliedAllocs.length > 0) {
+            verifiedPaymentRecord = { ...verifiedPaymentRecord, allocations: appliedAllocs };
+          }
+          memoryStore.payments = memoryStore.payments.map((p) =>
+            p.id === target.id ? verifiedPaymentRecord : p
+          );
+
+          syncPartyCreditAndWriteLedger({
+            tenantId: verifiedPaymentRecord.tenant_id,
+            partyId: verifiedPaymentRecord.retailer_id,
+            partyName: resolvedPartyName,
+            entryType: 'PAYMENT_CREDIT',
+            ledgerId: `pl_pay_${verifiedPaymentRecord.id}`,
+            payment: verifiedPaymentRecord,
+            debitAmount: 0,
+            creditAmount: evaluation.verifiedAmount,
+            notes: formatCleanPaymentDescription({
+              paymentMode: verifiedPaymentRecord.payment_mode,
+              referenceNumber: verifiedPaymentRecord.reference_number,
+              submittedAmount,
+              verifiedAmount: evaluation.verifiedAmount,
+            }),
+            actorUserId,
+            actorName,
+          });
+        }
+
+        if (isFirebaseConfigured()) {
+          saveRecordToFirestore(COLLECTIONS.PAYMENTS, verifiedPaymentRecord.id, verifiedPaymentRecord);
+          saveRecordToFirestore(COLLECTIONS.PAYMENT_AUDIT_LOGS, auditEntry.id, auditEntry);
+        }
       }
 
       const verifyNotifs: WorkflowNotification[] = [];
@@ -7349,39 +7631,12 @@ export const useAppStore = () => {
           ...verifyNotifs,
           ...(memoryStore.workflowNotifications || []),
         ];
+        if (isFirebaseConfigured()) {
+          saveWorkflowNotificationsToFirestore(verifyNotifs);
+        }
       }
 
       persist();
-
-      if (isFirebaseConfigured()) {
-        saveRecordToFirestore(COLLECTIONS.PAYMENTS, verifiedPaymentRecord.id, verifiedPaymentRecord);
-        saveRecordToFirestore(COLLECTIONS.PAYMENT_AUDIT_LOGS, auditEntry.id, auditEntry);
-        if (verifyNotifs.length > 0) saveWorkflowNotificationsToFirestore(verifyNotifs);
-      }
-
-      if (memoryStore.authToken && typeof window !== 'undefined') {
-        try {
-          const resp = await fetch(`/api/payments/${encodeURIComponent(target.id)}/verify`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${memoryStore.authToken}`,
-            },
-            body: JSON.stringify({
-              verified_amount: evaluation.verifiedAmount,
-              mismatch_reason: evaluation.hasMismatch ? cleanReason : null,
-              verification_note: cleanNote || null,
-              allocations: verifiedPaymentRecord.allocations || requestedAllocations,
-            }),
-          });
-          if (resp.status === 403) {
-            const errJson = await resp.json().catch(() => ({}));
-            return { success: false, error: errJson?.error || 'Server RBAC rejected payment verification.' };
-          }
-        } catch (err) {
-          console.warn('[DB SYNC] Background /api/payments verify call failed (local & Firestore saved):', err);
-        }
-      }
 
       return {
         success: true,

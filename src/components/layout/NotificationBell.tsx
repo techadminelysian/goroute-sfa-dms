@@ -37,6 +37,8 @@ const NOTIFICATION_CATEGORY_MAP: Record<NotificationType, string> = {
   MARGIN_PAYOUT_REJECTED: 'Payout Rejected',
   MARGIN_PAYOUT_PAID: 'Payout Released',
   PARTIAL_DELIVERY_LOGGED: 'Partial Delivery',
+  INWARD_VARIANCE_LOGGED: 'Inward Variance',
+  DELIVERY_QTY_ADJUSTED: 'Delivery Qty Adjusted',
 };
 
 function resolveTargetModule(notif: WorkflowNotification): string | null {
@@ -57,11 +59,13 @@ function resolveTargetModule(notif: WorkflowNotification): string | null {
     case 'STOCK_CORRECTION_APPROVED':
     case 'STOCK_CORRECTION_REJECTED':
     case 'ORDER_ISSUED_QTY_UPDATED':
+    case 'INWARD_VARIANCE_LOGGED':
       return 'inventory';
     case 'CREDIT_NOTE_PENDING_APPROVAL':
     case 'CREDIT_NOTE_APPROVED':
     case 'CREDIT_NOTE_REJECTED':
     case 'PARTIAL_DELIVERY_LOGGED':
+    case 'DELIVERY_QTY_ADJUSTED':
       return 'billing';
     case 'PAYMENT_VERIFIED':
     case 'PAYMENT_SHORT_RECEIPT_PENDING':

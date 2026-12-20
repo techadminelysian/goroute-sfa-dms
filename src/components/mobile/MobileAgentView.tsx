@@ -3,6 +3,7 @@ import { useAppStore } from '../../data/store';
 import { Order, OrderLine, SKU, Payment, PaymentMode, Retailer, Company, User as AppUser } from '../../types';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
 import { CompanyLogo } from '../common/CompanyLogo';
+import { DeliveryQuantityAdjustedCallout } from '../common/DeliveryQuantityAdjustedCallout';
 import { MobileAlertsBanner } from './MobileAlertsBanner';
 import {
   applyCAMappingsToOrder,
@@ -3671,6 +3672,7 @@ export const MobileAgentView: React.FC = () => {
             {!isEditMode ? (
               /* VIEW MODE */
               <div className="space-y-3 text-xs">
+                <DeliveryQuantityAdjustedCallout order={selectedOrderForDetail} skus={skus} dark />
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-white text-xs">Order Line Items Breakdown</span>
                   {isOrderEditableByAgent(selectedOrderForDetail) ? (

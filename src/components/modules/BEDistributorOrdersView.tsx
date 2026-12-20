@@ -5,6 +5,7 @@ import { BEDistributorOnboardingModal } from '../common/BEDistributorOnboardingM
 import { BEDistributorOrderPunchModal } from '../common/BEDistributorOrderPunchModal';
 import { KPICard } from '../common/KPICard';
 import { TablePagination, AllowedPageSize } from '../common/TablePagination';
+import { DeliveryQuantityAdjustedCallout } from '../common/DeliveryQuantityAdjustedCallout';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { resolveDisplayUserCode } from '../../utils/userCode';
 import { formatBestISTDateTime, formatHumanRole, sortNewestFirst } from '../../utils/dateFormat';
@@ -1443,7 +1444,8 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
               </button>
             </div>
 
-            <div className="flex-1 min-h-0 px-5 py-3 overflow-y-auto">
+            <div className="flex-1 min-h-0 px-5 py-3 overflow-y-auto space-y-3">
+              <DeliveryQuantityAdjustedCallout order={selectedOrderDetail} skus={skus} />
               <div className="border border-border rounded-xl overflow-hidden bg-surface">
                 <table className="w-full text-left text-xs border-collapse">
                   <thead className="sticky top-0 bg-muted border-b border-border text-[10px] uppercase tracking-wider text-fg-subtle font-bold">
