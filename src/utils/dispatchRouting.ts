@@ -842,6 +842,17 @@ export function normalizeDispatchPoint(
 ): DispatchPoint {
   const code = String(raw.code || '').trim();
   const name = String(raw.name || '').trim();
+  const hasTotalCrates =
+    raw.total_crates !== undefined && raw.total_crates !== null && String(raw.total_crates).trim() !== '';
+  const hasAvailableCrates =
+    raw.available_crates !== undefined && raw.available_crates !== null && String(raw.available_crates).trim() !== '';
+  const parsedAvail = hasAvailableCrates
+    ? Math.max(0, Math.round(Number(raw.available_crates) || 0))
+    : 0;
+  const totalCrates = hasTotalCrates
+    ? Math.max(0, Math.round(Number(raw.total_crates) || 0))
+    : parsedAvail;
+  const availableCrates = hasAvailableCrates ? parsedAvail : totalCrates;
   return {
     ...(raw as DispatchPoint),
     id: raw.id || docId || `dp_${Date.now()}`,
@@ -852,6 +863,8 @@ export function normalizeDispatchPoint(
     supervisor_name: raw.supervisor_name || 'No Supervisor',
     phone: raw.phone || '',
     is_central_warehouse: resolveDefaultIsCentralWarehouse(code, name, raw.is_central_warehouse),
+    total_crates: totalCrates,
+    available_crates: availableCrates,
   };
 }
 

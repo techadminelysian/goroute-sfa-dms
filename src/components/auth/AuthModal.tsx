@@ -168,7 +168,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         )}
 
         {/* SECURE LOGIN FORM */}
-        <form onSubmit={handleLoginSubmit} className="p-6 space-y-4">
+        <form onSubmit={handleLoginSubmit} autoComplete="off" className="p-6 space-y-4">
           <div>
             <label className="block text-xs font-semibold text-fg mb-1.5">
               Registered Mobile Number <span className="text-destructive-fg">*</span>
@@ -181,6 +181,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <input
                 type="tel"
                 maxLength={10}
+                autoComplete="off"
                 value={mobileNumber}
                 onChange={(e) => {
                   if (errorMessage) setErrorMessage(null);
@@ -218,6 +219,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
               <input
                 type={showPassword ? 'text' : 'password'}
+                autoComplete="new-password"
                 value={password}
                 onChange={(e) => {
                   if (errorMessage) setErrorMessage(null);

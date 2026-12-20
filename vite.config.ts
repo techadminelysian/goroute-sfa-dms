@@ -3,7 +3,8 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({ command, mode }) => {
+  const isProd = command === 'build' || mode === 'production';
   return {
     plugins: [react(), tailwindcss()],
     resolve: {
@@ -11,6 +12,11 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      outDir: 'dist/public',
+      sourcemap: false,
+    },
+    esbuild: isProd ? { drop: ['console', 'debugger'] } : undefined,
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modifyâfile watching is disabled to prevent flickering during agent edits.

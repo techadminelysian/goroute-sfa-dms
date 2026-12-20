@@ -4,6 +4,7 @@ import { MasterConfigViews } from '../config/MasterConfigViews';
 import { BeatManagement } from './BeatManagement';
 import { SKU, Retailer } from '../../types';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
+import { PageHeader } from '../common/PageHeader';
 import { CompanyLogo } from '../common/CompanyLogo';
 import { INITIAL_TRADE_SCHEMES } from '../../data/tradeSchemes';
 import { calculateExpectedClaimPerUnit, registerSKUMaster } from '../../utils/claimAccrual';
@@ -79,7 +80,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
   const isAgent = currentUser?.role === 'COMMISSION_AGENT' || activeRole === 'COMMISSION_AGENT';
   const isBilling = currentUser?.role === 'BILLING' || activeRole === 'BILLING';
   const isTenantSettingsUser = isTenantSettingsAuthorized(currentUser);
-  const isYashSharma = isOnboardingAuthorized(currentUser);
+  const isOnboardingAdmin = isOnboardingAuthorized(currentUser);
 
   // Beat visibility for store onboarding:
   // - Admins: All beats
@@ -613,22 +614,13 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
   return (
     <div className="space-y-6">
-      {/* Header Banner */}
-      <div className={`flex flex-wrap items-center justify-between gap-4 ${THEME_CLASSES.card} p-4`}>
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
-            <Settings size={16} /> Setup — Tenant Configuration & Masters
-          </div>
-          <h1 className={THEME_CLASSES.heading1}>
-            {activeTenant.name} Setup Console
-          </h1>
-          <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-            Configure tenant masters (Companies, SKUs, Dispatch Points, Retailers, Users) and threshold settings.
-          </p>
-        </div>
-
-        {isYashSharma && (
-          <div className="flex items-center gap-2">
+      {/* Unified Module Header */}
+      <PageHeader
+        icon={Settings}
+        title={`${activeTenant.name} Setup Console`}
+        subtitle="Configure tenant masters (Companies, SKUs, Dispatch Points, Retailers, Users) and threshold settings."
+        actions={
+          isOnboardingAdmin ? (
             <button
               type="button"
               onClick={onOpenOnboarding}
@@ -636,9 +628,9 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
             >
               <PlayCircle size={15} /> Run Onboarding Wizard
             </button>
-          </div>
-        )}
-      </div>
+          ) : undefined
+        }
+      />
 
       {/* Tabs */}
       <div className={`flex items-center gap-1.5 ${THEME_CLASSES.card} p-1.5 text-xs overflow-x-auto`}>
@@ -2024,7 +2016,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
         </div>
       )}
 
-      {/* Tenant Settings Tab - Restricted strictly to backend team user ID / mobile 7830260134 */}
+      {/* Tenant Settings Tab - Restricted to authorized platform administrators */}
       {activeTab === 'SETTINGS' && isTenantSettingsUser && (
         <div className={`${THEME_CLASSES.card} p-5 space-y-4 text-xs`}>
           <div className="flex items-center justify-between border-b border-border pb-3">

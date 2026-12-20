@@ -7,6 +7,7 @@ import { KPICard } from '../common/KPICard';
 import { TablePagination, AllowedPageSize } from '../common/TablePagination';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { resolveDisplayUserCode } from '../../utils/userCode';
+import { formatBestISTDateTime, formatHumanRole, sortNewestFirst } from '../../utils/dateFormat';
 import {
   recalculateOrderInclusiveTax,
   resolveLineTaxRate,
@@ -135,30 +136,32 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
   const directOrders = useMemo(() => {
     const directClientIds = new Set(allDirectClients.map((c) => c.id));
 
-    return orders.filter((o) => {
-      const isDirect =
-        o.is_direct_be_order ||
-        o.channel === 'DISTRIBUTOR' ||
-        o.channel === 'INSTITUTIONAL' ||
-        o.source_type === 'BE_DIRECT' ||
-        (o.retailer_id && directClientIds.has(o.retailer_id)) ||
-        !o.commission_agent_id;
+    return sortNewestFirst(
+      orders.filter((o) => {
+        const isDirect =
+          o.is_direct_be_order ||
+          o.channel === 'DISTRIBUTOR' ||
+          o.channel === 'INSTITUTIONAL' ||
+          o.source_type === 'BE_DIRECT' ||
+          (o.retailer_id && directClientIds.has(o.retailer_id)) ||
+          !o.commission_agent_id;
 
-      if (!isDirect) return false;
+        if (!isDirect) return false;
 
-      if (filterSegment !== 'ALL' && o.channel !== filterSegment) return false;
+        if (filterSegment !== 'ALL' && o.channel !== filterSegment) return false;
 
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        return (
-          o.order_number.toLowerCase().includes(q) ||
-          o.retailer_name_raw.toLowerCase().includes(q) ||
-          (o.notes && o.notes.toLowerCase().includes(q))
-        );
-      }
+        if (searchQuery.trim()) {
+          const q = searchQuery.toLowerCase();
+          return (
+            o.order_number.toLowerCase().includes(q) ||
+            o.retailer_name_raw.toLowerCase().includes(q) ||
+            (o.notes && o.notes.toLowerCase().includes(q))
+          );
+        }
 
-      return true;
-    });
+        return true;
+      })
+    );
   }, [orders, allDirectClients, filterSegment, searchQuery]);
 
   // Financial Metrics
@@ -469,33 +472,12 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
       {/* Header Banner */}
       <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
         <div className="space-y-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className={THEME_CLASSES.badgeBrand}>
-              <Building2 size={12} />
-              Billing Executive Domain Scope
-            </span>
-            <span className={THEME_CLASSES.badgeSuccess}>
-              No Field Beats • Direct Order Generation
-            </span>
-          </div>
-          <h2 className={THEME_CLASSES.heading1}>
-            Distributors & Institutions Management
-          </h2>
-          <p className={`${THEME_CLASSES.bodyMuted} max-w-2xl`}>
-            Onboard B2B distributors and institutional buyers, and submit direct orders for active Sales Reps, CFS agents, and Distributors with GST-inclusive PTR pricing and automatic Dispatch Point routing.
-          </p>
+          <h1 className={`${THEME_CLASSES.heading1} flex items-center gap-2`}>
+            <Building2 size={24}/> Distributors & Institutions Management
+          </h1>
         </div>
 
         <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => setIsOnboardingModalOpen(true)}
-            className={THEME_CLASSES.buttonSecondary}
-          >
-            <Plus size={14} className="text-brand-fg" />
-            <span>Onboard Distributor/Institution</span>
-          </button>
-
           <button
             type="button"
             onClick={() => {
@@ -505,7 +487,7 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
             className={THEME_CLASSES.buttonPrimary}
           >
             <ShoppingCart size={14} />
-            <span>+ New Direct Order</span>
+            <span>New Direct Order</span>
           </button>
         </div>
       </div>
@@ -734,7 +716,7 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
                           <td className="p-3">
                             <div className="font-mono font-bold text-fg-emphasized">{ord.order_number}</div>
                             <div className="text-[10px] text-fg-muted flex items-center gap-1.5 tabular-nums">
-                              <span>{ord.order_date}</span>
+                              <span>{formatBestISTDateTime([ord.created_at, ord.order_date])}</span>
                               {ord.order_invoicing_type && (
                                 <span
                                   className={`font-semibold ${
@@ -757,7 +739,7 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
                               )}
                             </div>
                             <div className="flex items-center gap-1.5 mt-0.5 flex-wrap text-[10px] text-fg-muted">
-                              <span>{ord.order_source_role || ord.channel}</span>
+                              <span>{formatHumanRole(ord.order_source_role || ord.channel, 'Direct')}</span>
                               <span>• {clientObj?.city || partyUser?.beat_name || 'Direct Depot'}</span>
                             </div>
                           </td>

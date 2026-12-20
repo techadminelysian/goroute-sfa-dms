@@ -1,10 +1,14 @@
 import {
+  AccountSummary,
+  AccountSummaryMargin,
   DistributorInstitution,
   Invoice,
   Order,
   PartyLedgerEntry,
   Payment,
   Retailer,
+  SalesRepRemittanceEntry,
+  TenantSettings,
   User,
   UserRole,
   CfsMarginLedgerEntry,
@@ -12,7 +16,22 @@ import {
   MarginPayoutRequest,
 } from '../types';
 import { resolveEffectiveOrderSourceRole } from './caRoutingLogic';
+import {
+  computeCfsMarginSummary,
+  normalizeCfsPayoutCycle,
+  resolveCfsMarginRatePercent,
+  round2Margin,
+} from './cfsMarginLedger';
+import {
+  computeSalesRepLivePendingRemittance,
+  isSalesRepOrderOwnedBy,
+} from './salesRepMetrics';
 import { normalizeUserCode, resolveDisplayUserCode } from './userCode';
+import {
+  ensureFullISO,
+  formatCleanPaymentDescription,
+  sortNewestFirst,
+} from './dateFormat';
 
 export const CREDIT_TRACKED_USER_ROLES: ReadonlyArray<UserRole> = [
   'DISTRIBUTOR',
@@ -243,7 +262,8 @@ export function doesOrderBelongToParty(
   ord: Order,
   idSet: Set<string>,
   _nameSet: Set<string>,
-  includeDirectUserDistributorOrdersForUserId?: string
+  includeDirectUserDistributorOrdersForUserId?: string,
+  includeDirectCfsOrdersForUserId?: string
 ): boolean {
   if (ord.retailer_id && idSet.has(ord.retailer_id)) {
     return true;
@@ -254,6 +274,50 @@ export function doesOrderBelongToParty(
     (ord.channel === 'DISTRIBUTOR' || ord.order_source_role === 'DISTRIBUTOR')
   ) {
     return true;
+  }
+  if (
+    includeDirectCfsOrdersForUserId &&
+    ord.order_source_role !== 'SALES_EXECUTIVE' &&
+    ((ord.commission_agent_id &&
+      (ord.commission_agent_id === includeDirectCfsOrdersForUserId || idSet.has(ord.commission_agent_id))) ||
+      (ord.party_id && (ord.party_id === includeDirectCfsOrdersForUserId || idSet.has(ord.party_id))) ||
+      ((ord.created_by_user_id === includeDirectCfsOrdersForUserId ||
+        (ord.created_by_user_id && idSet.has(ord.created_by_user_id))) &&
+        (ord.order_source_role === 'COMMISSION_AGENT' || Boolean(ord.commission_agent_id) || !ord.retailer_id)))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function doesInvoiceBelongToPartySet(params: {
+  invoice: Invoice;
+  matchIdSet: Set<string>;
+  partyRole?: string;
+  ordersById?: Map<string, Order>;
+}): boolean {
+  const { invoice, matchIdSet, partyRole, ordersById } = params;
+  if (invoice.retailer_id && matchIdSet.has(invoice.retailer_id)) return true;
+  if (invoice.cfs_user_id && matchIdSet.has(invoice.cfs_user_id)) return true;
+  if (invoice.order_id && ordersById) {
+    const ord = ordersById.get(invoice.order_id);
+    if (ord) {
+      if (ord.retailer_id && matchIdSet.has(ord.retailer_id)) return true;
+      if (ord.commission_agent_id && matchIdSet.has(ord.commission_agent_id)) return true;
+      if (ord.party_id && matchIdSet.has(ord.party_id)) return true;
+      if (
+        ord.created_by_user_id &&
+        matchIdSet.has(ord.created_by_user_id) &&
+        ord.order_source_role !== 'SALES_EXECUTIVE' &&
+        (partyRole === 'COMMISSION_AGENT' ||
+          partyRole === 'DISTRIBUTOR' ||
+          ord.order_source_role === 'COMMISSION_AGENT' ||
+          ord.order_source_role === 'DISTRIBUTOR' ||
+          ord.channel === 'DISTRIBUTOR')
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -277,6 +341,7 @@ export function calculatePartyCreditBreakdown(options: {
   invoices: Invoice[];
   payments: Payment[];
   includeDirectUserDistributorOrdersForUserId?: string;
+  includeDirectCfsOrdersForUserId?: string;
   excludeOrderId?: string;
 }): PartyCreditBreakdown {
   const idSet = new Set(options.matchIds.filter(Boolean));
@@ -286,23 +351,27 @@ export function calculatePartyCreditBreakdown(options: {
     return Boolean(entityId && idSet.has(entityId));
   };
 
-  // 1. All orders for this party strictly matched by canonical party IDs (no fuzzy name fallback)
+  // 1. All orders for this party strictly matched by canonical party IDs (including CFS attribution when scoped to a CFS party)
   const matchedAllOrders = (options.orders || []).filter((ord) => {
     if (options.excludeOrderId && ord.id === options.excludeOrderId) return false;
     return doesOrderBelongToParty(
       ord,
       idSet,
       emptyNameSet,
-      options.includeDirectUserDistributorOrdersForUserId
+      options.includeDirectUserDistributorOrdersForUserId,
+      options.includeDirectCfsOrdersForUserId
     );
   });
 
   const nonCancelledOrders = matchedAllOrders.filter((ord) => ord.status !== 'CANCELLED');
   const matchedOrderIds = new Set(matchedAllOrders.map((o) => o.id));
 
-  // 2. Matched invoices for this party strictly by canonical retailer_id
-  const matchedInvoices = (options.invoices || []).filter((inv) =>
-    matchesCanonicalId(inv.retailer_id)
+  // 2. Matched invoices for this party by canonical retailer_id, cfs_user_id (when CFS), or matched order_id
+  const matchedInvoices = (options.invoices || []).filter(
+    (inv) =>
+      matchesCanonicalId(inv.retailer_id) ||
+      (Boolean(options.includeDirectCfsOrdersForUserId) && matchesCanonicalId(inv.cfs_user_id)) ||
+      (Boolean(inv.order_id) && matchedOrderIds.has(inv.order_id))
   );
 
   let creditNoteDiscountsTotal = 0;
@@ -418,6 +487,7 @@ export function calculatePartyLiveOutstanding(options: {
   invoices: Invoice[];
   payments: Payment[];
   includeDirectUserDistributorOrdersForUserId?: string;
+  includeDirectCfsOrdersForUserId?: string;
 }): number {
   return calculatePartyCreditBreakdown(options).totalLiability;
 }
@@ -576,6 +646,7 @@ export function buildPartyCreditRecords(params: {
       invoices: params.invoices,
       payments: params.payments,
       includeDirectUserDistributorOrdersForUserId: isDistributor ? user.id : undefined,
+      includeDirectCfsOrdersForUserId: user.role === 'COMMISSION_AGENT' ? user.id : undefined,
     });
 
     records.push({
@@ -730,6 +801,8 @@ export function computeUserLiveCreditProfile(
     payments: params.payments,
     includeDirectUserDistributorOrdersForUserId:
       user.role === 'DISTRIBUTOR' ? user.id : undefined,
+    includeDirectCfsOrdersForUserId:
+      user.role === 'COMMISSION_AGENT' ? user.id : undefined,
   });
 
   return {
@@ -758,7 +831,9 @@ export function computeUserLiveCreditProfile(
  * and Fund Shortage. Works both when the order already exists in `orders` and for a new draft order.
  */
 export function resolveOrderCreditExposure(params: {
-  order: Pick<Order, 'id' | 'retailer_id' | 'retailer_name_raw' | 'created_by_user_id' | 'channel' | 'order_source_role' | 'total_amount' | 'status'>;
+  order: Pick<Order, 'id' | 'retailer_id' | 'retailer_name_raw' | 'created_by_user_id' | 'commission_agent_id' | 'channel' | 'order_source_role' | 'total_amount' | 'status'> & {
+    party_id?: string | null;
+  };
   overrideOrderValue?: number;
   retailers: Retailer[];
   distributors: DistributorInstitution[];
@@ -786,7 +861,7 @@ export function resolveOrderCreditExposure(params: {
   const ord = params.order;
   const ordNormName = normalizePartyName(ord.retailer_name_raw);
 
-  // Match party by retailer_id -> normalized name -> distributor creator user
+  // Match party by retailer_id -> normalized name -> CFS / Distributor owner
   let matchedParty =
     (ord.retailer_id
       ? partyRecords.find((p) => p.matchIds.includes(ord.retailer_id!))
@@ -795,12 +870,22 @@ export function resolveOrderCreditExposure(params: {
       ? partyRecords.find((p) => p.matchNames.some((n) => normalizePartyName(n) === ordNormName))
       : undefined);
 
-  if (
-    !matchedParty &&
-    ord.created_by_user_id &&
-    (ord.channel === 'DISTRIBUTOR' || ord.order_source_role === 'DISTRIBUTOR')
-  ) {
-    matchedParty = partyRecords.find((p) => p.matchIds.includes(ord.created_by_user_id));
+  if (!matchedParty) {
+    if (ord.commission_agent_id) {
+      matchedParty = partyRecords.find((p) => p.matchIds.includes(ord.commission_agent_id!));
+    }
+    if (!matchedParty && ord.party_id) {
+      matchedParty = partyRecords.find((p) => p.matchIds.includes(ord.party_id!));
+    }
+    if (
+      !matchedParty &&
+      ord.created_by_user_id &&
+      (ord.channel === 'DISTRIBUTOR' ||
+        ord.order_source_role === 'DISTRIBUTOR' ||
+        ord.order_source_role === 'COMMISSION_AGENT')
+    ) {
+      matchedParty = partyRecords.find((p) => p.matchIds.includes(ord.created_by_user_id));
+    }
   }
 
   const effectiveOrderVal = Math.max(
@@ -870,6 +955,8 @@ export function resolveOrderCreditExposure(params: {
     payments: params.payments,
     includeDirectUserDistributorOrdersForUserId:
       matchedParty.role === 'DISTRIBUTOR' ? matchedParty.linkedUserId : undefined,
+    includeDirectCfsOrdersForUserId:
+      matchedParty.role === 'COMMISSION_AGENT' ? matchedParty.linkedUserId : undefined,
   });
 
   const withoutThis = orderAlreadyInList
@@ -882,6 +969,8 @@ export function resolveOrderCreditExposure(params: {
         payments: params.payments,
         includeDirectUserDistributorOrdersForUserId:
           matchedParty.role === 'DISTRIBUTOR' ? matchedParty.linkedUserId : undefined,
+        includeDirectCfsOrdersForUserId:
+          matchedParty.role === 'COMMISSION_AGENT' ? matchedParty.linkedUserId : undefined,
         excludeOrderId: ord.id,
       })
     : breakdownAll;
@@ -907,6 +996,8 @@ export function resolveOrderCreditExposure(params: {
           payments: params.payments,
           includeDirectUserDistributorOrdersForUserId:
             matchedParty.role === 'DISTRIBUTOR' ? matchedParty.linkedUserId : undefined,
+          includeDirectCfsOrdersForUserId:
+            matchedParty.role === 'COMMISSION_AGENT' ? matchedParty.linkedUserId : undefined,
         }).totalLiability;
 
   const remainingCredit = Math.max(
@@ -1269,9 +1360,14 @@ export function reconcileAndDeduplicatePartyLedgerEntries(params: {
       : Math.max(0, Math.round((Number(sourceEntry.credit_amount) || 0) * 100) / 100);
 
     const partyMetrics = findPartyMetrics(identity.partyId) || findPartyMetrics(matchedPayment?.retailer_id || sourceEntry.party_id);
-    const defaultNotes = paymentNumber
-      ? `Payment #${paymentNumber} verified${matchedPayment?.payment_mode ? ` (${matchedPayment.payment_mode}${matchedPayment.reference_number ? ` • ${matchedPayment.reference_number}` : ''})` : ''}`
-      : sourceEntry.notes || '';
+    const defaultNotes = matchedPayment
+      ? formatCleanPaymentDescription({
+          paymentMode: matchedPayment.payment_mode,
+          referenceNumber: matchedPayment.reference_number,
+          submittedAmount: matchedPayment.submitted_amount ?? matchedPayment.amount,
+          verifiedAmount: matchedPayment.verified_amount ?? matchedPayment.amount,
+        })
+      : sourceEntry.notes || (paymentNumber ? `Payment #${paymentNumber}` : 'Payment');
 
     const canonicalEntry: PartyLedgerEntry = {
       ...sourceEntry,
@@ -1296,11 +1392,12 @@ export function reconcileAndDeduplicatePartyLedgerEntries(params: {
       is_credit_note_discount: false,
       credit_note_number: null,
       notes: sourceEntry.notes || defaultNotes,
-      created_at:
+      created_at: ensureFullISO(
         sourceEntry.created_at ||
-        matchedPayment?.verified_at ||
-        matchedPayment?.payment_date ||
-        new Date().toISOString(),
+          matchedPayment?.verified_at ||
+          matchedPayment?.created_at ||
+          matchedPayment?.payment_date
+      ),
     };
 
     // Mark every non-canonical doc (e.g. random `pl_1796...`) in this duplicate group for Firestore deletion
@@ -1378,10 +1475,15 @@ export function reconcileAndDeduplicatePartyLedgerEntries(params: {
         fund_shortage_after: partyMetrics?.fund_shortage ?? 0,
         is_credit_note_discount: false,
         credit_note_number: null,
-        notes: `Verified payment #${pay.payment_number || pay.id} (${pay.payment_mode}${pay.reference_number ? ` • ${pay.reference_number}` : ''})`,
+        notes: formatCleanPaymentDescription({
+          paymentMode: pay.payment_mode,
+          referenceNumber: pay.reference_number,
+          submittedAmount: pay.submitted_amount ?? pay.amount,
+          verifiedAmount: pay.verified_amount ?? pay.amount,
+        }),
         created_by_user_id: pay.verified_by_user_id || pay.submitted_by_user_id || null,
         created_by_name: pay.collector_name || 'Accounts',
-        created_at: pay.verified_at || pay.payment_date || new Date().toISOString(),
+        created_at: ensureFullISO(pay.verified_at || pay.created_at || pay.payment_date),
       };
 
       coveredPaymentIds.add(pay.id);
@@ -1391,11 +1493,7 @@ export function reconcileAndDeduplicatePartyLedgerEntries(params: {
     });
   }
 
-  const deduplicatedEntries = [...finalPaymentEntries, ...nonPaymentEntries].sort((a, b) => {
-    const aTime = new Date(a.created_at || 0).getTime() || 0;
-    const bTime = new Date(b.created_at || 0).getTime() || 0;
-    return bTime - aTime;
-  });
+  const deduplicatedEntries = sortNewestFirst([...finalPaymentEntries, ...nonPaymentEntries]);
 
   return {
     deduplicatedEntries,
@@ -1403,4 +1501,428 @@ export function reconcileAndDeduplicatePartyLedgerEntries(params: {
     docsToUpsert: Array.from(docsToUpsertMap.values()),
   };
 }
+
+export const POST_VERIFICATION_ORDER_STATUSES: ReadonlySet<string> = new Set([
+  'VERIFIED',
+  'VERIFIED_BY_BILLING',
+  'APPROVED',
+  'PO_GENERATED',
+  'CONFIRMED',
+  'PUNCHED_TO_PRINCIPAL',
+  'PRINCIPAL_DISPATCHED',
+  'DISPATCHED',
+  'DELIVERED',
+  'INVOICED',
+  'VERIFIED_AND_INVOICED',
+]);
+
+/**
+ * Computes the single canonical `account_summary` map published onto `users/{userId}`
+ * in Firestore so the Android Mobile App operates strictly as a real-time mirror with
+ * zero local shadow calculations.
+ */
+export function computeUserAccountSummary(
+  user: User,
+  params: {
+    orders: Order[];
+    invoices: Invoice[];
+    payments: Payment[];
+    distributors?: DistributorInstitution[];
+    cfsMarginLedger?: CfsMarginLedgerEntry[];
+    salesRepRemittanceLedger?: SalesRepRemittanceEntry[];
+    tenantSettings?: Partial<TenantSettings> | null;
+    allUsers?: User[];
+    defaultCreditLimit?: number;
+    nowIso?: string;
+  }
+): AccountSummary {
+  const updatedAt = params.nowIso || new Date().toISOString();
+  const tenantId = user.tenant_id;
+  const scopedOrders = (params.orders || []).filter((o) => !tenantId || !o.tenant_id || o.tenant_id === tenantId);
+  const scopedInvoices = (params.invoices || []).filter((i) => !tenantId || !i.tenant_id || i.tenant_id === tenantId);
+  const scopedPayments = (params.payments || []).filter((p) => !tenantId || !p.tenant_id || p.tenant_id === tenantId);
+  const scopedMarginLedger = (params.cfsMarginLedger || []).filter(
+    (e) => !tenantId || !e.tenant_id || e.tenant_id === tenantId
+  );
+
+  const defaultMarginSummary: AccountSummaryMargin = {
+    total_earned: 0,
+    locked_margin: 0,
+    eligible_margin: 0,
+    pending_approval_margin: 0,
+    approved_margin: 0,
+    paid_margin: 0,
+    margin_rate_percent:
+      user.role === 'COMMISSION_AGENT' ? resolveCfsMarginRatePercent(user) : 0,
+    payout_cycle: normalizeCfsPayoutCycle(
+      user.cfs_payout_cycle || params.tenantSettings?.default_cfs_payout_cycle,
+      'WEEKLY'
+    ),
+  };
+
+  if (user.role === 'SALES_EXECUTIVE') {
+    const repBreakdown = computeSalesRepLivePendingRemittance({
+      rep: user,
+      remittanceLedger: params.salesRepRemittanceLedger || [],
+      orders: scopedOrders,
+      payments: scopedPayments,
+      users: params.allUsers || [user],
+    });
+    const repVerifiedOrders = scopedOrders.filter(
+      (ord) =>
+        ord.status !== 'CANCELLED' &&
+        POST_VERIFICATION_ORDER_STATUSES.has(String(ord.status || '').toUpperCase()) &&
+        isSalesRepOrderOwnedBy(ord, user, params.allUsers || [user])
+    );
+    const verifiedOrderValue = round2Margin(
+      repVerifiedOrders.reduce((sum, ord) => sum + Math.max(0, Number(ord.total_amount) || 0), 0)
+    );
+
+    return {
+      verified_order_value: verifiedOrderValue,
+      gross_order_payable: repBreakdown.totalDispatchedStockValue,
+      total_liability: repBreakdown.pendingRemittance,
+      available_credit: 0,
+      credit_limit: 0,
+      remittance_collected: repBreakdown.totalVerifiedRemitted,
+      pending_remittance: repBreakdown.pendingRemittance,
+      crate_custody_balance: Math.max(0, Number(user.crate_custody_balance) || 0),
+      margin_summary: defaultMarginSummary,
+      updated_at: updatedAt,
+    };
+  }
+
+  const linkedDist = findLinkedDistributorForUser(user, params.distributors || []);
+  const matchIds = Array.from(
+    new Set(
+      [
+        user.id,
+        user.firestore_doc_id,
+        user.user_code,
+        ...(linkedDist ? [linkedDist.id] : []),
+      ].filter((v): v is string => Boolean(v && String(v).trim()))
+    )
+  );
+  const idSet = new Set(matchIds);
+  const matchNames = [user.name, ...(linkedDist ? [linkedDist.name] : [])];
+
+  const defaultLimit =
+    typeof params.defaultCreditLimit === 'number' && params.defaultCreditLimit >= 0
+      ? params.defaultCreditLimit
+      : 50000;
+
+  const creditLimit =
+    typeof user.credit_limit === 'number'
+      ? Math.max(0, user.credit_limit)
+      : typeof linkedDist?.credit_limit === 'number'
+        ? Math.max(0, linkedDist.credit_limit)
+        : defaultLimit;
+
+  const breakdown = calculatePartyCreditBreakdown({
+    matchIds,
+    matchNames,
+    creditLimit,
+    fallbackOutstanding:
+      user.current_outstanding !== undefined
+        ? user.current_outstanding
+        : linkedDist?.current_outstanding,
+    orders: scopedOrders,
+    invoices: scopedInvoices,
+    payments: scopedPayments,
+    includeDirectUserDistributorOrdersForUserId:
+      user.role === 'DISTRIBUTOR' ? user.id : undefined,
+    includeDirectCfsOrdersForUserId:
+      user.role === 'COMMISSION_AGENT' ? user.id : undefined,
+  });
+
+  // Verified order value across unique non-cancelled post-verification orders owned by this party
+  const seenOrderIds = new Set<string>();
+  let verifiedOrderValue = 0;
+  for (const ord of scopedOrders) {
+    if (!ord?.id || seenOrderIds.has(ord.id)) continue;
+    if (ord.status === 'CANCELLED') continue;
+    if (!POST_VERIFICATION_ORDER_STATUSES.has(String(ord.status || '').toUpperCase())) continue;
+
+    const belongsToParty =
+      doesOrderBelongToParty(
+        ord,
+        idSet,
+        new Set<string>(),
+        user.role === 'DISTRIBUTOR' ? user.id : undefined,
+        user.role === 'COMMISSION_AGENT' ? user.id : undefined
+      ) ||
+      (user.role === 'COMMISSION_AGENT' &&
+        Boolean(
+          (ord.commission_agent_id && idSet.has(ord.commission_agent_id)) ||
+            (ord.created_by_user_id &&
+              idSet.has(ord.created_by_user_id) &&
+              resolveEffectiveOrderSourceRole(
+                ord,
+                params.allUsers || [user],
+                params.distributors || []
+              ) === 'COMMISSION_AGENT')
+        ));
+
+    if (!belongsToParty) continue;
+    seenOrderIds.add(ord.id);
+    verifiedOrderValue += Math.max(0, Number(ord.total_amount) || 0);
+  }
+
+  let marginSummary = defaultMarginSummary;
+  if (user.role === 'COMMISSION_AGENT') {
+    const cfsSummary = computeCfsMarginSummary({
+      cfsUser: user,
+      ledgerEntries: scopedMarginLedger,
+      tenantSettings: params.tenantSettings,
+    });
+    marginSummary = {
+      total_earned: round2Margin(
+        cfsSummary.total_earned ??
+          cfsSummary.locked_margin +
+            cfsSummary.eligible_margin +
+            cfsSummary.pending_approval_margin +
+            cfsSummary.approved_ready_margin +
+            cfsSummary.paid_margin_total
+      ),
+      locked_margin: cfsSummary.locked_margin,
+      eligible_margin: cfsSummary.eligible_margin,
+      pending_approval_margin: cfsSummary.pending_approval_margin,
+      approved_margin: cfsSummary.approved_ready_margin,
+      paid_margin: cfsSummary.paid_margin_total,
+      margin_rate_percent: cfsSummary.margin_rate_percent,
+      payout_cycle: cfsSummary.payout_cycle,
+    };
+  }
+
+  const grossOrderPayable = round2Margin(
+    breakdown.nonCancelledOrdersTotal + breakdown.standaloneInvoicesTotal
+  );
+  const totalLiability = round2Margin(breakdown.totalLiability);
+
+  return {
+    verified_order_value: round2Margin(verifiedOrderValue),
+    gross_order_payable: grossOrderPayable,
+    total_liability: totalLiability,
+    available_credit: round2Margin(breakdown.remainingCredit),
+    credit_limit: round2Margin(creditLimit),
+    remittance_collected: round2Margin(breakdown.verifiedPaymentsTotal),
+    pending_remittance: round2Margin(Math.max(0, totalLiability)),
+    crate_custody_balance: Math.max(0, Number(user.crate_custody_balance) || 0),
+    margin_summary: marginSummary,
+    updated_at: updatedAt,
+  };
+}
+
+function getCanonicalInvoiceNetPayable(inv: Invoice): number {
+  if (inv.gross_amount !== undefined) {
+    return Math.max(0, round2Margin(Number(inv.total_amount) || 0));
+  }
+  const cnDiscount = inv.is_credit_note_discount
+    ? Math.max(0, Number(inv.credit_note_discount_amount) || 0)
+    : 0;
+  return Math.max(0, round2Margin((Number(inv.total_amount) || 0) - cnDiscount));
+}
+
+export function reconcileUnallocatedVerifiedPayments(params: {
+  payments: Payment[];
+  invoices: Invoice[];
+  orders: Order[];
+  users: User[];
+  distributors: DistributorInstitution[];
+  retailers: Retailer[];
+  defaultCreditLimit?: number;
+}): {
+  payments: Payment[];
+  invoices: Invoice[];
+  changedPayments: Payment[];
+  changedInvoices: Invoice[];
+  affectedPartyUserIds: string[];
+} {
+  const {
+    payments,
+    invoices,
+    orders,
+    users,
+    distributors,
+    retailers,
+    defaultCreditLimit = 50000,
+  } = params;
+
+  const workingPayments = payments.map((p) => ({
+    ...p,
+    allocations: Array.isArray(p.allocations) ? p.allocations.map((a) => ({ ...a })) : undefined,
+  }));
+  const workingInvoices = invoices.map((i) => ({ ...i }));
+
+  const invoiceById = new Map<string, Invoice>();
+  workingInvoices.forEach((inv) => invoiceById.set(inv.id, inv));
+
+  const ordersById = new Map<string, Order>();
+  orders.forEach((ord) => ordersById.set(ord.id, ord));
+
+  const tenantIds = Array.from(
+    new Set([
+      ...workingPayments.map((p) => p.tenant_id || 'tenant_ms_enterprises'),
+      ...workingInvoices.map((i) => i.tenant_id || 'tenant_ms_enterprises'),
+    ])
+  );
+
+  const partyRecordsByTenant = new Map<string, PartyCreditRecord[]>();
+  tenantIds.forEach((tId) => {
+    partyRecordsByTenant.set(
+      tId,
+      buildPartyCreditRecords({
+        retailers: retailers.filter((r) => !r.tenant_id || r.tenant_id === tId),
+        distributors: distributors.filter((d) => !d.tenant_id || d.tenant_id === tId),
+        users: users.filter((u) => !u.tenant_id || u.tenant_id === tId),
+        orders: orders.filter((o) => !o.tenant_id || o.tenant_id === tId),
+        invoices: workingInvoices.filter((i) => !i.tenant_id || i.tenant_id === tId),
+        payments: workingPayments.filter((p) => !p.tenant_id || p.tenant_id === tId),
+        defaultCreditLimit,
+      })
+    );
+  });
+
+  // Process oldest verified unallocated payments first for deterministic FIFO settlement
+  const candidatePayments = workingPayments
+    .filter((p) => {
+      if (!p || p.status !== 'VERIFIED' || p.payment_purpose === 'SALES_REP_REMITTANCE') {
+        return false;
+      }
+      const hasAllocations = Array.isArray(p.allocations) && p.allocations.length > 0;
+      if (hasAllocations) return false;
+      const amt = Math.max(0, round2Margin(Number(p.verified_amount ?? p.amount) || 0));
+      return amt > 0;
+    })
+    .sort((a, b) => {
+      const dateCmp = String(a.payment_date || a.verified_at || '').localeCompare(
+        String(b.payment_date || b.verified_at || '')
+      );
+      if (dateCmp !== 0) return dateCmp;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
+  const changedPaymentIds = new Set<string>();
+  const changedInvoiceIds = new Set<string>();
+  const affectedUserIds = new Set<string>();
+
+  for (const pay of candidatePayments) {
+    const tId = pay.tenant_id || 'tenant_ms_enterprises';
+    const tenantParties = partyRecordsByTenant.get(tId) || [];
+    const matchedParty = pay.retailer_id
+      ? tenantParties.find((p) => p.matchIds.includes(pay.retailer_id!))
+      : undefined;
+    const matchIdSet = new Set<string>(
+      matchedParty ? matchedParty.matchIds : pay.retailer_id ? [pay.retailer_id] : []
+    );
+    if (matchIdSet.size === 0 && !pay.matched_invoice_id) continue;
+
+    let remainingBudget = Math.max(0, round2Margin(Number(pay.verified_amount ?? pay.amount) || 0));
+    if (remainingBudget <= 0) continue;
+
+    const allocations: Array<{ invoice_id: string; invoice_number: string; amount: number }> = [];
+    const settledInvIds = new Set<string>();
+
+    const applyToInv = (inv: Invoice) => {
+      if (remainingBudget <= 0) return;
+      if (settledInvIds.has(inv.id)) return;
+      if (inv.tenant_id && pay.tenant_id && inv.tenant_id !== pay.tenant_id) return;
+      if (inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL') return;
+      if (inv.status === 'PAID') return;
+
+      const netTotal = getCanonicalInvoiceNetPayable(inv);
+      const currentPaid = Math.max(0, Number(inv.paid_amount) || 0);
+      const due = Math.max(0, round2Margin(netTotal - currentPaid));
+      if (due <= 0.005) return;
+
+      const applied = round2Margin(Math.min(remainingBudget, due));
+      if (applied <= 0) return;
+
+      const nextPaid = Math.min(netTotal, round2Margin(currentPaid + applied));
+      const nextStatus: Invoice['status'] =
+        nextPaid >= netTotal - 0.005 ? 'PAID' : nextPaid > 0 ? 'PARTIAL' : inv.status;
+
+      inv.paid_amount = nextPaid;
+      inv.status = nextStatus;
+
+      // Backfill canonical party linkage on settled CFS / distributor invoices
+      if (!inv.retailer_id && matchedParty?.id) {
+        inv.retailer_id = matchedParty.id;
+      } else if (!inv.retailer_id && inv.cfs_user_id) {
+        inv.retailer_id = inv.cfs_user_id;
+      } else if (!inv.retailer_id && pay.retailer_id) {
+        inv.retailer_id = pay.retailer_id;
+      }
+      if (!inv.cfs_user_id && (matchedParty?.role === 'COMMISSION_AGENT' || matchedParty?.category === 'CFS')) {
+        inv.cfs_user_id = matchedParty.id;
+      }
+
+      changedInvoiceIds.add(inv.id);
+      if (inv.cfs_user_id) affectedUserIds.add(inv.cfs_user_id);
+      if (inv.retailer_id) affectedUserIds.add(inv.retailer_id);
+
+      remainingBudget = Math.max(0, round2Margin(remainingBudget - applied));
+      settledInvIds.add(inv.id);
+      allocations.push({
+        invoice_id: inv.id,
+        invoice_number: inv.invoice_number || '',
+        amount: applied,
+      });
+    };
+
+    if (pay.matched_invoice_id) {
+      const explicitInv = invoiceById.get(pay.matched_invoice_id);
+      if (explicitInv) applyToInv(explicitInv);
+    }
+
+    if (remainingBudget > 0 && matchIdSet.size > 0) {
+      const openInvoices = workingInvoices
+        .filter((inv) => {
+          if (settledInvIds.has(inv.id)) return false;
+          if (inv.tenant_id && pay.tenant_id && inv.tenant_id !== pay.tenant_id) return false;
+          if (inv.status === 'PAID') return false;
+          if (inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL') return false;
+          const belongs = doesInvoiceBelongToPartySet({
+            invoice: inv,
+            matchIdSet,
+            partyRole: matchedParty?.role,
+            ordersById,
+          });
+          if (!belongs) return false;
+          const netTotal = getCanonicalInvoiceNetPayable(inv);
+          return netTotal - (Number(inv.paid_amount) || 0) > 0.005;
+        })
+        .sort(
+          (a, b) =>
+            String(a.invoice_date || '').localeCompare(String(b.invoice_date || '')) ||
+            String(a.id || '').localeCompare(String(b.id || ''))
+        );
+
+      for (const inv of openInvoices) {
+        if (remainingBudget <= 0) break;
+        applyToInv(inv);
+      }
+    }
+
+    if (allocations.length > 0) {
+      pay.allocations = allocations;
+      if (!pay.matched_invoice_id && allocations[0]?.invoice_id) {
+        pay.matched_invoice_id = allocations[0].invoice_id;
+      }
+      changedPaymentIds.add(pay.id);
+      if (pay.retailer_id) affectedUserIds.add(pay.retailer_id);
+      if (matchedParty?.id) affectedUserIds.add(matchedParty.id);
+    }
+  }
+
+  return {
+    payments: workingPayments,
+    invoices: workingInvoices,
+    changedPayments: workingPayments.filter((p) => changedPaymentIds.has(p.id)),
+    changedInvoices: workingInvoices.filter((i) => changedInvoiceIds.has(i.id)),
+    affectedPartyUserIds: Array.from(affectedUserIds),
+  };
+}
+
+
 

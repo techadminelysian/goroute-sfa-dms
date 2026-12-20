@@ -36,8 +36,9 @@ import {
   MarginPayoutMode,
   MarginPayoutRequest,
 } from '../src/types';
-import { hashPassword } from './authService';
-import { getPlatformForRole } from '../src/utils/authClient';
+import { generateStrongPassword, hashPassword } from './authService';
+import { getPlatformForRole, sanitizeUserForClient } from '../src/utils/authClient';
+export { sanitizeUserForClient };
 import {
   normalizeDispatchPoint,
   syncDispatchPointsForUsers,
@@ -63,7 +64,9 @@ import {
   buildPartyCreditRecords,
   canApproveCreditNoteDiscount,
   canVerifyB2BPayments,
+  computeUserAccountSummary,
   computeUserLiveCreditProfile,
+  doesInvoiceBelongToPartySet,
   evaluatePaymentVerificationMismatch,
   extractPaymentNumberFromText,
   findDuplicatePaymentReference,
@@ -72,6 +75,7 @@ import {
   normalizeUserCreditGate,
   PartyCreditProfile,
   reconcileAndDeduplicatePartyLedgerEntries,
+  reconcileUnallocatedVerifiedPayments,
   resolveCanonicalPartyIdentityForLedger,
 } from '../src/utils/creditLedger';
 import {
@@ -84,6 +88,13 @@ import {
   resolveMasterInclusivePtr,
   resolveOrderPrePoEditable,
 } from '../src/utils/caRoutingLogic';
+import {
+  applyDispatchPointCrateDelta,
+  buildDeterministicOrderCrateLedgerIds,
+  buildOrderCrateLedgerEntries,
+  resolveOrderCrateHolder,
+  upsertReturnableAssetLedgerEntries,
+} from '../src/utils/crateCustody';
 import {
   canVerifySalesRepRemittance,
   canonicalRemittanceOrderKey,
@@ -102,15 +113,21 @@ import {
   canInitiateMarginPayout,
   computeCfsMarginSummary,
   deduplicateCfsMarginLedger,
+  getCanonicalCfsMarginAccrualId,
   normalizeCfsMarginLedgerEntry,
   normalizeCfsPayoutCycle,
   normalizeMarginPayoutMode,
   normalizeMarginPayoutRequest,
+  reconcileAndDeduplicateCfsMarginLedger,
   resolveCfsPayoutCycle,
   resolveCfsUserForInvoice,
   round2Margin,
   syncCfsMarginLedgerWithInvoices,
 } from '../src/utils/cfsMarginLedger';
+import {
+  ensureFullISO,
+  formatCleanPaymentDescription,
+} from '../src/utils/dateFormat';
 import {
   backfillMissingUserCodes,
   generateNextUserCode,
@@ -206,6 +223,9 @@ export function normalizeServerUser(docId: string, raw: any): User {
     firestore_doc_id: docId,
     platform: getPlatformForRole(u.role),
     company_scope: Array.isArray(u.company_scope) ? u.company_scope : [],
+    can_manage_tenant_settings: u.can_manage_tenant_settings === true ? true : undefined,
+    can_access_onboarding: u.can_access_onboarding === true ? true : undefined,
+    is_platform_admin: u.is_platform_admin === true ? true : undefined,
     credit_limit:
       creditTracked && u.credit_limit !== undefined && u.credit_limit !== null
         ? Number(u.credit_limit)
@@ -253,6 +273,12 @@ export function normalizeServerUser(docId: string, raw: any): User {
       u.role === 'COMMISSION_AGENT'
         ? normalizeCfsPayoutCycle(u.cfs_payout_cycle)
         : undefined,
+    crate_custody_balance:
+      u.crate_custody_balance !== undefined && u.crate_custody_balance !== null
+        ? Number(u.crate_custody_balance)
+        : undefined,
+    last_crate_issue_date: u.last_crate_issue_date ?? null,
+    last_crate_return_date: u.last_crate_return_date ?? null,
   };
 }
 
@@ -767,14 +793,34 @@ export async function initDatabase(): Promise<DatabaseSchema> {
         normalizeStockCorrectionRequest(d.id, d.data())
       ),
       invoices: invoicesSnap.docs.map((d) => {
-        const inv = d.data() as Invoice;
+        const rawInv = d.data() as Invoice;
+        const invId = rawInv.id || d.id;
+        const linkedOrd = rawInv.order_id
+          ? normalizedOrders.find((o) => o.id === rawInv.order_id)
+          : undefined;
+        const cfsUser = resolveCfsUserForInvoice(
+          { ...rawInv, id: invId },
+          linkedOrd || null,
+          normalizedUsers,
+          loadedDistributors
+        );
+        const effectiveRetailerId =
+          rawInv.retailer_id ||
+          linkedOrd?.retailer_id ||
+          cfsUser?.id ||
+          rawInv.cfs_user_id ||
+          linkedOrd?.commission_agent_id ||
+          linkedOrd?.party_id ||
+          '';
         return {
-          ...inv,
-          id: inv.id || d.id,
-          tenant_id: inv.tenant_id || 'tenant_ms_enterprises',
+          ...rawInv,
+          id: invId,
+          tenant_id: rawInv.tenant_id || 'tenant_ms_enterprises',
+          retailer_id: effectiveRetailerId,
+          cfs_user_id: rawInv.cfs_user_id ?? cfsUser?.id ?? null,
           retailer_name: resolveServerPartyName(
-            inv.retailer_id,
-            inv.retailer_name,
+            effectiveRetailerId || rawInv.retailer_id,
+            rawInv.retailer_name,
             normalizedUsers,
             loadedDistributors,
             retailersSnap.docs.map((r) => r.data() as Retailer)
@@ -885,6 +931,48 @@ export async function initDatabase(): Promise<DatabaseSchema> {
       }
     } catch (cleanupErr) {
       console.warn('[DATABASE] Non-fatal party_ledger deduplication warning during init:', cleanupErr);
+    }
+
+    // Idempotent FIFO reconciliation for verified unallocated B2B/CFS payments + CFS margin ledger & account_summary sync
+    try {
+      const reconciledAlloc = reconcileUnallocatedVerifiedPayments({
+        payments: inMemoryDb.payments,
+        invoices: inMemoryDb.invoices,
+        orders: inMemoryDb.orders,
+        users: inMemoryDb.users,
+        distributors: inMemoryDb.distributors,
+        retailers: inMemoryDb.retailers,
+        defaultCreditLimit:
+          inMemoryDb.tenantSettings?.['tenant_ms_enterprises']?.credit_limit_default ?? 50000,
+      });
+
+      if (reconciledAlloc.changedPayments.length > 0 || reconciledAlloc.changedInvoices.length > 0) {
+        inMemoryDb.payments = reconciledAlloc.payments;
+        inMemoryDb.invoices = reconciledAlloc.invoices;
+        await Promise.all([
+          ...reconciledAlloc.changedInvoices.map((inv) =>
+            setDoc(doc(db, 'invoices', inv.id), stripUndefined(inv), { merge: true })
+          ),
+          ...reconciledAlloc.changedPayments.map((pay) =>
+            setDoc(doc(db, 'payments', pay.id), stripUndefined(pay), { merge: true })
+          ),
+        ]);
+        console.log(
+          `[DATABASE] Reconciled unallocated verified payments: updated ${reconciledAlloc.changedPayments.length} payment(s) and ${reconciledAlloc.changedInvoices.length} invoice(s).`
+        );
+      }
+
+      const marginSyncRes = await deduplicateAndSyncCfsMarginLedgerInDb();
+      if (marginSyncRes.deletedCount > 0 || marginSyncRes.upsertedCount > 0) {
+        console.log(
+          `[DATABASE] CFS margin ledger cleanup: upserted ${marginSyncRes.upsertedCount}, deleted ${marginSyncRes.deletedCount} legacy duplicate doc(s).`
+        );
+      }
+      if (reconciledAlloc.affectedPartyUserIds.length > 0) {
+        await publishDbAccountSummaryForUserIds(reconciledAlloc.affectedPartyUserIds);
+      }
+    } catch (payReconcileErr) {
+      console.warn('[DATABASE] Non-fatal payment/CFS margin reconciliation warning during init:', payReconcileErr);
     }
 
     const { updatedDispatchPoints, changedDispatchPoints } = syncDispatchPointsForUsers(
@@ -1109,7 +1197,11 @@ export function addDbUser(userData: {
     return { success: false, error: `A user with mobile number ${targetMobile} already exists in the database.` };
   }
 
-  const { hash, salt } = hashPassword(userData.password || 'Fmcg@2025');
+  const initialPassword =
+    typeof userData.password === 'string' && userData.password.trim()
+      ? userData.password.trim()
+      : generateStrongPassword(14);
+  const { hash, salt } = hashPassword(initialPassword);
   const userId = userData.id || `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const resolvedUserCode =
     normalizeUserCode(userData.user_code, userData.role) ||
@@ -1505,10 +1597,10 @@ export function recordDbOrderDebitIfCreditTracked(order: Order): PartyLedgerEntr
     credit_limit_snapshot: matchedParty.credit_limit,
     remaining_credit_after: matchedParty.remaining_credit,
     fund_shortage_after: matchedParty.fund_shortage,
-    notes: `${matchedParty.categoryLabel} Order #${order.order_number} placed — ₹${debitAmount.toLocaleString('en-IN')} debited`,
+    notes: `Order #${order.order_number}`,
     created_by_user_id: order.created_by_user_id || null,
     created_by_name: order.order_raiser_name || matchedParty.name,
-    created_at: order.order_date || new Date().toISOString(),
+    created_at: ensureFullISO(order.created_at || order.order_date),
   });
 
   inMemoryDb.partyLedger = [entry, ...(inMemoryDb.partyLedger || [])];
@@ -1521,9 +1613,92 @@ export function recordDbOrderDebitIfCreditTracked(order: Order): PartyLedgerEntr
   return entry;
 }
 
+export async function publishDbAccountSummaryForUserIds(
+  candidateIds: Array<string | null | undefined>,
+  tenantId?: string,
+  nowIso?: string
+): Promise<void> {
+  const cleanSet = new Set(
+    candidateIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+  );
+  if (cleanSet.size === 0) return;
+
+  const timestamp = nowIso || new Date().toISOString();
+  const db = getFirestoreDb();
+  const writes: Promise<any>[] = [];
+  const handledUserIds = new Set<string>();
+
+  for (const u of inMemoryDb.users || []) {
+    if (tenantId && u.tenant_id && u.tenant_id !== tenantId) continue;
+    if (
+      u.role !== 'DISTRIBUTOR' &&
+      u.role !== 'COMMISSION_AGENT' &&
+      u.role !== 'SALES_EXECUTIVE'
+    ) {
+      continue;
+    }
+    const matches =
+      cleanSet.has(u.id) ||
+      (u.firestore_doc_id && cleanSet.has(u.firestore_doc_id)) ||
+      (u.user_code && cleanSet.has(u.user_code)) ||
+      (u.distributor_id && cleanSet.has(u.distributor_id));
+    if (!matches || handledUserIds.has(u.id)) continue;
+    handledUserIds.add(u.id);
+
+    const tSettings = inMemoryDb.tenantSettings?.[u.tenant_id] || null;
+    const summary = computeUserAccountSummary(u, {
+      orders: inMemoryDb.orders || [],
+      invoices: inMemoryDb.invoices || [],
+      payments: inMemoryDb.payments || [],
+      distributors: inMemoryDb.distributors || [],
+      cfsMarginLedger: inMemoryDb.cfsMarginLedger || [],
+      salesRepRemittanceLedger: inMemoryDb.salesRepRemittanceLedger || [],
+      tenantSettings: tSettings,
+      allUsers: inMemoryDb.users || [],
+      defaultCreditLimit: tSettings?.credit_limit_default ?? 50000,
+      nowIso: timestamp,
+    });
+
+    const extraFields: Partial<User> =
+      u.role === 'SALES_EXECUTIVE'
+        ? { pending_remittance: summary.pending_remittance }
+        : {
+            current_outstanding: summary.total_liability,
+            utilized_credit: summary.total_liability,
+            available_credit: summary.available_credit,
+            remaining_credit: summary.available_credit,
+            credit_limit: summary.credit_limit,
+          };
+
+    Object.assign(u, extraFields, { account_summary: summary });
+
+    if (db) {
+      const targetDocId = u.firestore_doc_id || u.id;
+      writes.push(
+        setDoc(
+          doc(db, 'users', targetDocId),
+          stripUndefined({ ...extraFields, account_summary: summary }),
+          { merge: true }
+        ).catch((err) => console.error('[DATABASE] Firestore account_summary merge error:', err))
+      );
+    }
+  }
+
+  if (writes.length > 0) {
+    await Promise.all(writes);
+  }
+}
+
 export function upsertDbOrder(order: Order): Order {
   const existingIdx = inMemoryDb.orders.findIndex((o) => o.id === order.id || (order.firestore_doc_id && o.firestore_doc_id === order.firestore_doc_id));
-  const targetDocId = order.firestore_doc_id || (existingIdx >= 0 ? inMemoryDb.orders[existingIdx].firestore_doc_id : undefined) || order.id;
+  const rawId = String(order.id || '').trim();
+  const deterministicOrderId =
+    rawId && !rawId.startsWith('ord_') && !rawId.startsWith('#') ? `ord_${rawId}` : rawId;
+  const targetDocId =
+    order.firestore_doc_id ||
+    (existingIdx >= 0 ? inMemoryDb.orders[existingIdx].firestore_doc_id : undefined) ||
+    deterministicOrderId ||
+    order.id;
   const reconciled = reconcileOrderAttribution(
     { ...order, firestore_doc_id: targetDocId },
     inMemoryDb.users,
@@ -1547,6 +1722,10 @@ export function upsertDbOrder(order: Order): Order {
   }
 
   recordDbOrderDebitIfCreditTracked(orderWithDocId);
+  publishDbAccountSummaryForUserIds(
+    [orderWithDocId.retailer_id, orderWithDocId.created_by_user_id, orderWithDocId.commission_agent_id],
+    orderWithDocId.tenant_id
+  ).catch(() => {});
 
   return orderWithDocId;
 }
@@ -1584,13 +1763,228 @@ export function updateDbOrder(orderId: string, updates: Partial<Order>): Order |
   if (isSalesRepOrderDispatchedForRemittance(nextOrder)) {
     recordDbSalesRepStockPickupDebitIfMissing(nextOrder, 'Dispatch Update');
   }
+  publishDbAccountSummaryForUserIds(
+    [nextOrder.retailer_id, nextOrder.created_by_user_id, nextOrder.commission_agent_id],
+    nextOrder.tenant_id
+  ).catch(() => {});
 
   return inMemoryDb.orders[existingIdx];
 }
 
+async function syncDbOrderDeliveryCrates(
+  order: Order,
+  options?: { alreadySyncedByClient?: boolean }
+): Promise<void> {
+  const ci = Math.max(0, Number(order.crates_issued) || 0);
+  const cr = Math.max(0, Number(order.crates_returned) || 0);
+  if (ci === 0 && cr === 0) return;
+
+  const { issueId, returnId } = buildDeterministicOrderCrateLedgerIds(order.id);
+  const existingLedger = inMemoryDb.returnableAssetLedger || [];
+  const inMemoryHasEntries =
+    (ci === 0 || existingLedger.some((e) => e.id === issueId)) &&
+    (cr === 0 || existingLedger.some((e) => e.id === returnId));
+  if (inMemoryHasEntries) return;
+
+  const db = getFirestoreDb();
+  let firestoreAlreadyHasEntries = false;
+  if (db && !options?.alreadySyncedByClient) {
+    try {
+      const checkIds = [ci > 0 ? issueId : null, cr > 0 ? returnId : null].filter(
+        (id): id is string => Boolean(id)
+      );
+      const snaps = await Promise.all(
+        checkIds.map((id) => getDoc(doc(db, 'returnable_asset_ledger', id)))
+      );
+      firestoreAlreadyHasEntries = snaps.length > 0 && snaps.every((s) => s.exists());
+    } catch {
+      firestoreAlreadyHasEntries = false;
+    }
+  }
+
+  const resolvedHolder = resolveOrderCrateHolder(order, {
+    retailers: inMemoryDb.retailers || [],
+    users: inMemoryDb.users || [],
+    distributors: inMemoryDb.distributors || [],
+  });
+  if (!resolvedHolder) return;
+
+  const nowIso = order.delivered_at || new Date().toISOString();
+  const actorName = order.delivered_by || 'Dispatcher';
+  const actorUserId = order.picked_up_by_user_id || 'usr_dispatcher_1';
+  const dpId = order.dispatch_point_id || null;
+  const shouldWriteFirestore = Boolean(db && !options?.alreadySyncedByClient && !firestoreAlreadyHasEntries);
+
+  let updatedDp: DispatchPoint | null = null;
+  const dpDelta = cr - ci;
+  if (dpId && dpDelta !== 0 && !options?.alreadySyncedByClient && !firestoreAlreadyHasEntries) {
+    const targetDp = (inMemoryDb.dispatchPoints || []).find((d) => d.id === dpId);
+    if (targetDp) {
+      updatedDp = applyDispatchPointCrateDelta(targetDp, dpDelta).updatedDispatchPoint;
+      inMemoryDb.dispatchPoints = (inMemoryDb.dispatchPoints || []).map((d) =>
+        d.id === updatedDp!.id ? updatedDp! : d
+      );
+      if (db) {
+        setDoc(doc(db, 'dispatch_points', updatedDp.id), stripUndefined(updatedDp), { merge: true }).catch(
+          (err) => console.error('[DATABASE] Firestore dispatch point crate sync error:', err)
+        );
+      }
+    }
+  }
+
+  if (resolvedHolder.kind === 'RETAILER') {
+    const targetRetailer = resolvedHolder.retailer;
+    const currentBal = targetRetailer.crate_custody_balance || 0;
+    const { newBalance, entries } = buildOrderCrateLedgerEntries({
+      order,
+      holderType: 'RETAILER',
+      holderId: targetRetailer.id,
+      holderName: targetRetailer.name,
+      currentBalance: currentBal,
+      cratesIssued: ci,
+      cratesReturned: cr,
+      dispatchPointId: dpId,
+      actorUserId,
+      actorName,
+      nowIso,
+      deliveryNotes: order.delivery_notes || undefined,
+    });
+    const updatedRetailer: Retailer = {
+      ...targetRetailer,
+      crate_custody_balance: newBalance,
+      last_crate_issue_date: ci > 0 ? nowIso : targetRetailer.last_crate_issue_date ?? null,
+      last_crate_return_date: cr > 0 ? nowIso : targetRetailer.last_crate_return_date ?? null,
+    };
+    inMemoryDb.retailers = (inMemoryDb.retailers || []).map((r) =>
+      r.id === targetRetailer.id ? updatedRetailer : r
+    );
+    inMemoryDb.returnableAssetLedger = upsertReturnableAssetLedgerEntries(
+      inMemoryDb.returnableAssetLedger || [],
+      entries
+    );
+    if (shouldWriteFirestore && db) {
+      await Promise.all([
+        setDoc(doc(db, 'retailers', updatedRetailer.id), stripUndefined(updatedRetailer), { merge: true }),
+        ...entries.map((entry) =>
+          setDoc(doc(db, 'returnable_asset_ledger', entry.id), stripUndefined(entry), { merge: true })
+        ),
+      ]).catch((err) => console.error('[DATABASE] Firestore retailer crate sync error:', err));
+    }
+    return;
+  }
+
+  if (resolvedHolder.kind === 'USER') {
+    const targetUser = resolvedHolder.user;
+    const currentBal =
+      targetUser.crate_custody_balance !== undefined
+        ? targetUser.crate_custody_balance
+        : resolvedHolder.linkedDistributor?.crate_custody_balance || 0;
+    const { newBalance, entries } = buildOrderCrateLedgerEntries({
+      order,
+      holderType: resolvedHolder.holderType,
+      holderId: targetUser.id,
+      holderName: targetUser.name,
+      currentBalance: currentBal,
+      cratesIssued: ci,
+      cratesReturned: cr,
+      dispatchPointId: dpId,
+      actorUserId,
+      actorName,
+      nowIso,
+      deliveryNotes: order.delivery_notes || undefined,
+    });
+    const nextIssueDate = ci > 0 ? nowIso : targetUser.last_crate_issue_date ?? null;
+    const nextReturnDate = cr > 0 ? nowIso : targetUser.last_crate_return_date ?? null;
+    targetUser.crate_custody_balance = newBalance;
+    targetUser.last_crate_issue_date = nextIssueDate;
+    targetUser.last_crate_return_date = nextReturnDate;
+
+    let updatedDist: DistributorInstitution | null = null;
+    if (resolvedHolder.linkedDistributor) {
+      const linked = resolvedHolder.linkedDistributor;
+      updatedDist = {
+        ...linked,
+        crate_custody_balance: newBalance,
+        last_crate_issue_date: nextIssueDate,
+        last_crate_return_date: nextReturnDate,
+      };
+      inMemoryDb.distributors = (inMemoryDb.distributors || []).map((d) =>
+        d.id === linked.id ? updatedDist! : d
+      );
+    }
+
+    inMemoryDb.returnableAssetLedger = upsertReturnableAssetLedgerEntries(
+      inMemoryDb.returnableAssetLedger || [],
+      entries
+    );
+
+    if (shouldWriteFirestore && db) {
+      const userDocId = targetUser.firestore_doc_id || targetUser.id;
+      await Promise.all([
+        setDoc(
+          doc(db, 'users', userDocId),
+          stripUndefined({
+            crate_custody_balance: newBalance,
+            last_crate_issue_date: nextIssueDate,
+            last_crate_return_date: nextReturnDate,
+          }),
+          { merge: true }
+        ),
+        ...(updatedDist
+          ? [setDoc(doc(db, 'distributors', updatedDist.id), stripUndefined(updatedDist), { merge: true })]
+          : []),
+        ...entries.map((entry) =>
+          setDoc(doc(db, 'returnable_asset_ledger', entry.id), stripUndefined(entry), { merge: true })
+        ),
+      ]).catch((err) => console.error('[DATABASE] Firestore user crate sync error:', err));
+    }
+    return;
+  }
+
+  if (resolvedHolder.kind === 'DISTRIBUTOR_INSTITUTION') {
+    const targetDist = resolvedHolder.distributor;
+    const currentBal = targetDist.crate_custody_balance || 0;
+    const { newBalance, entries } = buildOrderCrateLedgerEntries({
+      order,
+      holderType: 'DISTRIBUTOR',
+      holderId: targetDist.id,
+      holderName: targetDist.name,
+      currentBalance: currentBal,
+      cratesIssued: ci,
+      cratesReturned: cr,
+      dispatchPointId: dpId,
+      actorUserId,
+      actorName,
+      nowIso,
+      deliveryNotes: order.delivery_notes || undefined,
+    });
+    const updatedDist: DistributorInstitution = {
+      ...targetDist,
+      crate_custody_balance: newBalance,
+      last_crate_issue_date: ci > 0 ? nowIso : targetDist.last_crate_issue_date ?? null,
+      last_crate_return_date: cr > 0 ? nowIso : targetDist.last_crate_return_date ?? null,
+    };
+    inMemoryDb.distributors = (inMemoryDb.distributors || []).map((d) =>
+      d.id === targetDist.id ? updatedDist : d
+    );
+    inMemoryDb.returnableAssetLedger = upsertReturnableAssetLedgerEntries(
+      inMemoryDb.returnableAssetLedger || [],
+      entries
+    );
+    if (shouldWriteFirestore && db) {
+      await Promise.all([
+        setDoc(doc(db, 'distributors', updatedDist.id), stripUndefined(updatedDist), { merge: true }),
+        ...entries.map((entry) =>
+          setDoc(doc(db, 'returnable_asset_ledger', entry.id), stripUndefined(entry), { merge: true })
+        ),
+      ]).catch((err) => console.error('[DATABASE] Firestore distributor crate sync error:', err));
+    }
+  }
+}
+
 export async function transitionDbOrderForward(
   orderId: string,
-  updates: Partial<Order>
+  updates: Partial<Order> & { crates_ledger_synced?: boolean }
 ): Promise<{
   success: boolean;
   conflict?: boolean;
@@ -1603,9 +1997,10 @@ export async function transitionDbOrderForward(
     return { success: false, error: 'Order not found.' };
   }
 
+  const { crates_ledger_synced: cratesAlreadySyncedByClient, ...cleanUpdates } = updates;
   const existingOrder = inMemoryDb.orders[existingIdx];
-  const targetDocId = existingOrder.firestore_doc_id || updates.firestore_doc_id || orderId;
-  const targetStatus = updates.status ? String(updates.status) : null;
+  const targetDocId = existingOrder.firestore_doc_id || cleanUpdates.firestore_doc_id || orderId;
+  const targetStatus = cleanUpdates.status ? String(cleanUpdates.status) : null;
 
   if (targetStatus) {
     const memRank = getOrderForwardStatusRank(existingOrder.status);
@@ -1644,7 +2039,7 @@ export async function transitionDbOrderForward(
             };
           }
         }
-        tx.set(docRef, stripUndefined({ ...updates, firestore_doc_id: targetDocId }), { merge: true });
+        tx.set(docRef, stripUndefined({ ...cleanUpdates, firestore_doc_id: targetDocId }), { merge: true });
         return { conflict: false as const };
       });
 
@@ -1662,21 +2057,31 @@ export async function transitionDbOrderForward(
       // Fallback to in-memory update check already passed above
     }
   } else if (db) {
-    setDoc(doc(db, 'orders', targetDocId), stripUndefined(updates), { merge: true }).catch((err) =>
+    setDoc(doc(db, 'orders', targetDocId), stripUndefined(cleanUpdates), { merge: true }).catch((err) =>
       console.error('[DATABASE] Firestore update order error:', err)
     );
   }
 
   const nextOrder = stripUndefined({
     ...existingOrder,
-    ...updates,
+    ...cleanUpdates,
     firestore_doc_id: targetDocId,
   }) as Order;
   inMemoryDb.orders[existingIdx] = nextOrder;
 
+  if (nextOrder.status === 'DELIVERED') {
+    await syncDbOrderDeliveryCrates(nextOrder, {
+      alreadySyncedByClient: Boolean(cratesAlreadySyncedByClient),
+    });
+  }
+
   if (isSalesRepOrderDispatchedForRemittance(nextOrder)) {
     recordDbSalesRepStockPickupDebitIfMissing(nextOrder, 'Dispatch Update');
   }
+  publishDbAccountSummaryForUserIds(
+    [nextOrder.retailer_id, nextOrder.created_by_user_id, nextOrder.commission_agent_id, nextOrder.distributor_id],
+    nextOrder.tenant_id
+  ).catch(() => {});
 
   return { success: true, order: nextOrder };
 }
@@ -1989,6 +2394,12 @@ export function verifyAndApproveDbOrder(
       setDoc(doc(db, 'workflow_notifications', n.id), n, { merge: true }).catch(() => {});
     });
   }
+
+  publishDbAccountSummaryForUserIds(
+    [sanitizedOrder.retailer_id, sanitizedOrder.created_by_user_id, sanitizedOrder.commission_agent_id],
+    sanitizedOrder.tenant_id,
+    now
+  ).catch(() => {});
 
   return { success: true, order: sanitizedOrder };
 }
@@ -2821,7 +3232,7 @@ export async function approveCreditNoteRequestInDb(params: {
         fund_shortage_after: matchedParty.fund_shortage,
         is_credit_note_discount: true,
         credit_note_number: reqItem.credit_note_number,
-        notes: `Credit Note #${reqItem.credit_note_number} approved by ${actorUser.name} (${actorUser.role}): ${reqItem.reason}`,
+        notes: `Credit Note #${reqItem.credit_note_number}${reqItem.reason ? ` · ${reqItem.reason}` : ''}`,
         created_by_user_id: actorUser.id,
         created_by_name: actorUser.name,
         created_at: now,
@@ -2893,6 +3304,16 @@ export async function approveCreditNoteRequestInDb(params: {
       }
     }
   }
+
+  const affectedUserIds: Array<string | null | undefined> = [
+    ...(matchedParty ? matchedParty.matchIds : []),
+    updatedInvoice?.retailer_id,
+    updatedInvoice?.cfs_user_id,
+    updatedOrder?.commission_agent_id,
+    updatedOrder?.created_by_user_id,
+    ...changedMarginEntries.map((me) => me.cfs_user_id),
+  ];
+  await publishDbAccountSummaryForUserIds(affectedUserIds, tenantId, now);
 
   return {
     success: true,
@@ -3407,7 +3828,12 @@ export async function verifyB2BPaymentInDb(params: {
       credit_note_number: null,
       notes:
         existingCanonical?.notes ||
-        `Payment #${verifiedPayment.payment_number} verified (${verifiedPayment.payment_mode}${verifiedPayment.reference_number ? ` • ${verifiedPayment.reference_number}` : ''})${evaluation.hasMismatch ? ` [Verified ₹${evaluation.verifiedAmount} vs Submitted ₹${submittedAmount}]` : ''}`,
+        formatCleanPaymentDescription({
+          paymentMode: verifiedPayment.payment_mode,
+          referenceNumber: verifiedPayment.reference_number,
+          submittedAmount,
+          verifiedAmount: evaluation.verifiedAmount,
+        }),
       created_by_user_id: existingCanonical?.created_by_user_id || actorUser.id,
       created_by_name: existingCanonical?.created_by_name || actorUser.name,
       created_at: existingCanonical?.created_at || now,
@@ -3458,6 +3884,12 @@ export async function verifyB2BPaymentInDb(params: {
       ),
     ]);
   }
+
+  const affectedUserIds: Array<string | null | undefined> = [
+    verifiedPayment.retailer_id,
+    ...changedMarginEntries.map((me) => me.cfs_user_id),
+  ];
+  await publishDbAccountSummaryForUserIds(affectedUserIds, tenantId, now);
 
   return {
     success: true,
@@ -3598,10 +4030,15 @@ export async function createB2BPaymentInDb(params: {
       fund_shortage_after: matchedParty?.fund_shortage ?? 0,
       is_credit_note_discount: false,
       credit_note_number: null,
-      notes: `Verified payment #${normalizedPay.payment_number} (${normalizedPay.payment_mode}${normalizedPay.reference_number ? ` • ${normalizedPay.reference_number}` : ''})`,
+      notes: formatCleanPaymentDescription({
+        paymentMode: normalizedPay.payment_mode,
+        referenceNumber: normalizedPay.reference_number,
+        submittedAmount: normalizedPay.submitted_amount ?? normalizedPay.amount,
+        verifiedAmount: normalizedPay.verified_amount ?? normalizedPay.amount,
+      }),
       created_by_user_id: normalizedPay.verified_by_user_id || actorUser.id,
       created_by_name: normalizedPay.collector_name || actorUser.name,
-      created_at: normalizedPay.verified_at || normalizedPay.payment_date || new Date().toISOString(),
+      created_at: ensureFullISO(normalizedPay.verified_at || normalizedPay.created_at || normalizedPay.payment_date),
     });
 
     const removeSet = new Set([ledgerId, ...duplicateDocIdsToDelete]);
@@ -3641,6 +4078,12 @@ export async function createB2BPaymentInDb(params: {
       ),
     ]);
   }
+
+  const affectedUserIds: Array<string | null | undefined> = [
+    normalizedPay.retailer_id,
+    ...changedMarginEntries.map((me) => me.cfs_user_id),
+  ];
+  await publishDbAccountSummaryForUserIds(affectedUserIds, tenantId);
 
   return {
     success: true,
@@ -4272,6 +4715,16 @@ export async function rejectStockCorrectionRequestInDb(params: {
 // DEDICATED CFS (COMMISSION_AGENT) MARGIN LEDGER & PAYOUT WORKFLOW HELPERS
 // ---------------------------------------------------------------------------
 
+function getServerInvoiceNetPayable(inv: Invoice): number {
+  if (inv.gross_amount !== undefined) {
+    return Math.max(0, round2Margin(Number(inv.total_amount) || 0));
+  }
+  const cnDiscount = inv.is_credit_note_discount
+    ? Math.max(0, Number(inv.credit_note_discount_amount) || 0)
+    : 0;
+  return Math.max(0, round2Margin((Number(inv.total_amount) || 0) - cnDiscount));
+}
+
 function applyVerifiedPaymentToServerInvoices(
   payment: Payment,
   explicitAllocations?: PaymentAllocation[]
@@ -4285,11 +4738,15 @@ function applyVerifiedPaymentToServerInvoices(
   }
 
   const tenantId = payment.tenant_id || 'tenant_ms_enterprises';
+  const tenantOrders = inMemoryDb.orders.filter((o) => !tenantId || o.tenant_id === tenantId);
+  const ordersById = new Map<string, Order>();
+  tenantOrders.forEach((o) => ordersById.set(o.id, o));
+
   const partyRecords = buildPartyCreditRecords({
     retailers: inMemoryDb.retailers.filter((r) => !tenantId || r.tenant_id === tenantId),
     distributors: inMemoryDb.distributors.filter((d) => !tenantId || d.tenant_id === tenantId),
     users: inMemoryDb.users.filter((u) => !tenantId || u.tenant_id === tenantId),
-    orders: inMemoryDb.orders.filter((o) => !tenantId || o.tenant_id === tenantId),
+    orders: tenantOrders,
     invoices: inMemoryDb.invoices.filter((i) => !tenantId || i.tenant_id === tenantId),
     payments: inMemoryDb.payments.filter((p) => !tenantId || p.tenant_id === tenantId),
     defaultCreditLimit: inMemoryDb.tenantSettings[tenantId]?.credit_limit_default ?? 50000,
@@ -4308,11 +4765,12 @@ function applyVerifiedPaymentToServerInvoices(
 
   const allocateToInv = (inv: Invoice, requestedAmount: number) => {
     if (remainingBudget <= 0 || requestedAmount <= 0) return;
-    const netTotal = Math.max(0, round2Margin(Number(inv.total_amount) || 0));
+    if (inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL') return;
+    const netTotal = getServerInvoiceNetPayable(inv);
     const alreadyAdded = deltaByInvoiceId.get(inv.id) || 0;
     const currentPaid = (Number(inv.paid_amount) || 0) + alreadyAdded;
     const invDue = Math.max(0, round2Margin(netTotal - currentPaid));
-    if (invDue <= 0) return;
+    if (invDue <= 0.005) return;
     const applied = round2Margin(Math.min(remainingBudget, invDue, requestedAmount));
     if (applied <= 0) return;
     deltaByInvoiceId.set(inv.id, round2Margin(alreadyAdded + applied));
@@ -4338,11 +4796,19 @@ function applyVerifiedPaymentToServerInvoices(
     if (remainingBudget > 0 && matchIdSet.size > 0) {
       const openInvoices = (inMemoryDb.invoices || [])
         .filter((inv) => {
-          if (!inv.retailer_id || !matchIdSet.has(inv.retailer_id)) return false;
+          if (inv.tenant_id && payment.tenant_id && inv.tenant_id !== payment.tenant_id) return false;
           if (inv.status === 'PAID') return false;
-          const netTotal = Math.max(0, round2Margin(Number(inv.total_amount) || 0));
+          if (inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL') return false;
+          const belongs = doesInvoiceBelongToPartySet({
+            invoice: inv,
+            matchIdSet,
+            partyRole: matchedParty?.role,
+            ordersById,
+          });
+          if (!belongs) return false;
+          const netTotal = getServerInvoiceNetPayable(inv);
           const alreadyAdded = deltaByInvoiceId.get(inv.id) || 0;
-          return netTotal - ((Number(inv.paid_amount) || 0) + alreadyAdded) > 0;
+          return netTotal - ((Number(inv.paid_amount) || 0) + alreadyAdded) > 0.005;
         })
         .sort((a, b) => (a.invoice_date || '').localeCompare(b.invoice_date || '') || a.id.localeCompare(b.id));
       for (const inv of openInvoices) {
@@ -4357,11 +4823,28 @@ function applyVerifiedPaymentToServerInvoices(
     inMemoryDb.invoices = (inMemoryDb.invoices || []).map((inv) => {
       const added = deltaByInvoiceId.get(inv.id);
       if (!added) return inv;
-      const netTotal = Math.max(0, round2Margin(Number(inv.total_amount) || 0));
+      const netTotal = getServerInvoiceNetPayable(inv);
       const newPaid = Math.min(netTotal, round2Margin((Number(inv.paid_amount) || 0) + added));
       const newStatus: Invoice['status'] =
-        newPaid >= netTotal ? 'PAID' : newPaid > 0 ? 'PARTIAL' : inv.status;
-      const updated = stripUndefined({ ...inv, paid_amount: newPaid, status: newStatus });
+        newPaid >= netTotal - 0.005 ? 'PAID' : newPaid > 0 ? 'PARTIAL' : inv.status;
+      const nextRetailerId =
+        inv.retailer_id ||
+        matchedParty?.id ||
+        inv.cfs_user_id ||
+        payment.retailer_id ||
+        '';
+      const nextCfsUserId =
+        inv.cfs_user_id ||
+        (matchedParty?.role === 'COMMISSION_AGENT' || matchedParty?.category === 'CFS'
+          ? matchedParty.id
+          : null);
+      const updated = stripUndefined({
+        ...inv,
+        retailer_id: nextRetailerId,
+        cfs_user_id: nextCfsUserId,
+        paid_amount: newPaid,
+        status: newStatus,
+      });
       updatedInvoices.push(updated);
       return updated;
     });
@@ -4432,7 +4915,15 @@ export async function accrueCfsMarginForInvoiceInDb(params: {
     return { success: true, entry: null };
   }
 
-  const existingEntry = (inMemoryDb.cfsMarginLedger || []).find((e) => e.id === `cml_inv_${invoice.id}`);
+  const canonicalAccrualId = getCanonicalCfsMarginAccrualId(invoice.id);
+  const legacyAccrualId = `cml_inv_${invoice.id}`;
+  const existingEntry = (inMemoryDb.cfsMarginLedger || []).find(
+    (e) =>
+      e.id === canonicalAccrualId ||
+      e.id === legacyAccrualId ||
+      (e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.invoice_id === invoice.id)
+  );
+  const nowIso = new Date().toISOString();
   const entry = stripUndefined(
     buildCfsMarginAccrualEntry({
       invoice: { ...invoice, cfs_user_id: invoice.cfs_user_id || cfsUser.id },
@@ -4441,22 +4932,41 @@ export async function accrueCfsMarginForInvoiceInDb(params: {
       companies: inMemoryDb.companies || [],
       existingEntry: existingEntry || null,
       createdByUser: actorUser,
-      nowIso: new Date().toISOString(),
+      nowIso,
     })
   );
 
   inMemoryDb.cfsMarginLedger = deduplicateCfsMarginLedger([
     entry,
-    ...(inMemoryDb.cfsMarginLedger || []).filter((e) => e.id !== entry.id),
+    ...(inMemoryDb.cfsMarginLedger || []).filter(
+      (e) =>
+        e.id !== entry.id &&
+        e.id !== legacyAccrualId &&
+        !(e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.invoice_id === invoice.id)
+    ),
   ]);
 
   const db = getFirestoreDb();
   if (db) {
+    const resolvedRetailerId = invoice.retailer_id || cfsUser.id;
     await Promise.all([
-      setDoc(doc(db, 'invoices', invoice.id), stripUndefined({ ...invoice, cfs_user_id: cfsUser.id }), { merge: true }),
+      setDoc(
+        doc(db, 'invoices', invoice.id),
+        stripUndefined({ ...invoice, retailer_id: resolvedRetailerId, cfs_user_id: cfsUser.id }),
+        { merge: true }
+      ),
       setDoc(doc(db, 'cfs_margin_ledger', entry.id), entry, { merge: true }),
+      existingEntry && existingEntry.id !== entry.id
+        ? deleteDoc(doc(db, 'cfs_margin_ledger', existingEntry.id)).catch(() => {})
+        : Promise.resolve(),
     ]);
   }
+
+  await publishDbAccountSummaryForUserIds(
+    [cfsUser.id, invoice.retailer_id, order?.commission_agent_id],
+    invoice.tenant_id || cfsUser.tenant_id,
+    nowIso
+  );
 
   return { success: true, entry };
 }
@@ -4543,7 +5053,8 @@ export async function createMarginPayoutRequestInDb(params: {
 
   const now = new Date().toISOString();
   const tenantId = cfsUser.tenant_id || actorUser.tenant_id || 'tenant_ms_enterprises';
-  const requestId = requestPayload?.id || `mpr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+  const rawReqId = String(requestPayload?.id || `mpr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`).trim();
+  const requestId = rawReqId.startsWith('mpr_') ? rawReqId : `mpr_${rawReqId}`;
   const requestNumber =
     requestPayload?.request_number || `MPR-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
   const totalGross = round2Margin(selectedEntries.reduce((s, e) => s + (Number(e.gross_order_amount) || 0), 0));
@@ -4565,6 +5076,7 @@ export async function createMarginPayoutRequestInDb(params: {
     invoice_ids: Array.from(new Set(selectedEntries.map((e) => e.invoice_id).filter(Boolean) as string[])),
     total_gross_amount: totalGross,
     total_margin_amount: totalMargin,
+    total_payout_amount: totalMargin,
     status: 'PENDING_ADMIN_APPROVAL',
     requested_by_user_id: actorUser.id,
     requested_by_name: actorUser.name,
@@ -4611,6 +5123,8 @@ export async function createMarginPayoutRequestInDb(params: {
     ]);
   }
 
+  await publishDbAccountSummaryForUserIds([cfsUser.id], tenantId, now);
+
   return { success: true, request: newReq };
 }
 
@@ -4633,11 +5147,19 @@ export async function approveMarginPayoutRequestInDb(params: {
   }
 
   const db = getFirestoreDb();
-  let reqObj = (inMemoryDb.marginPayoutRequests || []).find((r) => r.id === requestId);
+  const canonicalLookupId = requestId.startsWith('mpr_') ? requestId : `mpr_${requestId}`;
+  let reqObj = (inMemoryDb.marginPayoutRequests || []).find(
+    (r) => r.id === requestId || r.id === canonicalLookupId
+  );
   if (!reqObj && db) {
     try {
       const snap = await getDoc(doc(db, 'margin_payout_requests', requestId));
-      if (snap.exists()) reqObj = normalizeMarginPayoutRequest(snap.id, snap.data());
+      if (snap.exists()) {
+        reqObj = normalizeMarginPayoutRequest(snap.id, snap.data());
+      } else if (canonicalLookupId !== requestId) {
+        const canonSnap = await getDoc(doc(db, 'margin_payout_requests', canonicalLookupId));
+        if (canonSnap.exists()) reqObj = normalizeMarginPayoutRequest(canonSnap.id, canonSnap.data());
+      }
     } catch {
       // ignore
     }
@@ -4666,15 +5188,31 @@ export async function approveMarginPayoutRequestInDb(params: {
   ];
 
   const idSet = new Set(approvedReq.ledger_entry_ids || []);
+  const invoiceIdSet = new Set(approvedReq.invoice_ids || []);
   const updatedEntries: CfsMarginLedgerEntry[] = [];
-  inMemoryDb.cfsMarginLedger = (inMemoryDb.cfsMarginLedger || []).map((e) => {
-    if (idSet.has(e.id) || e.payout_request_id === approvedReq.id) {
-      const next = stripUndefined({ ...e, status: 'APPROVED_FOR_PAYOUT' as const, updated_at: now });
-      updatedEntries.push(next);
-      return next;
-    }
-    return e;
-  });
+  const staleLedgerDocIds: string[] = [];
+  inMemoryDb.cfsMarginLedger = deduplicateCfsMarginLedger(
+    (inMemoryDb.cfsMarginLedger || []).map((e) => {
+      const matchesReq =
+        idSet.has(e.id) ||
+        (e.invoice_id ? invoiceIdSet.has(e.invoice_id) : false) ||
+        e.payout_request_id === approvedReq.id;
+      if (matchesReq && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
+        const canonicalId = e.invoice_id ? getCanonicalCfsMarginAccrualId(e.invoice_id) : e.id;
+        if (e.id !== canonicalId) staleLedgerDocIds.push(e.id);
+        const next = stripUndefined({
+          ...e,
+          id: canonicalId,
+          payout_request_id: approvedReq.id,
+          status: 'APPROVED_FOR_PAYOUT' as const,
+          updated_at: now,
+        });
+        updatedEntries.push(next);
+        return next;
+      }
+      return e;
+    })
+  );
 
   const notif: WorkflowNotification = stripUndefined({
     id: `notif_mpr_app_${approvedReq.id}`,
@@ -4697,9 +5235,14 @@ export async function approveMarginPayoutRequestInDb(params: {
     await Promise.all([
       setDoc(doc(db, 'margin_payout_requests', approvedReq.id), approvedReq, { merge: true }),
       ...updatedEntries.map((e) => setDoc(doc(db, 'cfs_margin_ledger', e.id), e, { merge: true })),
+      ...Array.from(new Set(staleLedgerDocIds)).map((dupId) =>
+        deleteDoc(doc(db, 'cfs_margin_ledger', dupId)).catch(() => {})
+      ),
       setDoc(doc(db, 'workflow_notifications', notif.id), notif, { merge: true }),
     ]);
   }
+
+  await publishDbAccountSummaryForUserIds([approvedReq.cfs_user_id], approvedReq.tenant_id, now);
 
   return { success: true, request: approvedReq };
 }
@@ -4728,11 +5271,19 @@ export async function rejectMarginPayoutRequestInDb(params: {
   }
 
   const db = getFirestoreDb();
-  let reqObj = (inMemoryDb.marginPayoutRequests || []).find((r) => r.id === requestId);
+  const canonicalLookupId = requestId.startsWith('mpr_') ? requestId : `mpr_${requestId}`;
+  let reqObj = (inMemoryDb.marginPayoutRequests || []).find(
+    (r) => r.id === requestId || r.id === canonicalLookupId
+  );
   if (!reqObj && db) {
     try {
       const snap = await getDoc(doc(db, 'margin_payout_requests', requestId));
-      if (snap.exists()) reqObj = normalizeMarginPayoutRequest(snap.id, snap.data());
+      if (snap.exists()) {
+        reqObj = normalizeMarginPayoutRequest(snap.id, snap.data());
+      } else if (canonicalLookupId !== requestId) {
+        const canonSnap = await getDoc(doc(db, 'margin_payout_requests', canonicalLookupId));
+        if (canonSnap.exists()) reqObj = normalizeMarginPayoutRequest(canonSnap.id, canonSnap.data());
+      }
     } catch {
       // ignore
     }
@@ -4762,20 +5313,29 @@ export async function rejectMarginPayoutRequestInDb(params: {
   ];
 
   const idSet = new Set(rejectedReq.ledger_entry_ids || []);
+  const invoiceIdSet = new Set(rejectedReq.invoice_ids || []);
   const revertedEntries: CfsMarginLedgerEntry[] = [];
-  inMemoryDb.cfsMarginLedger = (inMemoryDb.cfsMarginLedger || []).map((e) => {
-    if ((idSet.has(e.id) || e.payout_request_id === rejectedReq.id) && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
-      const next = stripUndefined({
-        ...e,
-        status: 'ELIGIBLE_FOR_PAYOUT' as const,
-        payout_request_id: null,
-        updated_at: now,
-      });
-      revertedEntries.push(next);
-      return next;
-    }
-    return e;
-  });
+  inMemoryDb.cfsMarginLedger = deduplicateCfsMarginLedger(
+    (inMemoryDb.cfsMarginLedger || []).map((e) => {
+      const matchesReq =
+        idSet.has(e.id) ||
+        (e.invoice_id ? invoiceIdSet.has(e.invoice_id) : false) ||
+        e.payout_request_id === rejectedReq.id;
+      if (matchesReq && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
+        const canonicalId = e.invoice_id ? getCanonicalCfsMarginAccrualId(e.invoice_id) : e.id;
+        const next = stripUndefined({
+          ...e,
+          id: canonicalId,
+          status: 'ELIGIBLE_FOR_PAYOUT' as const,
+          payout_request_id: null,
+          updated_at: now,
+        });
+        revertedEntries.push(next);
+        return next;
+      }
+      return e;
+    })
+  );
 
   const notif: WorkflowNotification = stripUndefined({
     id: `notif_mpr_rej_${rejectedReq.id}`,
@@ -4801,6 +5361,8 @@ export async function rejectMarginPayoutRequestInDb(params: {
       setDoc(doc(db, 'workflow_notifications', notif.id), notif, { merge: true }),
     ]);
   }
+
+  await publishDbAccountSummaryForUserIds([rejectedReq.cfs_user_id], rejectedReq.tenant_id, now);
 
   return { success: true, request: rejectedReq };
 }
@@ -4833,11 +5395,19 @@ export async function disburseMarginPayoutRequestInDb(params: {
   }
 
   const db = getFirestoreDb();
-  let reqObj = (inMemoryDb.marginPayoutRequests || []).find((r) => r.id === requestId);
+  const canonicalLookupId = requestId.startsWith('mpr_') ? requestId : `mpr_${requestId}`;
+  let reqObj = (inMemoryDb.marginPayoutRequests || []).find(
+    (r) => r.id === requestId || r.id === canonicalLookupId
+  );
   if (!reqObj && db) {
     try {
       const snap = await getDoc(doc(db, 'margin_payout_requests', requestId));
-      if (snap.exists()) reqObj = normalizeMarginPayoutRequest(snap.id, snap.data());
+      if (snap.exists()) {
+        reqObj = normalizeMarginPayoutRequest(snap.id, snap.data());
+      } else if (canonicalLookupId !== requestId) {
+        const canonSnap = await getDoc(doc(db, 'margin_payout_requests', canonicalLookupId));
+        if (canonSnap.exists()) reqObj = normalizeMarginPayoutRequest(canonSnap.id, canonSnap.data());
+      }
     } catch {
       // ignore
     }
@@ -4855,16 +5425,19 @@ export async function disburseMarginPayoutRequestInDb(params: {
 
   const now = new Date().toISOString();
   const mode = normalizeMarginPayoutMode(payoutMode);
-  const cleanDate = String(payoutDate || now.split('T')[0]).trim();
+  const cleanDate = ensureFullISO(payoutDate, now);
 
   const paidReq: MarginPayoutRequest = stripUndefined({
     ...reqObj,
+    total_payout_amount: reqObj.total_payout_amount ?? reqObj.total_margin_amount,
     status: 'PAID',
     disbursed_by_user_id: actorUser.id,
     disbursed_by_name: actorUser.name,
     payout_mode: mode,
     utr_number: cleanUtr,
+    utr_reference: cleanUtr,
     payout_date: cleanDate,
+    paid_at: now,
     notes: notes?.trim() || reqObj.notes || null,
     updated_at: now,
   });
@@ -4875,15 +5448,27 @@ export async function disburseMarginPayoutRequestInDb(params: {
   ];
 
   const idSet = new Set(paidReq.ledger_entry_ids || []);
+  const invoiceIdSet = new Set(paidReq.invoice_ids || []);
   const paidAccruals: CfsMarginLedgerEntry[] = [];
-  inMemoryDb.cfsMarginLedger = (inMemoryDb.cfsMarginLedger || []).map((e) => {
-    if ((idSet.has(e.id) || e.payout_request_id === paidReq.id) && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
+  const staleLedgerDocIds: string[] = [];
+  const updatedLedgerEntries = (inMemoryDb.cfsMarginLedger || []).map((e) => {
+    const matchesReq =
+      idSet.has(e.id) ||
+      (e.invoice_id ? invoiceIdSet.has(e.invoice_id) : false) ||
+      e.payout_request_id === paidReq.id;
+    if (matchesReq && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
+      const canonicalId = e.invoice_id ? getCanonicalCfsMarginAccrualId(e.invoice_id) : e.id;
+      if (e.id !== canonicalId) staleLedgerDocIds.push(e.id);
       const next = stripUndefined({
         ...e,
+        id: canonicalId,
+        payout_request_id: paidReq.id,
         status: 'PAID' as const,
         payout_mode: mode,
         utr_number: cleanUtr,
+        utr_reference: cleanUtr,
         payout_date: cleanDate,
+        paid_at: now,
         updated_at: now,
       });
       paidAccruals.push(next);
@@ -4905,7 +5490,7 @@ export async function disburseMarginPayoutRequestInDb(params: {
   );
   inMemoryDb.cfsMarginLedger = deduplicateCfsMarginLedger([
     debitEntry,
-    ...(inMemoryDb.cfsMarginLedger || []).filter((e) => e.id !== debitEntry.id),
+    ...updatedLedgerEntries.filter((e) => e.id !== debitEntry.id),
   ]);
 
   const notif: WorkflowNotification = stripUndefined({
@@ -4929,10 +5514,104 @@ export async function disburseMarginPayoutRequestInDb(params: {
     await Promise.all([
       setDoc(doc(db, 'margin_payout_requests', paidReq.id), paidReq, { merge: true }),
       ...paidAccruals.map((e) => setDoc(doc(db, 'cfs_margin_ledger', e.id), e, { merge: true })),
+      ...Array.from(new Set(staleLedgerDocIds)).map((dupId) =>
+        deleteDoc(doc(db, 'cfs_margin_ledger', dupId)).catch(() => {})
+      ),
       setDoc(doc(db, 'cfs_margin_ledger', debitEntry.id), debitEntry, { merge: true }),
       setDoc(doc(db, 'workflow_notifications', notif.id), notif, { merge: true }),
     ]);
   }
 
+  await publishDbAccountSummaryForUserIds([paidReq.cfs_user_id], paidReq.tenant_id, now);
+
   return { success: true, request: paidReq, debitEntry };
+}
+
+export async function deduplicateAndSyncCfsMarginLedgerInDb(tenantId?: string): Promise<{
+  success: boolean;
+  deletedCount: number;
+  upsertedCount: number;
+  updatedUsersCount: number;
+  entries: CfsMarginLedgerEntry[];
+}> {
+  const db = getFirestoreDb();
+  let rawCandidates: Array<{ docId: string; entry: CfsMarginLedgerEntry }> = [];
+  if (db) {
+    try {
+      const snap = await getDocs(collection(db, 'cfs_margin_ledger'));
+      rawCandidates = snap.docs
+        .map((d) => ({ docId: d.id, entry: normalizeCfsMarginLedgerEntry(d.id, d.data()) }))
+        .filter((cand) => !tenantId || !cand.entry.tenant_id || cand.entry.tenant_id === tenantId);
+    } catch {
+      rawCandidates = (inMemoryDb.cfsMarginLedger || [])
+        .filter((e) => !tenantId || !e.tenant_id || e.tenant_id === tenantId)
+        .map((entry) => ({ docId: entry.id, entry }));
+    }
+  } else {
+    rawCandidates = (inMemoryDb.cfsMarginLedger || [])
+      .filter((e) => !tenantId || !e.tenant_id || e.tenant_id === tenantId)
+      .map((entry) => ({ docId: entry.id, entry }));
+  }
+
+  const scopedInvoices = tenantId
+    ? (inMemoryDb.invoices || []).filter((i) => i.tenant_id === tenantId)
+    : inMemoryDb.invoices || [];
+  const scopedOrders = tenantId
+    ? (inMemoryDb.orders || []).filter((o) => o.tenant_id === tenantId)
+    : inMemoryDb.orders || [];
+  const scopedUsers = tenantId
+    ? (inMemoryDb.users || []).filter((u) => u.tenant_id === tenantId)
+    : inMemoryDb.users || [];
+  const scopedDists = tenantId
+    ? (inMemoryDb.distributors || []).filter((d) => d.tenant_id === tenantId)
+    : inMemoryDb.distributors || [];
+  const scopedCompanies = tenantId
+    ? (inMemoryDb.companies || []).filter((c) => c.tenant_id === tenantId)
+    : inMemoryDb.companies || [];
+
+  const reconciled = reconcileAndDeduplicateCfsMarginLedger({
+    entries: rawCandidates,
+    invoices: scopedInvoices,
+    orders: scopedOrders,
+    users: scopedUsers,
+    distributors: scopedDists,
+    companies: scopedCompanies,
+  });
+
+  const otherTenantEntries = (inMemoryDb.cfsMarginLedger || []).filter(
+    (e) => tenantId && e.tenant_id && e.tenant_id !== tenantId
+  );
+  inMemoryDb.cfsMarginLedger = deduplicateCfsMarginLedger([
+    ...reconciled.deduplicatedEntries,
+    ...otherTenantEntries,
+  ]);
+
+  if (db) {
+    const ops: Array<{ type: 'upsert' | 'delete'; docId: string; payload?: CfsMarginLedgerEntry }> = [];
+    reconciled.docsToUpsert.forEach((entry) => ops.push({ type: 'upsert', docId: entry.id, payload: stripUndefined(entry) }));
+    reconciled.docIdsToDelete.forEach((docId) => ops.push({ type: 'delete', docId }));
+    for (let i = 0; i < ops.length; i += 400) {
+      const batch = writeBatch(db);
+      ops.slice(i, i + 400).forEach((op) => {
+        const ref = doc(db, 'cfs_margin_ledger', op.docId);
+        if (op.type === 'upsert' && op.payload) {
+          batch.set(ref, op.payload, { merge: true });
+        } else if (op.type === 'delete') {
+          batch.delete(ref);
+        }
+      });
+      await batch.commit();
+    }
+  }
+
+  const cfsUserIds = scopedUsers.filter((u) => u.role === 'COMMISSION_AGENT').map((u) => u.id);
+  await publishDbAccountSummaryForUserIds(cfsUserIds, tenantId);
+
+  return {
+    success: true,
+    deletedCount: reconciled.docIdsToDelete.length,
+    upsertedCount: reconciled.docsToUpsert.length,
+    updatedUsersCount: cfsUserIds.length,
+    entries: reconciled.deduplicatedEntries,
+  };
 }

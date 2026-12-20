@@ -1,6 +1,6 @@
 # FIRESTORE_SCHEMA_CONTRACT.md
 
-**Version:** `1.8.0`  
+**Version:** `1.9.0`  
 **Shared Cloud Firestore Database:** `goroute-sfa-dms`  
 **Scope:** Canonical cross-repository contract between the **Web Portal (`React + Express`)** and the external **Android Mobile App (`Kotlin`)**.  
 **Rule of Precedence:** Both repositories MUST adhere strictly to the collection names, field keys, enum strings, and role invariants defined in this file. Never invent ad-hoc aliases (e.g., `order_type`, `source_role`, `ca_id`) without incrementing the contract version across **both** repositories.
@@ -187,9 +187,19 @@ Must ALWAYS be written explicitly on every new order:
     - When `DISPATCHER` records `issued_qty` on order lines during dispatch/delivery, post-delivery invoicing automatically bills **`issued_qty × Admin SKU Master GST-Inclusive PTR`** (`final_billable_amount`) while preserving `ordered_qty` (`quantity` / `original_items`) side-by-side.
     - Dispatcher typo correction requests enter `stock_correction_requests` (`PENDING_ADMIN_APPROVAL`), require `ADMIN` or `SUB_ADMIN` approval, block downward inward corrections below already-dispatched depot stock, block order dispatch corrections once `order.invoice_id != null` (or `status === 'INVOICED'`), append immutable `INWARD_CORRECTION`/`DISPATCH_CORRECTION` entries to `stock_ledger`, and atomically cascade pre-invoice `orders.issued_qty`, `final_billable_amount`, `dispatch_allocations`, Sales Rep `pending_remittance` or `party_ledger`, and mobile `ORDER_ISSUED_QTY_UPDATED` alerts.
 
+15. **Single Centralized Firestore Source of Truth (`users/{userId}.account_summary` & Deterministic Document IDs):**
+    - The Web Portal and Express Server atomically publish a live `account_summary` map onto `users/{userId}` via `setDoc(..., { account_summary }, { merge: true })` whenever orders, invoices, payments, credit notes, or CFS margin accruals/payouts change.
+    - The Android Mobile App MUST mirror `users/{userId}.account_summary` directly for live balances (`verified_order_value`, `gross_order_payable`, `total_liability`, `available_credit`, `credit_limit`, `remittance_collected`, `pending_remittance`, `margin_summary`) with zero local shadow recomputations.
+    - **Deterministic Document IDs (Zero `addDoc()`):** Every financial & workflow write MUST use deterministic IDs via `setDoc(..., { merge: true })`:
+      - `orders`: `ord_<id>` (or preserved legacy `#ORD-*` `firestore_doc_id`)
+      - `party_ledger`: `pl_<id>` (`pl_ord_debit_<orderId>`, `pl_pay_<paymentId>`, `pl_cn_<requestId>`)
+      - `cfs_margin_ledger`: `cml_<invoice_id>` for `ORDER_MARGIN_ACCRUED` (`cml_payout_<request_id>` for `PAYOUT_RELEASED`)
+      - `margin_payout_requests`: `mpr_<id>`
+    - **Explicit CFS Margin Rate Check:** A `COMMISSION_AGENT` MUST have `cfs_margin_rate_percent > 0` (or a positive company override in `cfs_company_margin_rates`) configured in Setup &gt; Users; invoicing is blocked if unconfigured.
+
 ---
 
-## 4. Collection Document Schemas (`v1.7.0`)
+## 4. Collection Document Schemas (`v1.9.0`)
 
 ### A. `users/{docId}` — Example: `SALES_EXECUTIVE`
 ```json
@@ -215,7 +225,30 @@ Must ALWAYS be written explicitly on every new order:
 ```
 *For `COMMISSION_AGENT` or `DISTRIBUTOR` ONLY:* include `"credit_gate_enabled": true`, `"credit_limit": 50000`, `"current_outstanding": 0`, etc.
 *For `COMMISSION_AGENT` (CFS) ONLY:* include `"cfs_margin_rate_percent": 2.5`, optional `"cfs_company_margin_rates": { "<companyId>": 3.0 }`, and `"cfs_payout_cycle": "WEEKLY" | "BI_WEEKLY" | "MONTHLY"`.
-*Note on CFS Ledger Separation:* `party_ledger` always records 100% gross billed receivables; CFS margins accrue exclusively in `cfs_margin_ledger` (`cml_inv_<invoiceId>`) at `LOCKED_UNPAID_INVOICE` and unlock to `ELIGIBLE_FOR_PAYOUT` only once the gross invoice reaches `PAID` (`paid_amount >= total_amount`). Mobile `GET /api/mobile/credit-profile/:userId` and live Firestore profile fetches return `cfs_margin_summary`, `cfs_margin_ledger`, and `margin_payout_requests` for `COMMISSION_AGENT` users.
+*Canonical Real-Time `account_summary` Map (Published on `users/{userId}` for Android Mirror):*
+```json
+"account_summary": {
+  "verified_order_value": 52000,
+  "gross_order_payable": 52000,
+  "total_liability": 12000,
+  "available_credit": 38000,
+  "credit_limit": 50000,
+  "remittance_collected": 40000,
+  "pending_remittance": 12000,
+  "margin_summary": {
+    "total_earned": 1390,
+    "locked_margin": 150,
+    "eligible_margin": 690,
+    "pending_approval_margin": 0,
+    "approved_margin": 0,
+    "paid_margin": 550,
+    "margin_rate_percent": 2.5,
+    "payout_cycle": "WEEKLY"
+  },
+  "updated_at": "2026-12-01T12:00:00.000Z"
+}
+```
+*Note on CFS Ledger Separation:* `party_ledger` always records 100% gross billed receivables; CFS margins accrue exclusively in `cfs_margin_ledger` (`cml_<invoiceId>`) at `LOCKED_UNPAID_INVOICE` and unlock to `ELIGIBLE_FOR_PAYOUT` only once the gross invoice reaches `PAID` (`paid_amount >= total_amount`). Mobile `GET /api/mobile/credit-profile/:userId` and live `users/{userId}.account_summary` return identical real-time figures.
 
 ### B. `orders/{docId}` — Example: `SALES_EXECUTIVE` Order
 ```json
@@ -506,7 +539,7 @@ Must ALWAYS be written explicitly on every new order:
 ### L. `cfs_margin_ledger/{docId}` — Example: Locked & Unlocked CFS Margin Accrual / Payout Debit
 ```json
 {
-  "id": "cml_inv_inv_1795040000001",
+  "id": "cml_inv_1795040000001",
   "tenant_id": "tenant_ms_enterprises",
   "cfs_user_id": "usr_cfs_001",
   "cfs_user_code": "CFS-001",
@@ -522,10 +555,13 @@ Must ALWAYS be written explicitly on every new order:
   "retailer_name": "Verma Dairy Mart",
   "gross_order_amount": 22000,
   "margin_rate_percent": 2.27,
+  "earned_margin": 500,
   "credit_amount": 500,
   "debit_amount": 0,
   "status": "ELIGIBLE_FOR_PAYOUT",
   "payout_request_id": null,
+  "utr_reference": null,
+  "paid_at": null,
   "unlocked_at": "2026-11-24T11:20:00.000Z",
   "created_at": "2026-11-22T17:00:00.000Z"
 }
@@ -541,11 +577,12 @@ Must ALWAYS be written explicitly on every new order:
   "cfs_user_code": "CFS-001",
   "cfs_name": "Kisan Agro CFS",
   "payout_cycle": "WEEKLY",
-  "ledger_entry_ids": ["cml_inv_inv_1795040000001"],
+  "ledger_entry_ids": ["cml_inv_1795040000001"],
   "order_ids": ["ord_cfs_101"],
   "invoice_ids": ["inv_1795040000001"],
   "total_gross_amount": 22000,
   "total_margin_amount": 500,
+  "total_payout_amount": 500,
   "status": "PENDING_ADMIN_APPROVAL",
   "requested_by_user_id": "usr_acc_1",
   "requested_by_name": "Ramesh Accountant",
@@ -557,7 +594,9 @@ Must ALWAYS be written explicitly on every new order:
   "rejection_reason": null,
   "payout_mode": null,
   "utr_number": null,
-  "payout_date": null
+  "utr_reference": null,
+  "payout_date": null,
+  "paid_at": null
 }
 ```
 
@@ -566,9 +605,11 @@ Must ALWAYS be written explicitly on every new order:
 ## 5. Cross-Repository Synchronization Workflow
 
 1. **Single Contract Change Rule:** Any new collection, field, enum value, or business invariant MUST be updated in `FIRESTORE_SCHEMA_CONTRACT.md` **first** before writing client/server code in either repo.
-2. **Copy-Pin Parity:** Copy the updated `FIRESTORE_SCHEMA_CONTRACT.md` verbatim into the root of **both** repositories (`web-portal/FIRESTORE_SCHEMA_CONTRACT.md` and `mobile-app/FIRESTORE_SCHEMA_CONTRACT.md`) with identical version numbers (`v1.8.0`).
-3. **Reader-First Rollout:** Web Portal & Express Server deploy first so `is_central_warehouse`, `inward_receipts`, `dispatch_allocations`, `stock_transfers`, `stock_correction_requests`, `cfs_margin_ledger`, `margin_payout_requests`, `INWARD_CORRECTION`/`DISPATCH_CORRECTION`, `issued_qty`, and `DISPATCHER` `platform: "BOTH"` are active before rolling Mobile App updates.
+2. **Copy-Pin Parity:** Copy the updated `FIRESTORE_SCHEMA_CONTRACT.md` verbatim into the root of **both** repositories (`web-portal/FIRESTORE_SCHEMA_CONTRACT.md` and `mobile-app/FIRESTORE_SCHEMA_CONTRACT.md`) with identical version numbers (`v1.9.0`).
+3. **Reader-First Rollout:** Web Portal & Express Server deploy first so `is_central_warehouse`, `inward_receipts`, `dispatch_allocations`, `stock_transfers`, `stock_correction_requests`, `cfs_margin_ledger`, `margin_payout_requests`, `users/{userId}.account_summary`, `INWARD_CORRECTION`/`DISPATCH_CORRECTION`, `issued_qty`, and `DISPATCHER` `platform: "BOTH"` are active before rolling Mobile App updates.
 4. **Pre-Release Checklist for Mobile & Web:**
+   - [ ] Confirm `users/{userId}.account_summary` is published atomically on all order, invoice, payment, credit note, and CFS margin mutations and mirrored directly on Android with zero shadow calculations.
+   - [ ] Confirm all financial/ledger writes use deterministic doc IDs (`cml_<invoice_id>`, `cml_payout_<request_id>`, `mpr_<id>`, `ord_<id>`, `pl_<id>`) via `setDoc(..., { merge: true })` and zero `addDoc()`.
    - [ ] Verify all enum strings match Section 2 verbatim (including `CLOSING_TRANSFER_OUT`, `CLOSING_TRANSFER_IN`, `INWARD_CORRECTION`, `DISPATCH_CORRECTION`, `LOCKED_UNPAID_INVOICE`, `ELIGIBLE_FOR_PAYOUT`, `APPROVED_FOR_PAYOUT`, `MARGIN_PAYOUT_REQUESTED`, `MARGIN_PAYOUT_APPROVED`, `MARGIN_PAYOUT_REJECTED`, `MARGIN_PAYOUT_PAID`).
    - [ ] Confirm `OFC-01` (`LSL Sector -11 Office`) carries `is_central_warehouse: true` and `KNP-02`, `SCP-03`, `HBP-04`, `NJP-05` carry `false`.
    - [ ] Confirm `DISPATCHER` (`DISP-XXX`) authenticates on Web & Android (`platform: "BOTH"`) with zero OTP prompts on login or handover.

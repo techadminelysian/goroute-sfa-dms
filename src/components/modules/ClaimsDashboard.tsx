@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useAppStore } from '../../data/store';
 import { KPICard } from '../common/KPICard';
+import { PageHeader } from '../common/PageHeader';
+import { formatINR } from '../../utils/currency';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import {
   FileCheck2,
@@ -44,45 +46,38 @@ export const ClaimsDashboard: React.FC = () => {
   const settledClaimAmount = filteredClaims
     .filter((c) => c.status === 'SETTLED')
     .reduce((sum, c) => sum + c.claim_amount, 0);
+  const settledClaimsCount = filteredClaims.filter((c) => c.status === 'SETTLED').length;
+  const openClaimsCount = filteredClaims.filter((c) => c.status !== 'SETTLED' && c.status !== 'REJECTED').length;
   const leakageFlaggedCount = filteredClaims.filter((c) => c.is_leakage_flagged).length;
 
   return (
     <div className="space-y-6">
-      {/* Module Title Header */}
-      <div className={`flex flex-wrap items-center justify-between gap-4 ${THEME_CLASSES.card} p-4`}>
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-warning-fg uppercase tracking-wider mb-1">
-            <FileCheck2 size={16} /> Module 3 — Principal Claims Lifecycle & Auto-Leakage Safeguard
-          </div>
-          <h1 className={THEME_CLASSES.heading1}>
-            Principal Company Claims & Scheme Margin Recovery
-          </h1>
-          <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-            Auto-leakage flag active: Below-cost SKUs invoiced without matching claim or outside {activeTenantSettings.claim_recoverable_days}-day window are flagged automatically.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
+      {/* Unified Module Header */}
+      <PageHeader
+        icon={FileCheck2}
+        title="Principal Company Claims & Scheme Margin Recovery"
+        subtitle={`Auto-leakage flag active: below-cost SKUs invoiced without a matching claim or outside the ${activeTenantSettings.claim_recoverable_days}-day window are flagged automatically.`}
+        actions={
           <span className={THEME_CLASSES.badgePending}>
             <ShieldAlert size={13} /> Recoverable Window: {activeTenantSettings.claim_recoverable_days} Days
           </span>
-        </div>
-      </div>
+        }
+      />
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KPICard
           title="Total Claims Receivable"
-          value={`₹${totalClaimAmount.toLocaleString('en-IN')}`}
-          delta={{ value: '+11.4%', isPositive: true, label: 'vs last month' }}
+          value={formatINR(totalClaimAmount)}
+          delta={{ value: `${openClaimsCount} open`, isPositive: openClaimsCount === 0, label: 'pending settlement' }}
           icon={FileCheck2}
           subtext="From principal companies"
           accentColor="#f59e0b"
         />
         <KPICard
           title="Settled & Recovered"
-          value={`₹${settledClaimAmount.toLocaleString('en-IN')}`}
-          delta={{ value: '+24.0%', isPositive: true, label: 'credit notes received' }}
+          value={formatINR(settledClaimAmount)}
+          delta={{ value: `${settledClaimsCount} settled`, isPositive: true, label: 'credit notes received' }}
           icon={CheckCircle2}
           subtext="Bank/credit settled"
           accentColor="#059669"
@@ -90,7 +85,7 @@ export const ClaimsDashboard: React.FC = () => {
         <KPICard
           title="Auto-Leakage Risk Flags"
           value={leakageFlaggedCount}
-          delta={{ value: '-12.5%', isPositive: true, label: 'unmatched margins' }}
+          delta={{ value: `${leakageFlaggedCount} flagged`, isPositive: leakageFlaggedCount === 0, label: 'unmatched margins' }}
           icon={AlertTriangle}
           subtext="Selling price < Landing"
           badge="Audit Flag"
@@ -99,7 +94,7 @@ export const ClaimsDashboard: React.FC = () => {
         <KPICard
           title="Principal Companies Tracked"
           value={companies.length}
-          delta={{ value: '100%', isPositive: true, label: 'configured in tenant' }}
+          delta={{ value: `${companies.length} active`, isPositive: true, label: 'configured in tenant' }}
           icon={Building}
           subtext="C&F / SS / TCD principals"
         />

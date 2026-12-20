@@ -167,7 +167,7 @@ export const THEME_CLASSES = {
   navInactive:
     'text-sidebar-fg hover:text-white hover:bg-sidebar-surface border border-transparent font-medium rounded-lg transition-colors',
   headerBar:
-    'sticky top-0 z-40 shrink-0 bg-header-bg border-b border-header-border shadow-[var(--shadow-header)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-fg',
+    'sticky top-0 z-40 shrink-0 h-14 bg-header-bg border-b border-header-border shadow-[var(--shadow-header)] px-4 flex items-center justify-between gap-3 text-fg',
 
   // Tables
   tableWrapper: 'bg-surface border border-border rounded-xl overflow-hidden shadow-[var(--shadow-card)]',

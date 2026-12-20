@@ -2,12 +2,20 @@ import React, { useState, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
 import { Order, OrderChannel, OrderLine, OrderStatus, Retailer } from '../../types';
 import { KPICard } from '../common/KPICard';
+import { PageHeader } from '../common/PageHeader';
 import { CompanyLogo } from '../common/CompanyLogo';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
 import { BEDistributorOrdersView } from './BEDistributorOrdersView';
 import { TablePagination, AllowedPageSize } from '../common/TablePagination';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { resolveDisplayUserCode } from '../../utils/userCode';
+import {
+  formatBestISTDateTime,
+  formatHumanRole,
+  formatHumanStatus,
+  formatISTDateTime,
+  sortNewestFirst,
+} from '../../utils/dateFormat';
 import {
   getOrderFinancialSummary,
   recalculateOrderInclusiveTax,
@@ -235,35 +243,37 @@ export const OrderCapture: React.FC = () => {
   };
 
   // Filtered Orders Queue for Tab 1
-  const filteredOrders = orders.filter((o) => {
-    if (filterChannel !== 'ALL' && o.channel !== filterChannel) return false;
-    if (filterCompany !== 'ALL') {
-      const matchesComp =
-        o.company_id === filterCompany ||
-        (o.company_ids && o.company_ids.includes(filterCompany)) ||
-        (o.lines && o.lines.some((l) => l.company_id === filterCompany || getCompanyForSku(l.sku_id)?.id === filterCompany));
-      if (!matchesComp) return false;
-    }
-    if (filterAgent !== 'ALL') {
-      const matchesAgent =
-        o.commission_agent_id === filterAgent ||
-        o.created_by_user_id === filterAgent ||
-        (o.commission_agent_name && o.commission_agent_name.toLowerCase().includes(filterAgent.toLowerCase()));
-      if (!matchesAgent) return false;
-    }
-    if (filterStatus !== 'ALL' && o.status !== filterStatus) return false;
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      return (
-        o.order_number.toLowerCase().includes(q) ||
-        o.retailer_name_raw.toLowerCase().includes(q) ||
-        o.beat_name.toLowerCase().includes(q) ||
-        (o.commission_agent_name && o.commission_agent_name.toLowerCase().includes(q)) ||
-        (o.exception_comment && o.exception_comment.toLowerCase().includes(q))
-      );
-    }
-    return true;
-  });
+  const filteredOrders = sortNewestFirst(
+    orders.filter((o) => {
+      if (filterChannel !== 'ALL' && o.channel !== filterChannel) return false;
+      if (filterCompany !== 'ALL') {
+        const matchesComp =
+          o.company_id === filterCompany ||
+          (o.company_ids && o.company_ids.includes(filterCompany)) ||
+          (o.lines && o.lines.some((l) => l.company_id === filterCompany || getCompanyForSku(l.sku_id)?.id === filterCompany));
+        if (!matchesComp) return false;
+      }
+      if (filterAgent !== 'ALL') {
+        const matchesAgent =
+          o.commission_agent_id === filterAgent ||
+          o.created_by_user_id === filterAgent ||
+          (o.commission_agent_name && o.commission_agent_name.toLowerCase().includes(filterAgent.toLowerCase()));
+        if (!matchesAgent) return false;
+      }
+      if (filterStatus !== 'ALL' && o.status !== filterStatus) return false;
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        return (
+          o.order_number.toLowerCase().includes(q) ||
+          o.retailer_name_raw.toLowerCase().includes(q) ||
+          o.beat_name.toLowerCase().includes(q) ||
+          (o.commission_agent_name && o.commission_agent_name.toLowerCase().includes(q)) ||
+          (o.exception_comment && o.exception_comment.toLowerCase().includes(q))
+        );
+      }
+      return true;
+    })
+  );
 
   const totalReviewQueuePages = Math.max(1, Math.ceil(filteredOrders.length / reviewQueuePageSize));
   const safeReviewQueuePage = Math.min(reviewQueuePage, totalReviewQueuePages);
@@ -957,108 +967,43 @@ export const OrderCapture: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Role Banner Callout */}
-      <div className={`flex flex-wrap items-center justify-between gap-4 ${THEME_CLASSES.card} p-4`}>
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
-            <ShoppingCart size={16} /> Order Puncher Control Hub — Sanity Check & Principal Portal Compilation
-          </div>
-          <h1 className={`${THEME_CLASSES.heading1} flex items-center gap-2`}>
-            Order Review, Sanity-Check & Company-Wise Portal Compilation
-          </h1>
-          <p className={`${THEME_CLASSES.bodyMuted} mt-0.5 max-w-3xl`}>
-            Order Puncher owns review and exception-handling for all system-captured orders across General Trade (Agents), MT/HoReCa, Institutional, and 5 PM App Direct Imports. Export clean, company-wise SKU files for principal portal upload without re-typing.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => {
-              setModalFormError(null);
-              setIsAddRetailerOpen(true);
-            }}
-            className={THEME_CLASSES.buttonSuccess}
-            title="Onboard new retailer / sub-distributor outlet"
-          >
-            <UserCheck size={15} /> Onboard New Store
-          </button>
-        </div>
-      </div>
+      {/* Module Header */}
+      <PageHeader
+        icon={ShoppingCart}
+        title="Principal Company Purchase – Order Review Hub"
+        subtitle="Review captured orders, clear sanity checks, and consolidate SKU-wise Principal Purchase Orders."
+      />
 
       {/* KPI Section */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KPICard
           title="Consolidated Queue"
           value={totalCapturedCount}
-          delta={{ value: '100% Captured', isPositive: true, label: 'omnichannel' }}
+          delta={{ value: '100% Captured', isPositive: true, label: '' }}
           icon={ShoppingCart}
-          subtext="Total orders in queue"
         />
         <KPICard
           title="Pending Sanity Check"
           value={pendingReviewCount}
-          delta={{ value: `${pendingReviewCount} orders`, isPositive: false, label: 'needs review' }}
+          delta={{ value: `${pendingReviewCount} orders`, isPositive: false, label: '' }}
           icon={Clock}
-          subtext="Punched status"
           accentColor="#f59e0b"
         />
         <KPICard
           title="Cleared for Compilation"
           value={clearedCount}
-          delta={{ value: 'Sanity Passed', isPositive: true, label: 'ready for export' }}
+          delta={{ value: 'Sanity Passed', isPositive: true, label: '' }}
           icon={CheckCircle2}
-          subtext="Cleared / Approved"
           accentColor="#10b981"
         />
         <KPICard
           title="Exception / Flagged"
           value={flaggedCount}
-          delta={{ value: 'Sanity Exceptions', isPositive: false, label: 'requires action' }}
+          delta={{ value: 'Sanity Exceptions', isPositive: false, label: '' }}
           icon={AlertOctagon}
-          subtext="Flagged or below cost"
           accentColor="#f43f5e"
         />
       </div>
-
-      {/* Parallel Notifications Banner for Order Puncher */}
-      {workflowNotifications && workflowNotifications.filter((n) => !n.is_read && n.target_roles.includes('ORDER_PUNCHER')).length > 0 && (
-        <div className="bg-info-subtle border border-info-border p-3.5 rounded-xl space-y-2">
-          <div className="flex items-center justify-between text-xs font-bold text-info-fg">
-            <span className="flex items-center gap-2">
-              <AlertCircle size={15} />
-              Parallel Alerts Feed: Verified Orders & Principal Shipments
-            </span>
-            <span className="text-[11px] font-mono tabular-nums">
-              {workflowNotifications.filter((n) => !n.is_read && n.target_roles.includes('ORDER_PUNCHER')).length} Active Alert(s)
-            </span>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
-            {workflowNotifications
-              .filter((n) => !n.is_read && n.target_roles.includes('ORDER_PUNCHER'))
-              .slice(0, 4)
-              .map((notif) => (
-                <div key={notif.id} className="bg-surface border border-border p-2.5 rounded-xl flex items-start justify-between gap-2">
-                  <div>
-                    <div className="font-bold text-fg-emphasized text-[11px] flex items-center gap-1.5">
-                      <span className={THEME_CLASSES.badgeInfo}>
-                        {notif.type}
-                      </span>
-                      {notif.title}
-                    </div>
-                    <p className="text-fg-muted text-[11px] mt-0.5">{notif.message}</p>
-                    <div className="text-[10px] text-fg-subtle mt-1 font-mono tabular-nums">{new Date(notif.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
-                  </div>
-                  <button
-                    onClick={() => markNotificationAsRead(notif.id)}
-                    className={THEME_CLASSES.buttonSecondary}
-                  >
-                    Acknowledge
-                  </button>
-                </div>
-              ))}
-          </div>
-        </div>
-      )}
 
       {/* Primary Sub-Navigation Tabs (Streamlined 3-Tab PO & B2B Desk) */}
       <div className="flex items-center gap-2 border-b border-border pb-2 overflow-x-auto text-xs font-semibold">
@@ -1334,14 +1279,7 @@ export const OrderCapture: React.FC = () => {
                         (raiserRole === 'COMMISSION_AGENT' ? o.commission_agent_name : undefined) ||
                         creatorUser?.name ||
                         'Direct Office';
-                      const raiserRoleLabel =
-                        raiserRole === 'SALES_EXECUTIVE'
-                          ? 'Sales Executive'
-                          : raiserRole === 'DISTRIBUTOR'
-                            ? 'Distributor'
-                            : raiserRole === 'BE_DIRECT'
-                              ? 'Direct / BE'
-                              : o.source_type || 'Commission Agent (CFS)';
+                      const raiserRoleLabel = formatHumanRole(raiserRole || o.source_type, 'CFS Partner');
 
                       return (
                         <tr
@@ -1359,7 +1297,9 @@ export const OrderCapture: React.FC = () => {
                                 </span>
                               )}
                             </div>
-                            <div className="text-[10px] text-fg-subtle font-sans">{o.order_date}</div>
+                            <div className="text-[10px] text-fg-subtle font-sans tabular-nums">
+                              {formatBestISTDateTime([o.created_at, o.order_date])}
+                            </div>
                           </td>
                           <td className="py-3 px-4">
                             <div className="font-semibold text-fg flex items-center gap-1.5 flex-wrap">
@@ -1549,15 +1489,9 @@ export const OrderCapture: React.FC = () => {
                 <FileCheck size={20} />
               </div>
               <div>
-                <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-brand-fg">
-                  Principal Company Portal Export Engine
-                </div>
-                <h3 className="text-sm font-bold text-fg-emphasized mt-0.5">
-                  Company-Wise Order Compilation for Manual Principal Portal Upload
-                </h3>
-                <p className="text-xs text-fg-muted mt-1 leading-relaxed">
-                  Orders verified by billing executives or cleared by sanity checks are aggregated SKU-wise for each principal company (e.g., Britannia, Marico, Parle, ITC, Dabur). Export consolidated primary PO CSVs or copy formatted order text to manually place orders on principal portals without re-keying data.
-                </p>
+                <h2 className="text-sm font-bold text-fg-emphasized mt-0.7">
+                  Principal Company-Wise Order Compilation
+                </h2>
               </div>
             </div>
 
@@ -1982,9 +1916,9 @@ export const OrderCapture: React.FC = () => {
                                   <div>
                                     <div className="flex items-center gap-2 flex-wrap">
                                       <span className="font-mono font-bold text-brand-fg">{ord.order_number}</span>
-                                      <span className="text-fg-subtle">({ord.order_date})</span>
+                                      <span className="text-fg-subtle tabular-nums">{formatBestISTDateTime([ord.created_at, ord.order_date])}</span>
                                       <span className={getStatusBadgeClasses(ord.status)}>
-                                        {ord.status}
+                                        {formatHumanStatus(ord.status)}
                                       </span>
                                       {isVerStatus && stockEval && (
                                         <span
@@ -2087,14 +2021,11 @@ export const OrderCapture: React.FC = () => {
               </div>
               <div>
                 <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-info-fg">
-                  Principle Company Fulfillment Pipeline
+                  Principal Company Fulfillment Pipeline
                 </div>
                 <h3 className="text-sm font-bold text-fg-emphasized mt-0.5">
-                  Consolidated Principle Purchase Orders & In-Transit Factory Shipments
+                  Consolidated Principal Purchase Orders & In-Transit Stock
                 </h3>
-                <p className="text-xs text-fg-muted mt-1 leading-relaxed">
-                  Track all aggregated Purchase Orders submitted to Principal Companies (Britannia, Marico, Parle, etc.). Once the manufacturer confirms dispatch, mark as "Dispatched by Principle" to alert the Dispatcher for Inward Docking.
-                </p>
               </div>
             </div>
 
@@ -2103,7 +2034,7 @@ export const OrderCapture: React.FC = () => {
                 onClick={() => setActiveTab('COMPANY_COMPILATION')}
                 className={THEME_CLASSES.buttonPrimary}
               >
-                <Plus size={15} /> Consolidate New Principle PO
+                <Plus size={15} /> Consolidate New Principal PO
               </button>
             </div>
           </div>
@@ -2139,17 +2070,17 @@ export const OrderCapture: React.FC = () => {
             {purchaseOrders.filter((po) => poStatusFilter === 'ALL' || po.status === poStatusFilter).length === 0 ? (
               <div className={`${THEME_CLASSES.card} p-12 text-center space-y-2`}>
                 <Building size={32} className="mx-auto text-fg-subtle" />
-                <p className="text-fg-muted font-medium text-sm">No Principle Purchase Orders match this filter.</p>
-                <p className="text-fg-subtle text-xs">Go to "SKU-Wise Principle PO Consolidation" to aggregate verified orders into a new PO.</p>
+                <p className="text-fg-muted font-medium text-sm">No Principal Purchase Orders match this filter.</p>
+                <p className="text-fg-subtle text-xs">Go to "SKU-Wise Principal PO Consolidation" to aggregate verified orders into a new PO.</p>
               </div>
             ) : (
-              purchaseOrders
-                .filter((po) => poStatusFilter === 'ALL' || po.status === poStatusFilter)
-                .map((po) => {
+              sortNewestFirst(
+                purchaseOrders.filter((po) => poStatusFilter === 'ALL' || po.status === poStatusFilter)
+              ).map((po) => {
                   const statusMeta: Record<string, { badgeClass: string; label: string }> = {
                     SUBMITTED_TO_PRINCIPLE: {
                       badgeClass: THEME_CLASSES.badgePending,
-                      label: 'Submitted to Principle (Awaiting Factory Truck)',
+                      label: 'Submitted to Principal (Awaiting Factory Truck)',
                     },
                     DISPATCHED_BY_PRINCIPLE: {
                       badgeClass: THEME_CLASSES.badgeInfo,
@@ -2185,7 +2116,7 @@ export const OrderCapture: React.FC = () => {
                               </span>
                             </div>
                             <p className="text-xs text-fg-muted mt-0.5">
-                              Principal: <strong className="text-fg-emphasized">{po.company_name}</strong> | Rate Gate Verified By: <strong className="text-brand-fg">{po.gate_verified_by}</strong> | Created: {new Date(po.created_at).toLocaleDateString()}
+                              Principal: <strong className="text-fg-emphasized">{po.company_name}</strong> | Rate Gate Verified By: <strong className="text-brand-fg">{po.gate_verified_by}</strong> | Created: {formatISTDateTime(po.created_at)}
                             </p>
                           </div>
                         </div>
@@ -2203,7 +2134,7 @@ export const OrderCapture: React.FC = () => {
                           )}
                           {po.status === 'INWARDED_AT_DEPOT' && (
                             <span className={THEME_CLASSES.badgeSuccess}>
-                              <CheckCircle2 size={13} /> Stock Docked at Depot ({new Date(po.inwarded_at || '').toLocaleDateString()})
+                              <CheckCircle2 size={13} /> Stock Docked at Depot ({formatISTDateTime(po.inwarded_at)})
                             </span>
                           )}
                         </div>
@@ -2289,9 +2220,9 @@ export const OrderCapture: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border text-fg">
-                {auditLogs.map((log) => (
+                {sortNewestFirst(auditLogs).map((log) => (
                   <tr key={log.id} className={THEME_CLASSES.tableRow}>
-                    <td className="py-3 px-4 font-mono text-fg-muted tabular-nums">{log.timestamp}</td>
+                    <td className="py-3 px-4 font-mono text-fg-muted tabular-nums">{formatISTDateTime(log.timestamp)}</td>
                     <td className="py-3 px-4 font-bold text-fg-emphasized">
                       {log.company_name} ({log.company_code})
                     </td>
@@ -2671,11 +2602,11 @@ export const OrderCapture: React.FC = () => {
               </div>
               <div>
                 <span className="text-fg-subtle block text-[10px]">Order Date</span>
-                <span className="text-fg tabular-nums">{selectedOrderForDetail.order_date}</span>
+                <span className="text-fg tabular-nums">{formatBestISTDateTime([selectedOrderForDetail.created_at, selectedOrderForDetail.order_date])}</span>
               </div>
               <div>
                 <span className="text-fg-subtle block text-[10px]">Sanity Status</span>
-                <span className={getStatusBadgeClasses(selectedOrderForDetail.status)}>{selectedOrderForDetail.status}</span>
+                <span className={getStatusBadgeClasses(selectedOrderForDetail.status)}>{formatHumanStatus(selectedOrderForDetail.status)}</span>
               </div>
             </div>
 
@@ -3243,7 +3174,7 @@ export const OrderCapture: React.FC = () => {
                 onClick={() => {
                   const allVerified = rateVerifyModal.items.every((i) => i.verified);
                   if (!allVerified) {
-                    setModalFormError('Please check and verify all SKU lines before generating the Principle PO.');
+                    setModalFormError('Please check and verify all SKU lines before generating the Principal PO.');
                     return;
                   }
 
@@ -3286,7 +3217,7 @@ export const OrderCapture: React.FC = () => {
                   setPoActionBanner({
                     type: 'success',
                     showPoTabLink: true,
-                    text: `Rates & Quantities verified. Principle PO ${poNumber} submitted and ${rateVerifyModal.orders.length} store order(s) updated to CONFIRMED.`,
+                    text: `Rates & Quantities verified. Principal PO ${poNumber} submitted and ${rateVerifyModal.orders.length} store order(s) updated to CONFIRMED.`,
                   });
                   setModalFormError(null);
                   setRateVerifyModal(null);
@@ -3294,7 +3225,7 @@ export const OrderCapture: React.FC = () => {
                 }}
                 className={THEME_CLASSES.buttonPrimary}
               >
-                <CheckCircle2 size={15} /> Lock Gate & Submit Principle PO
+                <CheckCircle2 size={15} /> Lock Gate & Submit Principal PO
               </button>
             </div>
           </div>

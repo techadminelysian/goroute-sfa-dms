@@ -5,6 +5,7 @@ import {
   checkRateLimit,
   recordFailedAttempt,
   recordSuccessfulAttempt,
+  clearRateLimit,
   createSession,
   getSession,
   invalidateSession,
@@ -53,6 +54,7 @@ import {
   rejectStockCorrectionRequestInDb,
   getDbCfsMarginLedger,
   accrueCfsMarginForInvoiceInDb,
+  deduplicateAndSyncCfsMarginLedgerInDb,
   getDbMarginPayoutRequests,
   createMarginPayoutRequestInDb,
   approveMarginPayoutRequestInDb,
@@ -60,7 +62,7 @@ import {
   disburseMarginPayoutRequestInDb
 } from "./server/dbService.js";
 import { splitOrderByDispatchPoint } from "./src/utils/dispatchRouting.js";
-import { isMobileOnlyRole, getWebPortalBlockedMessage, getPlatformForRole } from "./src/utils/authClient.js";
+import { isMobileOnlyRole, getWebPortalBlockedMessage, getPlatformForRole, sanitizeUserForClient } from "./src/utils/authClient.js";
 import { isCreditTrackedUserRole, normalizeUserCreditGate, canApproveCreditNoteDiscount } from "./src/utils/creditLedger.js";
 import { normalizeCfsPayoutCycle } from "./src/utils/cfsMarginLedger.js";
 import { reconcileOrderAttribution, resolveOrderPrePoEditable } from "./src/utils/caRoutingLogic.js";
@@ -153,7 +155,10 @@ async function startServer() {
     const db = getDatabase();
     res.json({
       success: true,
-      database: db
+      database: {
+        ...db,
+        users: (db.users || []).map((u) => sanitizeUserForClient(u)),
+      },
     });
   });
 
@@ -161,7 +166,7 @@ async function startServer() {
   app.get("/api/users", (_req, res) => {
     const users = getDbUsers().map((u) => {
       const creditTracked = isCreditTrackedUserRole(u.role);
-      return {
+      return sanitizeUserForClient({
         id: u.id,
         user_code: u.user_code || '',
         firestore_doc_id: u.firestore_doc_id,
@@ -177,6 +182,9 @@ async function startServer() {
         beat_name: u.beat_name,
         platform: u.platform,
         is_active: u.is_active,
+        can_manage_tenant_settings: u.can_manage_tenant_settings === true ? true : undefined,
+        can_access_onboarding: u.can_access_onboarding === true ? true : undefined,
+        is_platform_admin: u.is_platform_admin === true ? true : undefined,
         credit_limit: creditTracked ? u.credit_limit : undefined,
         current_outstanding: creditTracked ? u.current_outstanding : undefined,
         credit_gate_enabled: normalizeUserCreditGate(u.role, u.credit_gate_enabled),
@@ -184,7 +192,7 @@ async function startServer() {
         monthly_sales_target: u.monthly_sales_target,
         target_month: u.target_month ?? null,
         pending_remittance: u.role === "SALES_EXECUTIVE" ? (u.pending_remittance ?? 0) : undefined
-      };
+      });
     });
     res.json({ success: true, users });
   });
@@ -225,7 +233,10 @@ async function startServer() {
       mobile_number,
       role,
       tenant_id: tenant_id || "tenant_ms_enterprises",
-      password: password || "Fmcg@2025",
+      password:
+        typeof password === "string" && password.trim()
+          ? password.trim()
+          : generateStrongPassword(14),
       dispatch_point_id: dispatch_point_id || null,
       beat_id: beat_id || null,
       billing_executive_id: billing_executive_id || null,
@@ -254,7 +265,7 @@ async function startServer() {
     res.status(201).json({
       success: true,
       message: `User ${result.user.name} successfully registered in database.`,
-      user: {
+      user: sanitizeUserForClient({
         id: result.user.id,
         user_code: result.user.user_code,
         firestore_doc_id: result.user.firestore_doc_id,
@@ -273,19 +284,27 @@ async function startServer() {
         cfs_company_margin_rates: result.user.cfs_company_margin_rates,
         cfs_payout_cycle: result.user.cfs_payout_cycle,
         platform: result.user.platform
-      }
+      })
     });
   });
 
   // PATCH /api/users/:id - Update user properties (BE mapping, DP, etc.)
   app.patch("/api/users/:id", (req, res) => {
     const userId = req.params.id;
-    const updates = req.body;
-    const updated = updateDbUser(userId, updates);
+    const {
+      password_hash: _ph,
+      salt: _salt,
+      password: _pwd,
+      can_manage_tenant_settings: _cmts,
+      can_access_onboarding: _cao,
+      is_platform_admin: _ipa,
+      ...safeUpdates
+    } = (req.body || {}) as Record<string, any>;
+    const updated = updateDbUser(userId, safeUpdates);
     if (!updated) {
       return res.status(404).json({ success: false, error: "User not found." });
     }
-    res.json({ success: true, user: updated });
+    res.json({ success: true, user: sanitizeUserForClient(updated) });
   });
 
   // DELETE /api/users/:id - Delete user from DB and Cloud Firestore
@@ -541,7 +560,7 @@ async function startServer() {
 
     if (!user) {
       const lockStatus = recordFailedAttempt(sanitizedMobile);
-      console.log(`[AUTH AUDIT] Rejected login attempt for unregistered/wrong mobile ${sanitizedMobile} from IP ${clientIp}`);
+      console.info(`[AUTH AUDIT] Login rejected for unregistered mobile ${sanitizedMobile} from IP ${clientIp}`);
       return res.status(401).json({
         success: false,
         error: lockStatus.isNowLocked
@@ -550,20 +569,20 @@ async function startServer() {
       });
     }
 
-    // Check password: match against hashed password stored in DB record or standard default password
+    // Check password strictly against hashed password stored in DB record (with trim fallback for pasted whitespace)
     let passwordMatches = false;
     if (user.password_hash && user.salt) {
-      passwordMatches = verifyPassword(password, user.password_hash, user.salt);
-    }
-
-    // Support standard seed credentials (e.g. Fmcg@2025) for initialized accounts
-    if (!passwordMatches && (password === "Fmcg@2025")) {
-      passwordMatches = true;
+      const trimmedPassword = typeof password === "string" ? password.trim() : "";
+      passwordMatches =
+        verifyPassword(password, user.password_hash, user.salt) ||
+        (Boolean(trimmedPassword) &&
+          trimmedPassword !== password &&
+          verifyPassword(trimmedPassword, user.password_hash, user.salt));
     }
 
     if (!passwordMatches) {
       const lockStatus = recordFailedAttempt(sanitizedMobile);
-      console.log(`[AUTH AUDIT] Failed password attempt for user ${user.name} (${sanitizedMobile}) from IP ${clientIp}`);
+      console.info(`[AUTH AUDIT] Credential mismatch for user ${user.name} (${sanitizedMobile}) from IP ${clientIp}`);
       return res.status(401).json({
         success: false,
         error: lockStatus.isNowLocked
@@ -594,7 +613,7 @@ async function startServer() {
     const liveCredit = creditTracked
       ? await getLivePartyCreditProfileFromDb(user.id).catch(() => null)
       : null;
-    const safeUser = {
+    const safeUser = sanitizeUserForClient({
       id: user.id,
       user_code: user.user_code || '',
       tenant_id: user.tenant_id,
@@ -606,6 +625,9 @@ async function startServer() {
       dispatch_point_id: user.dispatch_point_id,
       billing_executive_id: user.billing_executive_id,
       platform: getPlatformForRole(user.role),
+      can_manage_tenant_settings: user.can_manage_tenant_settings === true ? true : undefined,
+      can_access_onboarding: user.can_access_onboarding === true ? true : undefined,
+      is_platform_admin: user.is_platform_admin === true ? true : undefined,
       credit_limit: creditTracked ? (liveCredit?.credit_limit ?? user.credit_limit) : undefined,
       current_outstanding: creditTracked ? (liveCredit?.current_outstanding ?? user.current_outstanding) : undefined,
       utilized_credit: creditTracked ? (liveCredit?.utilized_credit ?? user.utilized_credit) : undefined,
@@ -616,7 +638,7 @@ async function startServer() {
       monthly_sales_target: user.monthly_sales_target,
       target_month: user.target_month ?? null,
       pending_remittance: user.role === "SALES_EXECUTIVE" ? (user.pending_remittance ?? 0) : undefined,
-    };
+    });
 
     console.log(`[AUTH AUDIT] Successful DB login: ${user.name} (${user.role}) via mobile +91-${sanitizedMobile}`);
 
@@ -634,6 +656,87 @@ async function startServer() {
     return res.status(403).json({
       success: false,
       error: "Self-service password recovery is disabled. Password resets can only be initiated by the Super Administrator from User Management or by the Backend Dev Team for Admin accounts."
+    });
+  });
+
+  // 2b. POST /api/auth/change-password - Authenticated Self-Service Password Update (Non-Admin Staff)
+  app.post("/api/auth/change-password", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid. Please sign in again." });
+    }
+
+    const callerUser = await findDbUserByIdLive(session.userId);
+    if (!callerUser) {
+      return res.status(404).json({ success: false, error: "Authenticated user account not found." });
+    }
+
+    if (callerUser.role === "ADMIN") {
+      return res.status(403).json({
+        success: false,
+        error: "Admin account passwords cannot be changed from the web console UI."
+      });
+    }
+
+    const currentPassword = typeof req.body?.current_password === "string" ? req.body.current_password : "";
+    const newPassword = typeof req.body?.new_password === "string" ? req.body.new_password.trim() : "";
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({
+        success: false,
+        error: "Current password and new password are required."
+      });
+    }
+
+    if (newPassword.length < 8 || !/[a-zA-Z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+      return res.status(400).json({
+        success: false,
+        error: "New password must be at least 8 characters and contain both letters and numbers."
+      });
+    }
+
+    if (currentPassword === newPassword) {
+      return res.status(400).json({
+        success: false,
+        error: "New password must be different from your current password."
+      });
+    }
+
+    const trimmedCurrent = currentPassword.trim();
+    const currentMatches =
+      Boolean(callerUser.password_hash && callerUser.salt) &&
+      (verifyPassword(currentPassword, callerUser.password_hash!, callerUser.salt!) ||
+        (Boolean(trimmedCurrent) &&
+          trimmedCurrent !== currentPassword &&
+          verifyPassword(trimmedCurrent, callerUser.password_hash!, callerUser.salt!)));
+
+    if (!currentMatches) {
+      return res.status(401).json({
+        success: false,
+        error: "Current password is incorrect."
+      });
+    }
+
+    const { hash, salt } = hashPassword(newPassword);
+    const updated = await updateDbUserPassword(callerUser.id, hash, salt);
+    if (!updated) {
+      return res.status(500).json({
+        success: false,
+        error: "Failed to persist updated password to database."
+      });
+    }
+
+    console.log(`[AUTH AUDIT] User "${callerUser.name}" (${callerUser.role}, +91-${callerUser.mobile_number}) updated their own password.`);
+
+    return res.json({
+      success: true,
+      message: "Password updated successfully."
     });
   });
 
@@ -712,7 +815,8 @@ async function startServer() {
       });
     }
 
-    // Invalidate ONLY the target user's active sessions (Admin's session remains valid)
+    // Clear any active rate-limit lockout and invalidate target user's old sessions
+    clearRateLimit(sanitizeMobile(targetUser.mobile_number));
     if (targetUser.id !== session.userId) {
       invalidateAllUserSessions(targetUser.id);
     }
@@ -753,7 +857,7 @@ async function startServer() {
     return res.json({
       success: true,
       message: `Updated Principal Company scope for user ${updatedUser?.name}.`,
-      user: updatedUser
+      user: sanitizeUserForClient(updatedUser)
     });
   });
 
@@ -775,19 +879,27 @@ async function startServer() {
     });
   });
 
-  // 4. POST /api/auth/sync-session - Synchronize client/Firestore active session with backend signed token
+  // 4. POST /api/auth/sync-session - Refresh an already-authenticated session token
   app.post("/api/auth/sync-session", async (req, res) => {
-    const { user, client_platform } = req.body || {};
-    if (!user || !user.id) {
-      return res.status(400).json({ success: false, error: "Valid user object is required." });
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required. Valid Bearer session token missing."
+      });
     }
 
-    // Resolve authoritative user record from DB / Firestore so role/identity cannot be forged
-    const existingById = await findDbUserByIdLive(user.id);
-    const sanitizedMobile = sanitizeMobile(user.mobile_number || "");
-    const existingByMobile = !existingById && sanitizedMobile ? await findDbUserByMobileLive(sanitizedMobile) : undefined;
-    const authoritative = existingById || existingByMobile;
+    const token = authHeader.substring(7).trim();
+    const existingSession = getSession(token);
+    if (!existingSession) {
+      return res.status(401).json({
+        success: false,
+        error: "Session expired or invalid. Please re-login."
+      });
+    }
 
+    // Resolve authoritative user strictly from verified session userId (never from request body)
+    const authoritative = await findDbUserByIdLive(existingSession.userId);
     if (!authoritative) {
       return res.status(404).json({
         success: false,
@@ -795,7 +907,7 @@ async function startServer() {
       });
     }
 
-    const clientPlatform = String(client_platform || req.headers["x-client-platform"] || "WEB").toUpperCase();
+    const clientPlatform = String(req.body?.client_platform || req.headers["x-client-platform"] || "WEB").toUpperCase();
     if (clientPlatform !== "MOBILE_APP" && isMobileOnlyRole(authoritative.role)) {
       return res.status(403).json({
         success: false,
@@ -804,17 +916,20 @@ async function startServer() {
       });
     }
 
-    // Issue a signed server session token bound to authoritative user state
     const session = createSession(authoritative);
 
-    console.log(`[AUTH AUDIT] Signed session synchronized for ${authoritative.name} (${authoritative.role}) - ID: ${authoritative.id}`);
+    console.log(`[AUTH AUDIT] Refreshed signed session for ${authoritative.name} (${authoritative.role}) - ID: ${authoritative.id}`);
 
     const syncCreditTracked = isCreditTrackedUserRole(authoritative.role) && authoritative.credit_gate_enabled !== false;
+    const liveCredit = syncCreditTracked
+      ? await getLivePartyCreditProfileFromDb(authoritative.id).catch(() => null)
+      : null;
+
     return res.json({
       success: true,
       token: session.token,
       expires_at: new Date(session.expires_at).toISOString(),
-      user: {
+      user: sanitizeUserForClient({
         id: authoritative.id,
         user_code: authoritative.user_code || '',
         tenant_id: authoritative.tenant_id,
@@ -826,13 +941,20 @@ async function startServer() {
         dispatch_point_id: authoritative.dispatch_point_id,
         billing_executive_id: (authoritative as any).billing_executive_id,
         platform: getPlatformForRole(authoritative.role),
-        credit_limit: syncCreditTracked ? authoritative.credit_limit : undefined,
-        current_outstanding: syncCreditTracked ? authoritative.current_outstanding : undefined,
+        can_manage_tenant_settings: authoritative.can_manage_tenant_settings === true ? true : undefined,
+        can_access_onboarding: authoritative.can_access_onboarding === true ? true : undefined,
+        is_platform_admin: authoritative.is_platform_admin === true ? true : undefined,
+        credit_limit: syncCreditTracked ? (liveCredit?.credit_limit ?? authoritative.credit_limit) : undefined,
+        current_outstanding: syncCreditTracked ? (liveCredit?.current_outstanding ?? authoritative.current_outstanding) : undefined,
+        utilized_credit: syncCreditTracked ? (liveCredit?.utilized_credit ?? authoritative.utilized_credit) : undefined,
+        available_credit: syncCreditTracked ? liveCredit?.available_credit : undefined,
+        remaining_credit: syncCreditTracked ? liveCredit?.remaining_credit : undefined,
+        fund_shortage: syncCreditTracked ? (liveCredit?.fund_shortage ?? 0) : undefined,
         credit_gate_enabled: normalizeUserCreditGate(authoritative.role, authoritative.credit_gate_enabled),
         monthly_sales_target: authoritative.monthly_sales_target,
         target_month: authoritative.target_month ?? null,
         pending_remittance: authoritative.role === "SALES_EXECUTIVE" ? (authoritative.pending_remittance ?? 0) : undefined,
-      }
+      })
     });
   });
 
@@ -871,7 +993,7 @@ async function startServer() {
 
     return res.json({
       success: true,
-      user: {
+      user: sanitizeUserForClient({
         id: user.id,
         user_code: user.user_code || '',
         tenant_id: user.tenant_id,
@@ -883,6 +1005,9 @@ async function startServer() {
         dispatch_point_id: user.dispatch_point_id,
         billing_executive_id: (user as any).billing_executive_id,
         platform: getPlatformForRole(user.role),
+        can_manage_tenant_settings: user.can_manage_tenant_settings === true ? true : undefined,
+        can_access_onboarding: user.can_access_onboarding === true ? true : undefined,
+        is_platform_admin: user.is_platform_admin === true ? true : undefined,
         credit_limit: meCreditTracked ? (liveCredit?.credit_limit ?? user.credit_limit) : undefined,
         current_outstanding: meCreditTracked ? (liveCredit?.current_outstanding ?? user.current_outstanding) : undefined,
         utilized_credit: meCreditTracked
@@ -895,7 +1020,7 @@ async function startServer() {
         monthly_sales_target: user.monthly_sales_target,
         target_month: user.target_month ?? null,
         pending_remittance: user.role === "SALES_EXECUTIVE" ? (user.pending_remittance ?? 0) : undefined,
-      }
+      })
     });
   });
 
@@ -1334,6 +1459,25 @@ async function startServer() {
     return res.json(result);
   });
 
+  app.post("/api/cfs-margin-ledger/deduplicate", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const session = getSession(authHeader.substring(7).trim());
+    if (!session) return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) return res.status(401).json({ success: false, error: "User session no longer exists." });
+
+    const allowedRoles = new Set(["ADMIN", "SUB_ADMIN", "ACCOUNTANT"]);
+    if (!allowedRoles.has(actorUser.role)) {
+      return res.status(403).json({ success: false, error: "Access Denied: Only Admin, Sub-Admin, or Accountant may deduplicate CFS margin ledger." });
+    }
+    const tenantId = typeof req.body?.tenant_id === "string" ? req.body.tenant_id : actorUser.tenant_id;
+    const result = await deduplicateAndSyncCfsMarginLedgerInDb(tenantId);
+    return res.json(result);
+  });
+
   app.get("/api/margin-payout-requests", async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -1470,7 +1614,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.join(process.cwd(), 'dist');
+    const distPath = path.join(process.cwd(), 'dist', 'public');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));

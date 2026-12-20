@@ -15,12 +15,18 @@ import {
 } from '../../utils/dispatchRouting';
 import { resolveEffectiveOrderSourceRole } from '../../utils/caRoutingLogic';
 import { resolveDisplayUserCode } from '../../utils/userCode';
+import { resolveOrderCrateHolder } from '../../utils/crateCustody';
 import {
   getTodayISTDateString,
   getTomorrowISTDateString,
   partitionDispatchOrdersForDate,
   getOrderEffectiveDispatchDate
 } from '../../utils/dispatchBatching';
+import {
+  formatHumanRole,
+  formatISTDateOnly,
+  sortNewestFirst,
+} from '../../utils/dateFormat';
 import {
   getStockLedgerEntrySignedDelta,
   isStockAdditionEntry,
@@ -100,6 +106,7 @@ export const MobileDispatcherApp: React.FC = () => {
     orders,
     purchaseOrders = [],
     retailers,
+    distributors = [],
     users,
     addStockLedgerEntry,
     updateStockLedgerAck,
@@ -107,6 +114,7 @@ export const MobileDispatcherApp: React.FC = () => {
     updateOrderStatus,
     inwardPOStock,
     markOrdersDelivered,
+    recordCrateMovement,
     carryForwardOrdersToDispatchDate,
     finalizeDispatchBatch,
     language,
@@ -156,6 +164,14 @@ export const MobileDispatcherApp: React.FC = () => {
   const [varianceReasonMap, setVarianceReasonMap] = useState<Record<string, string>>({});
   const [allocationVehicleNo, setAllocationVehicleNo] = useState<string>('KA-01-EQ-9012');
   const [allocationNotes, setAllocationNotes] = useState<string>('Morning stock demand allocation');
+  const [groupCrateInputs, setGroupCrateInputs] = useState<
+    Record<string, { issued: number; returned: number }>
+  >({});
+  const [orderCrateInputs, setOrderCrateInputs] = useState<
+    Record<string, { issued: number; returned: number }>
+  >({});
+  const [allocCratesIssued, setAllocCratesIssued] = useState<number>(0);
+  const [allocCratesReturned, setAllocCratesReturned] = useState<number>(0);
 
   // Acknowledgment / Gate Pass Proof Modal State
   const [ackEntry, setAckEntry] = useState<StockLedgerEntry | null>(null);
@@ -167,23 +183,26 @@ export const MobileDispatcherApp: React.FC = () => {
   // Form State for Inward Factory Dock GRN Entry
   const [inwardCompanyId, setInwardCompanyId] = useState(companies[0]?.id || '');
   const [inwardSkuId, setInwardSkuId] = useState(skus[0]?.id || '');
-  const [inwardExpectedQty, setInwardExpectedQty] = useState(1000);
-  const [inwardActualQty, setInwardActualQty] = useState(990);
-  const [inwardChallanNo, setInwardChallanNo] = useState('FAC-INV-2026-9041');
-  const [inwardTransporter, setInwardTransporter] = useState('VRL Logistics Freight');
-  const [inwardVehicleNo, setInwardVehicleNo] = useState('HR-38-X-9012');
-  const [inwardDamageReason, setInwardDamageReason] = useState('10 cartons damaged during transit transit transit');
-  const [inwardNotes, setInwardNotes] = useState('Spot verification done at warehouse dock. 10 cases damaged, 990 good cases credited.');
+  const [inwardExpectedQty, setInwardExpectedQty] = useState(0);
+  const [inwardActualQty, setInwardActualQty] = useState(0);
+  const [inwardChallanNo, setInwardChallanNo] = useState('');
+  const [inwardTransporter, setInwardTransporter] = useState('');
+  const [inwardVehicleNo, setInwardVehicleNo] = useState('');
+  const [inwardDamageReason, setInwardDamageReason] = useState('');
+  const [inwardNotes, setInwardNotes] = useState('');
 
   const currentDepot = dispatchPoints.find((dp) => dp.id === selectedDpId) || dispatchPoints[0];
 
-  // Calculate live warehouse stock ledger for selected depot
+  // Calculate live warehouse stock ledger for selected depot (sum signed deltas first, clamp once after loop)
   const depotLedger = stockLedger.filter((st) => st.dispatch_point_id === selectedDpId);
   const stockBalanceMap: Record<string, number> = {};
 
   depotLedger.forEach((st) => {
-    const curr = stockBalanceMap[st.sku_id] || 0;
-    stockBalanceMap[st.sku_id] = Math.max(0, curr + getStockLedgerEntrySignedDelta(st));
+    stockBalanceMap[st.sku_id] = (stockBalanceMap[st.sku_id] || 0) + getStockLedgerEntrySignedDelta(st);
+  });
+
+  Object.keys(stockBalanceMap).forEach((skuId) => {
+    stockBalanceMap[skuId] = Math.max(0, stockBalanceMap[skuId]);
   });
 
   // Pending Receiver Proofs for Outward Movements at this Depot
@@ -414,6 +433,8 @@ export const MobileDispatcherApp: React.FC = () => {
     setVarianceReasonMap(initialReasonMap);
     setAllocationVehicleNo(`GATE-PASS-${Math.floor(1000 + Math.random() * 9000)}`);
     setAllocationNotes(`Stock allocation for ${group.recipientName}`);
+    setAllocCratesIssued(groupCrateInputs[group.groupId]?.issued || 0);
+    setAllocCratesReturned(groupCrateInputs[group.groupId]?.returned || 0);
   };
 
   // Submit Shortage / Excess Outward Allocation
@@ -513,12 +534,67 @@ export const MobileDispatcherApp: React.FC = () => {
       }
     });
 
+    if ((allocCratesIssued > 0 || allocCratesReturned > 0) && adjustingGroup.orders.length > 0) {
+      const primaryOrd = adjustingGroup.orders[0];
+      const resolvedHolder = resolveOrderCrateHolder(primaryOrd, {
+        retailers: retailers || [],
+        users: users || [],
+        distributors: distributors || [],
+      });
+      if (resolvedHolder) {
+        const partyType =
+          resolvedHolder.kind === 'RETAILER' ? 'RETAILER' : resolvedHolder.holderType;
+        const partyId =
+          resolvedHolder.kind === 'RETAILER'
+            ? resolvedHolder.retailer.id
+            : resolvedHolder.kind === 'USER'
+            ? resolvedHolder.user.id
+            : resolvedHolder.distributor.id;
+        if (allocCratesIssued > 0) {
+          recordCrateMovement({
+            partyType,
+            partyId,
+            dispatchPointId: selectedDpId,
+            movementType: 'ISSUED',
+            quantity: allocCratesIssued,
+            linkedOrderId: primaryOrd.id,
+            linkedOrderNumber: primaryOrd.order_number,
+            movementKey: `${primaryOrd.id}_disp_${outpassNo}`,
+            referenceDoc: outpassNo,
+            vehicleNumber: allocationVehicleNo,
+            notes: allocationNotes,
+            actorUserId: currentUser?.id,
+            actorName: dispatcherName,
+          });
+        }
+        if (allocCratesReturned > 0) {
+          recordCrateMovement({
+            partyType,
+            partyId,
+            dispatchPointId: selectedDpId,
+            movementType: 'RETURNED',
+            quantity: allocCratesReturned,
+            linkedOrderId: primaryOrd.id,
+            linkedOrderNumber: primaryOrd.order_number,
+            movementKey: `${primaryOrd.id}_disp_${outpassNo}`,
+            referenceDoc: outpassNo,
+            vehicleNumber: allocationVehicleNo,
+            notes: allocationNotes,
+            actorUserId: currentUser?.id,
+            actorName: dispatcherName,
+          });
+        }
+      }
+    }
+
     setDispatchActionNotice(
       conflictMessages.length > 0
         ? conflictMessages[0]
         : `Outward Stock Gate Pass ${outpassNo} issued for ${adjustingGroup.recipientName} (Vehicle ${allocationVehicleNo}). Handover proof queued.`
     );
 
+    setAllocCratesIssued(0);
+    setAllocCratesReturned(0);
     setAdjustingGroup(null);
     setActiveTab('PENDING_PROOFS');
   };
@@ -994,7 +1070,7 @@ export const MobileDispatcherApp: React.FC = () => {
                           ₹{(group.totalDemandValue || 0).toLocaleString('en-IN')}
                         </div>
                         <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                          {group.recipientType.replace('_', ' ')}
+                          {formatHumanRole(group.recipientType)}
                         </span>
                       </div>
                     </div>
@@ -1060,7 +1136,7 @@ export const MobileDispatcherApp: React.FC = () => {
 
                       {isExpanded && (
                         <div className="mt-2 space-y-1.5 pl-2 border-l-2 border-amber-500/40">
-                          {group.orders.map((ord) => (
+                          {sortNewestFirst(group.orders).map((ord) => (
                             <div
                               key={ord.id}
                               className="p-2 bg-slate-950/80 rounded-lg text-[10px] flex items-center justify-between"
@@ -1080,6 +1156,52 @@ export const MobileDispatcherApp: React.FC = () => {
                       )}
                     </div>
 
+                    {/* Returnable Crates Issued & Returned Inputs */}
+                    <div className="grid grid-cols-2 gap-2 p-2 bg-slate-950/90 border border-slate-800 rounded-xl">
+                      <div>
+                        <label className="block text-[9px] text-slate-400 font-semibold mb-0.5">
+                          Crates Issued
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={groupCrateInputs[group.groupId]?.issued ?? 0}
+                          onChange={(e) => {
+                            const val = Math.max(0, parseInt(e.target.value) || 0);
+                            setGroupCrateInputs((prev) => ({
+                              ...prev,
+                              [group.groupId]: {
+                                issued: val,
+                                returned: prev[group.groupId]?.returned ?? 0,
+                              },
+                            }));
+                          }}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono text-amber-300"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[9px] text-slate-400 font-semibold mb-0.5">
+                          Empties Returned
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={groupCrateInputs[group.groupId]?.returned ?? 0}
+                          onChange={(e) => {
+                            const val = Math.max(0, parseInt(e.target.value) || 0);
+                            setGroupCrateInputs((prev) => ({
+                              ...prev,
+                              [group.groupId]: {
+                                issued: prev[group.groupId]?.issued ?? 0,
+                                returned: val,
+                              },
+                            }));
+                          }}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono text-emerald-300"
+                        />
+                      </div>
+                    </div>
+
                     {/* Outward Stock Allocation & Online Delivery Confirmation Buttons */}
                     <div className="grid grid-cols-2 gap-2">
                       <button
@@ -1091,13 +1213,23 @@ export const MobileDispatcherApp: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
+                          const ci = groupCrateInputs[group.groupId]?.issued ?? 0;
+                          const cr = groupCrateInputs[group.groupId]?.returned ?? 0;
                           const res = markOrdersDelivered({
                             orderIds: group.orders.map((o) => o.id),
                             deliveredByName: currentUser?.name || 'Depot Dispatcher',
                             proofRef: `MOB-DEL-${selectedDispatchDate.slice(5)}`,
-                            notes: `Delivered online to ${group.recipientName}`,
+                            notes: `Delivered to ${group.recipientName}`,
+                            cratesIssued: ci,
+                            cratesReturned: cr,
                             onRemoteConflict: (msg) => setDispatchActionNotice(msg),
                           });
+                          if (res.success) {
+                            setGroupCrateInputs((prev) => ({
+                              ...prev,
+                              [group.groupId]: { issued: 0, returned: 0 },
+                            }));
+                          }
                           setDispatchActionNotice(res.message);
                         }}
                         className="py-2.5 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-[11px] flex items-center justify-center gap-1 shadow-md shadow-emerald-900/30"
@@ -1154,7 +1286,7 @@ export const MobileDispatcherApp: React.FC = () => {
                     </button>
                   </div>
 
-                  {priorBacklogForDepot.map((ord) => (
+                  {sortNewestFirst(priorBacklogForDepot).map((ord) => (
                     <div
                       key={ord.id}
                       className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl space-y-1.5 text-[10px]"
@@ -1163,7 +1295,7 @@ export const MobileDispatcherApp: React.FC = () => {
                         <div>
                           <div className="font-bold text-white">{ord.retailer_name_raw}</div>
                           <div className="font-mono text-[9px] text-amber-300">
-                            {ord.order_number} • Sched: {getOrderEffectiveDispatchDate(ord)}
+                            {ord.order_number} • Sched: {formatISTDateOnly(getOrderEffectiveDispatchDate(ord))}
                           </div>
                         </div>
                         <span className="font-mono font-bold text-emerald-400">
@@ -1221,9 +1353,9 @@ export const MobileDispatcherApp: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-2">
-                {purchaseOrders
-                  .filter((p) => p.status !== 'INWARDED_AT_DEPOT' && p.status !== 'CANCELLED')
-                  .map((po) => (
+                {sortNewestFirst(
+                  purchaseOrders.filter((p) => p.status !== 'INWARDED_AT_DEPOT' && p.status !== 'CANCELLED')
+                ).map((po) => (
                     <div
                       key={po.id}
                       className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-between gap-2"
@@ -1541,37 +1673,81 @@ export const MobileDispatcherApp: React.FC = () => {
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {awaitingDeliveryOrders.slice(0, 12).map((ord) => (
-                      <div
-                        key={ord.id}
-                        className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-mono font-bold text-blue-400 truncate">
-                            {ord.order_number} • <span className="text-white font-sans">{ord.retailer_name_raw}</span>
+                    {awaitingDeliveryOrders.slice(0, 12).map((ord) => {
+                      const ordCrates = orderCrateInputs[ord.id] || {
+                        issued: ord.crates_issued || 0,
+                        returned: ord.crates_returned || 0,
+                      };
+                      return (
+                        <div
+                          key={ord.id}
+                          className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-mono font-bold text-blue-400 truncate">
+                                {ord.order_number} • <span className="text-white font-sans">{ord.retailer_name_raw}</span>
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                ₹{(ord.total_amount || 0).toLocaleString('en-IN')} • {ord.status} • Batch {getOrderEffectiveDispatchDate(ord)}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const res = markOrdersDelivered({
+                                  orderIds: [ord.id],
+                                  deliveredByName: currentUser?.name || 'Mobile Dispatcher',
+                                  proofRef: `MOB-${ord.order_number.replace('#', '')}`,
+                                  notes: 'Confirmed delivered online via Dispatcher Mobile App',
+                                  cratesIssued: ordCrates.issued,
+                                  cratesReturned: ordCrates.returned,
+                                  onRemoteConflict: (msg) => setDispatchActionNotice(msg),
+                                });
+                                setDispatchActionNotice(res.message);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] shrink-0"
+                            >
+                              Mark Delivered
+                            </button>
                           </div>
-                          <div className="text-[10px] text-slate-400">
-                            ₹{(ord.total_amount || 0).toLocaleString('en-IN')} • {ord.status} • Batch {getOrderEffectiveDispatchDate(ord)}
+                          <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800/80">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[9px] text-slate-400 whitespace-nowrap">Crates Out:</span>
+                              <input
+                                type="number"
+                                min={0}
+                                value={ordCrates.issued}
+                                onChange={(e) => {
+                                  const val = Math.max(0, parseInt(e.target.value) || 0);
+                                  setOrderCrateInputs((prev) => ({
+                                    ...prev,
+                                    [ord.id]: { issued: val, returned: ordCrates.returned },
+                                  }));
+                                }}
+                                className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] font-mono text-amber-300"
+                              />
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[9px] text-slate-400 whitespace-nowrap">Empties In:</span>
+                              <input
+                                type="number"
+                                min={0}
+                                value={ordCrates.returned}
+                                onChange={(e) => {
+                                  const val = Math.max(0, parseInt(e.target.value) || 0);
+                                  setOrderCrateInputs((prev) => ({
+                                    ...prev,
+                                    [ord.id]: { issued: ordCrates.issued, returned: val },
+                                  }));
+                                }}
+                                className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] font-mono text-emerald-300"
+                              />
+                            </div>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const res = markOrdersDelivered({
-                              orderIds: [ord.id],
-                              deliveredByName: currentUser?.name || 'Mobile Dispatcher',
-                              proofRef: `MOB-${ord.order_number.replace('#', '')}`,
-                              notes: 'Confirmed delivered online via Dispatcher Mobile App',
-                              onRemoteConflict: (msg) => setDispatchActionNotice(msg),
-                            });
-                            setDispatchActionNotice(res.message);
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] shrink-0"
-                        >
-                          Mark Delivered
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1802,6 +1978,33 @@ export const MobileDispatcherApp: React.FC = () => {
                 />
               </div>
 
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] text-slate-400 mb-1 font-semibold">
+                    Crates Issued (Depot Out)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={allocCratesIssued}
+                    onChange={(e) => setAllocCratesIssued(Math.max(0, parseInt(e.target.value) || 0))}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-xs font-mono text-amber-300"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400 mb-1 font-semibold">
+                    Empties Returned (Depot In)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={allocCratesReturned}
+                    onChange={(e) => setAllocCratesReturned(Math.max(0, parseInt(e.target.value) || 0))}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-xs font-mono text-emerald-300"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-[10px] text-slate-400 mb-1 font-semibold">
                   Dispatcher Outward Notes
@@ -1818,7 +2021,7 @@ export const MobileDispatcherApp: React.FC = () => {
                 type="submit"
                 className="w-full py-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-extrabold text-xs shadow-lg shadow-amber-900/30 flex items-center justify-center gap-1.5"
               >
-                <Truck size={15} /> Issue Outpass & Debit Warehouse Stock
+                <Truck size={15} /> Issue Outpass &amp; Debit Warehouse Stock
               </button>
             </form>
           </div>

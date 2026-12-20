@@ -116,8 +116,11 @@ export function getDepotAvailableStockMap(
   for (const st of stockLedger) {
     if (st.dispatch_point_id !== dispatchPointId) continue;
     const rec = ensureEntry(st.sku_id);
-    const delta = getStockLedgerEntrySignedDelta(st);
-    rec.physicalOnHand = Math.max(0, rec.physicalOnHand + delta);
+    rec.physicalOnHand += getStockLedgerEntrySignedDelta(st);
+  }
+
+  for (const rec of Object.values(map)) {
+    rec.physicalOnHand = Math.max(0, rec.physicalOnHand);
   }
 
   const excludeSet = new Set(excludeOrderIds);

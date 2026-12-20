@@ -23,6 +23,7 @@ import {
   buildSalesRepRemittanceSummaries,
 } from '../../utils/salesRepMetrics';
 import { resolveDisplayUserCode } from '../../utils/userCode';
+import { formatBestISTDateTime, sortNewestFirst } from '../../utils/dateFormat';
 import { TestRunnerModal } from '../common/TestRunnerModal';
 import { TablePagination, AllowedPageSize } from '../common/TablePagination';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
@@ -132,6 +133,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
     (currentUser?.role === 'ADMIN' ||
       currentUser?.role === 'SUB_ADMIN' ||
       (!currentUser && (activeRole === 'ADMIN' || activeRole === 'SUB_ADMIN')));
+  const canMutateOrderVerification = isBillingUser || isSupervisorRole;
 
   const defaultBEFilter = isBillingUser
     ? (currentUser?.id || 'usr_billing_1')
@@ -187,7 +189,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
 
   // Filter Orders: strictly to selected Billing Executive's mapped raisers (or all BEs if ALL selected)
   const filteredOrders = useMemo(() => {
-    return orders.filter((o) => {
+    return sortNewestFirst(orders.filter((o) => {
       // 1. BE Filter: Strictly orders from selected BE's mapped raisers, or UNASSIGNED exception queue, or ALL for supervisors
       if (effectiveBEDeskFilter === 'UNASSIGNED') {
         if (!isOrderUnassignedToAnyBE(o, users, distributors)) return false;
@@ -241,7 +243,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
       }
 
       return true;
-    });
+    }));
   }, [orders, effectiveBEDeskFilter, users, distributors, selectedRaiserRoleFilter, selectedDPFilter, statusFilter, searchTerm]);
 
   const totalOrderPages = Math.max(1, Math.ceil(filteredOrders.length / ordersPageSize));
@@ -1015,7 +1017,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                           </span>
                         )}
                         <span className="text-fg-subtle shrink-0">•</span>
-                        <span className="whitespace-nowrap shrink-0 tabular-nums">{ord.order_date}</span>
+                        <span className="whitespace-nowrap shrink-0 tabular-nums">{formatBestISTDateTime([ord.created_at, ord.order_date])}</span>
                         {ord.order_invoicing_type && (
                           <span
                             className={`font-semibold whitespace-nowrap shrink-0 ${
@@ -1074,41 +1076,50 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                         </button>
 
                         {isPendingVerification ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenAmendmentModal(ord)}
-                              className="inline-flex items-center justify-center gap-1 bg-warning-subtle hover:bg-warning-emph text-warning-fg border border-warning-border font-semibold rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                            >
-                              <Edit3 size={12} /> Amend
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleDirectFullApproval(ord)}
-                              className={`${THEME_CLASSES.buttonSuccess} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
-                            >
-                              <CheckCircle2 size={12} /> Approve
-                            </button>
-
-                            {!isNonCancellable && (
+                          canMutateOrderVerification ? (
+                            <>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setActiveCancellingOrder(ord);
-                                  setCancellationReason(
-                                    exposure.creditTracked !== false && exposure.fundShortage > 0
-                                      ? `Credit limit exceeded — Fund Shortage of ₹${exposure.fundShortage.toLocaleString('en-IN')}`
-                                      : 'Order cancelled by Billing Executive'
-                                  );
-                                }}
-                                className={`${THEME_CLASSES.buttonDestructiveSubtle} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
-                                title="Cancel Order"
+                                onClick={() => handleOpenAmendmentModal(ord)}
+                                className="inline-flex items-center justify-center gap-1 bg-warning-subtle hover:bg-warning-emph text-warning-fg border border-warning-border font-semibold rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
                               >
-                                <XCircle size={12} /> Cancel
+                                <Edit3 size={12} /> Amend
                               </button>
-                            )}
-                          </>
+
+                              <button
+                                type="button"
+                                onClick={() => handleDirectFullApproval(ord)}
+                                className={`${THEME_CLASSES.buttonSuccess} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
+                              >
+                                <CheckCircle2 size={12} /> Approve
+                              </button>
+
+                              {!isNonCancellable && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveCancellingOrder(ord);
+                                    setCancellationReason(
+                                      exposure.creditTracked !== false && exposure.fundShortage > 0
+                                        ? `Credit limit exceeded — Fund Shortage of ₹${exposure.fundShortage.toLocaleString('en-IN')}`
+                                        : 'Order cancelled by Billing Executive'
+                                    );
+                                  }}
+                                  className={`${THEME_CLASSES.buttonDestructiveSubtle} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
+                                  title="Cancel Order"
+                                >
+                                  <XCircle size={12} /> Cancel
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <span
+                              className={`${THEME_CLASSES.badgeNeutral} whitespace-nowrap shrink-0`}
+                              title="Read-only view: Only Billing Executives, Sub-Admin, or Admin can amend, approve, or cancel orders."
+                            >
+                              <Lock size={11} /> Read-Only
+                            </span>
+                          )
                         ) : !isCancelled && (
                           <span
                             className={`${THEME_CLASSES.badgeInfo} whitespace-nowrap shrink-0`}

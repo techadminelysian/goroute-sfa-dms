@@ -38,10 +38,12 @@ import {
   StockTransfer,
   CfsMarginLedgerEntry,
   MarginPayoutRequest,
+  AccountSummary,
   User
 } from '../types';
-import { getPlatformForRole } from '../utils/authClient';
+import { getPlatformForRole, sanitizeUserForClient } from '../utils/authClient';
 import {
+  computeUserAccountSummary,
   computeUserLiveCreditProfile,
   extractPaymentNumberFromText,
   isCreditTrackedUserRole,
@@ -54,9 +56,12 @@ import {
 import {
   computeCfsMarginSummary,
   deduplicateCfsMarginLedger,
+  getCanonicalCfsMarginAccrualId,
+  getCanonicalCfsMarginPayoutDebitId,
   normalizeCfsMarginLedgerEntry,
   normalizeCfsPayoutCycle,
   normalizeMarginPayoutRequest,
+  reconcileAndDeduplicateCfsMarginLedger,
 } from '../utils/cfsMarginLedger';
 import {
   calculateInclusiveLineTaxBreakdown,
@@ -287,8 +292,9 @@ export const normalizeFirestoreInvoice = (
   retailers: Retailer[] = cachedLookupRetailers
 ): Invoice => {
   const data = (raw || {}) as Invoice;
+  const normalizedPartyId = data.retailer_id || data.cfs_user_id || '';
   const resolvedName = resolvePartyDisplayName(
-    data.retailer_id,
+    normalizedPartyId,
     data.retailer_name,
     users,
     distributors,
@@ -298,7 +304,9 @@ export const normalizeFirestoreInvoice = (
     ...data,
     id: data.id || docId,
     tenant_id: data.tenant_id || 'tenant_ms_enterprises',
+    retailer_id: normalizedPartyId,
     retailer_name: resolvedName,
+    cfs_user_id: data.cfs_user_id ?? null,
     paid_amount: Number(data.paid_amount) || 0,
     total_amount: Number(data.total_amount) || 0,
   };
@@ -1068,16 +1076,52 @@ export const fetchAllFromFirestore = async (): Promise<FetchFirestoreResult> => 
 };
 
 /**
+ * Enforces deterministic Firestore document IDs so Path A/B writes and repeated accruals
+ * always merge via setDoc(..., { merge: true }) and never create duplicate docs.
+ */
+export function getCanonicalFirestoreDocId(
+  collectionName: string,
+  docId: string,
+  data?: any
+): string {
+  const cleanId = String(docId || data?.id || '').trim();
+  if (collectionName === COLLECTIONS.USERS) {
+    return String(data?.firestore_doc_id || cleanId || docId);
+  }
+  if (collectionName === COLLECTIONS.ORDERS) {
+    if (data?.firestore_doc_id) return String(data.firestore_doc_id);
+    if (!cleanId) return docId;
+    return cleanId.startsWith('ord_') || cleanId.startsWith('#') ? cleanId : `ord_${cleanId}`;
+  }
+  if (collectionName === COLLECTIONS.CFS_MARGIN_LEDGER) {
+    if (data?.entry_type === 'PAYOUT_RELEASED' && data?.payout_request_id) {
+      return getCanonicalCfsMarginPayoutDebitId(String(data.payout_request_id));
+    }
+    if (data?.invoice_id && data?.entry_type !== 'PAYOUT_RELEASED') {
+      return getCanonicalCfsMarginAccrualId(String(data.invoice_id));
+    }
+    return cleanId.startsWith('cml_') ? cleanId : `cml_${cleanId}`;
+  }
+  if (collectionName === COLLECTIONS.MARGIN_PAYOUT_REQUESTS) {
+    return cleanId.startsWith('mpr_') ? cleanId : `mpr_${cleanId}`;
+  }
+  if (collectionName === COLLECTIONS.PARTY_LEDGER) {
+    return cleanId.startsWith('pl_') ? cleanId : `pl_${cleanId}`;
+  }
+  if (collectionName === COLLECTIONS.RETURNABLE_ASSET_LEDGER) {
+    return cleanId.startsWith('ral_') ? cleanId : `ral_${cleanId}`;
+  }
+  return cleanId || docId;
+}
+
+/**
  * Persists an individual record to Firestore in the background.
  */
 export const saveRecordToFirestore = async (collectionName: string, docId: string, data: any): Promise<boolean> => {
   const db = getDb();
   if (!db) return false;
 
-  const targetDocId =
-    (collectionName === COLLECTIONS.ORDERS || collectionName === COLLECTIONS.USERS) && data?.firestore_doc_id
-      ? data.firestore_doc_id
-      : docId;
+  const targetDocId = getCanonicalFirestoreDocId(collectionName, docId, data);
 
   try {
     const docRef = doc(db, collectionName, targetDocId);
@@ -1086,6 +1130,32 @@ export const saveRecordToFirestore = async (collectionName: string, docId: strin
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${collectionName}/${targetDocId}`);
+    return false;
+  }
+};
+
+/**
+ * Atomically merges the canonical `account_summary` map (and optional credit snapshot fields)
+ * onto `users/{userDocId}` in Firestore.
+ */
+export const publishUserAccountSummaryToFirestore = async (
+  userDocId: string,
+  accountSummary: AccountSummary,
+  extraUserFields?: Partial<User>
+): Promise<boolean> => {
+  const db = getDb();
+  if (!db || !userDocId) return false;
+
+  try {
+    const docRef = doc(db, COLLECTIONS.USERS, userDocId);
+    const payload = stripUndefined({
+      ...(extraUserFields || {}),
+      account_summary: accountSummary,
+    });
+    await setDoc(docRef, payload, { merge: true });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.USERS}/${userDocId}`);
     return false;
   }
 };
@@ -1761,13 +1831,16 @@ export const normalizeFirestoreUser = (docId: string, rawData: any): User => {
   const data = (rawData || {}) as User;
   const creditTracked = isCreditTrackedUserRole(data.role);
   const normalizedCode = normalizeUserCode(data.user_code, data.role);
-  return {
+  return sanitizeUserForClient({
     ...data,
     id: data.id || docId,
     user_code: normalizedCode || undefined,
     firestore_doc_id: docId,
     platform: getPlatformForRole(data.role),
     company_scope: Array.isArray(data.company_scope) ? data.company_scope : [],
+    can_manage_tenant_settings: data.can_manage_tenant_settings === true ? true : undefined,
+    can_access_onboarding: data.can_access_onboarding === true ? true : undefined,
+    is_platform_admin: data.is_platform_admin === true ? true : undefined,
     credit_limit:
       creditTracked && data.credit_limit !== undefined && data.credit_limit !== null
         ? Number(data.credit_limit)
@@ -1815,7 +1888,14 @@ export const normalizeFirestoreUser = (docId: string, rawData: any): User => {
       data.role === 'COMMISSION_AGENT'
         ? normalizeCfsPayoutCycle(data.cfs_payout_cycle)
         : undefined,
-  };
+    crate_custody_balance:
+      data.crate_custody_balance !== undefined && data.crate_custody_balance !== null
+        ? Number(data.crate_custody_balance)
+        : undefined,
+    last_crate_issue_date: data.last_crate_issue_date ?? null,
+    last_crate_return_date: data.last_crate_return_date ?? null,
+    account_summary: data.account_summary,
+  });
 };
 
 /**
@@ -2144,4 +2224,237 @@ export const fetchLivePartyCreditFromFirestore = async (
     return null;
   }
 };
+
+let activeCfsMarginCleanupPromise: Promise<{
+  success: boolean;
+  deletedDocIds: string[];
+  upsertedCount: number;
+  updatedUsersCount: number;
+  deduplicatedEntries?: CfsMarginLedgerEntry[];
+  updatedUsers?: User[];
+  error?: string;
+}> | null = null;
+
+/**
+ * One-click & automated reconciliation for `cfs_margin_ledger`:
+ * - Scans Firestore `cfs_margin_ledger` for duplicate or legacy non-canonical docs
+ *   (e.g., `cml_inv_inv_*` or random IDs) and deletes them.
+ * - Rebuilds and upserts clean canonical `cml_${invoice.id}` docs via `setDoc(..., { merge: true })`.
+ * - Recomputes and merges `users/{userId}.account_summary` for all CFS (`COMMISSION_AGENT`) accounts.
+ */
+export const deduplicateAndSyncCfsMarginLedgerInFirestore = async (params?: {
+  tenantId?: string;
+  users?: User[];
+  distributors?: DistributorInstitution[];
+  companies?: Company[];
+  orders?: Order[];
+  invoices?: Invoice[];
+  payments?: Payment[];
+  salesRepRemittanceLedger?: SalesRepRemittanceEntry[];
+  tenantSettings?: TenantSettings | null;
+  defaultCreditLimit?: number;
+}): Promise<{
+  success: boolean;
+  deletedDocIds: string[];
+  upsertedCount: number;
+  updatedUsersCount: number;
+  deduplicatedEntries?: CfsMarginLedgerEntry[];
+  updatedUsers?: User[];
+  error?: string;
+}> => {
+  if (activeCfsMarginCleanupPromise) {
+    return activeCfsMarginCleanupPromise;
+  }
+
+  activeCfsMarginCleanupPromise = (async () => {
+    const db = getDb();
+    if (!db) {
+      return {
+        success: false,
+        deletedDocIds: [],
+        upsertedCount: 0,
+        updatedUsersCount: 0,
+        error: 'Firestore SDK is not initialized',
+      };
+    }
+
+    try {
+      const [
+        cfsMarginSnap,
+        invoicesSnap,
+        ordersSnap,
+        usersSnap,
+        distSnap,
+        companiesSnap,
+        paymentsSnap,
+        remittanceSnap,
+        tenantSettingsSnap,
+      ] = await Promise.all([
+        getDocs(collection(db, COLLECTIONS.CFS_MARGIN_LEDGER)),
+        params?.invoices ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.INVOICES)),
+        params?.orders ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.ORDERS)),
+        params?.users ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.USERS)),
+        params?.distributors ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.DISTRIBUTORS)),
+        params?.companies ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.COMPANIES)),
+        params?.payments ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.PAYMENTS)),
+        params?.salesRepRemittanceLedger
+          ? Promise.resolve(null)
+          : getDocs(collection(db, COLLECTIONS.SALES_REP_REMITTANCE_LEDGER)),
+        params?.tenantSettings ? Promise.resolve(null) : getDocs(collection(db, COLLECTIONS.TENANT_SETTINGS)),
+      ]);
+
+      const users =
+        params?.users ||
+        (usersSnap
+          ? backfillMissingUserCodes(usersSnap.docs.map((d) => normalizeFirestoreUser(d.id, d.data()))).users
+          : cachedLookupUsers);
+      const distributors =
+        params?.distributors ||
+        (distSnap ? distSnap.docs.map((d) => d.data() as DistributorInstitution) : cachedLookupDistributors);
+      const companies =
+        params?.companies ||
+        (companiesSnap ? companiesSnap.docs.map((d) => normalizeFirestoreCompany(d.id, d.data())) : []);
+      const orders =
+        params?.orders ||
+        (ordersSnap
+          ? deduplicateOrders(ordersSnap.docs.map((d) => normalizeFirestoreOrder(d.id, d.data(), users, distributors)))
+          : []);
+      const invoices =
+        params?.invoices ||
+        (invoicesSnap
+          ? invoicesSnap.docs.map((d) => normalizeFirestoreInvoice(d.id, d.data(), users, distributors, cachedLookupRetailers))
+          : []);
+      const payments =
+        params?.payments ||
+        (paymentsSnap
+          ? paymentsSnap.docs.map((d) => normalizeFirestorePayment(d.id, d.data(), users, distributors, cachedLookupRetailers))
+          : cachedLookupPayments);
+      const salesRepRemittanceLedger =
+        params?.salesRepRemittanceLedger ||
+        (remittanceSnap
+          ? deduplicateSalesRepRemittanceLedger(
+              remittanceSnap.docs.map((d) => ({
+                ...(d.data() as SalesRepRemittanceEntry),
+                id: (d.data() as any).id || d.id,
+              }))
+            )
+          : []);
+
+      const tenantId = params?.tenantId;
+      const tenantSettings =
+        params?.tenantSettings ||
+        (tenantSettingsSnap && tenantId
+          ? (tenantSettingsSnap.docs.find((d) => d.id === tenantId)?.data() as TenantSettings | undefined)
+          : undefined) ||
+        null;
+
+      const scopedInvoices = tenantId ? invoices.filter((i) => i.tenant_id === tenantId) : invoices;
+      const scopedOrders = tenantId ? orders.filter((o) => o.tenant_id === tenantId) : orders;
+      const scopedUsers = tenantId ? users.filter((u) => u.tenant_id === tenantId) : users;
+      const scopedCompanies = tenantId ? companies.filter((c) => c.tenant_id === tenantId) : companies;
+      const scopedDistributors = tenantId ? distributors.filter((d) => d.tenant_id === tenantId) : distributors;
+
+      const rawCandidates = cfsMarginSnap.docs
+        .map((d) => ({
+          docId: d.id,
+          entry: normalizeCfsMarginLedgerEntry(d.id, d.data()),
+        }))
+        .filter((cand) => !tenantId || cand.entry.tenant_id === tenantId);
+
+      const reconciled = reconcileAndDeduplicateCfsMarginLedger({
+        entries: rawCandidates,
+        invoices: scopedInvoices,
+        orders: scopedOrders,
+        users: scopedUsers,
+        distributors: scopedDistributors,
+        companies: scopedCompanies,
+      });
+
+      const ops: Array<{ type: 'upsert' | 'delete'; docId: string; payload?: CfsMarginLedgerEntry }> = [];
+      reconciled.docsToUpsert.forEach((entry) => {
+        ops.push({ type: 'upsert', docId: entry.id, payload: stripUndefined(entry) });
+      });
+      reconciled.docIdsToDelete.forEach((docId) => {
+        ops.push({ type: 'delete', docId });
+      });
+
+      for (let i = 0; i < ops.length; i += 400) {
+        const batch = writeBatch(db);
+        const chunk = ops.slice(i, i + 400);
+        chunk.forEach((op) => {
+          const ref = doc(db, COLLECTIONS.CFS_MARGIN_LEDGER, op.docId);
+          if (op.type === 'upsert' && op.payload) {
+            batch.set(ref, op.payload, { merge: true });
+          } else if (op.type === 'delete') {
+            batch.delete(ref);
+          }
+        });
+        await batch.commit();
+      }
+
+      // Recompute and merge atomic account_summary onto all COMMISSION_AGENT users in scope
+      const nowIso = new Date().toISOString();
+      const cfsUsers = scopedUsers.filter((u) => u.role === 'COMMISSION_AGENT');
+      const updatedUsersMap = new Map<string, User>();
+      let updatedUsersCount = 0;
+
+      for (let i = 0; i < cfsUsers.length; i += 400) {
+        const batch = writeBatch(db);
+        const chunk = cfsUsers.slice(i, i + 400);
+        chunk.forEach((cfsUser) => {
+          const summary = computeUserAccountSummary(cfsUser, {
+            orders: scopedOrders,
+            invoices: scopedInvoices,
+            payments: tenantId ? payments.filter((p) => p.tenant_id === tenantId) : payments,
+            distributors: scopedDistributors,
+            cfsMarginLedger: reconciled.deduplicatedEntries,
+            salesRepRemittanceLedger,
+            tenantSettings,
+            allUsers: scopedUsers,
+            defaultCreditLimit: params?.defaultCreditLimit,
+            nowIso,
+          });
+          const docId = cfsUser.firestore_doc_id || cfsUser.id;
+          const userPatch = {
+            account_summary: summary,
+            current_outstanding: summary.total_liability,
+            utilized_credit: summary.total_liability,
+            available_credit: summary.available_credit,
+            remaining_credit: summary.available_credit,
+            credit_limit: summary.credit_limit,
+          };
+          batch.set(doc(db, COLLECTIONS.USERS, docId), stripUndefined(userPatch), { merge: true });
+          updatedUsersMap.set(cfsUser.id, { ...cfsUser, ...userPatch });
+          updatedUsersCount += 1;
+        });
+        await batch.commit();
+      }
+
+      const nextUsers = users.map((u) => updatedUsersMap.get(u.id) || u);
+
+      return {
+        success: true,
+        deletedDocIds: reconciled.docIdsToDelete,
+        upsertedCount: reconciled.docsToUpsert.length,
+        updatedUsersCount,
+        deduplicatedEntries: reconciled.deduplicatedEntries,
+        updatedUsers: nextUsers,
+      };
+    } catch (error: any) {
+      const errInfo = handleFirestoreError(error, OperationType.WRITE, COLLECTIONS.CFS_MARGIN_LEDGER);
+      return {
+        success: false,
+        deletedDocIds: [],
+        upsertedCount: 0,
+        updatedUsersCount: 0,
+        error: errInfo.error,
+      };
+    } finally {
+      activeCfsMarginCleanupPromise = null;
+    }
+  })();
+
+  return activeCfsMarginCleanupPromise;
+};
+
 

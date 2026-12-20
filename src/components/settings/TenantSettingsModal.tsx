@@ -47,7 +47,7 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
           <div>
             <h3 className="font-bold text-fg-emphasized text-base">Backend Team Access Only</h3>
             <p className="text-xs text-fg-muted mt-1">
-              Tenant Settings are restricted to backend administrator with User ID <strong>7830260134</strong>.
+              Tenant Settings are restricted to authorized platform administrators.
             </p>
           </div>
           <button

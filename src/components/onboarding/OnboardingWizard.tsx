@@ -66,7 +66,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onComplete }
         <div>
           <h3 className="font-bold text-fg-emphasized text-base">Restricted User Access</h3>
           <p className="text-xs text-fg-muted mt-1">
-            Tenant Setup and Onboarding Wizard are strictly accessible to current user: <strong>Yash Sharma</strong>.
+            Tenant Setup and Onboarding Wizard are restricted to authorized platform administrators.
           </p>
         </div>
         <button

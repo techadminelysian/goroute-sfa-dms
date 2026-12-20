@@ -1,5 +1,5 @@
 import React from 'react';
-import { LucideIcon, TrendingUp, TrendingDown, Minus } from 'lucide-react';
+import { LucideIcon, TrendingUp, TrendingDown } from 'lucide-react';
 
 interface KPICardProps {
   title: string;
@@ -77,19 +77,19 @@ export const KPICard: React.FC<KPICardProps> = ({
             {value}
           </div>
           {badge && (
-            <span className="px-2 py-0.5 text-[10px] font-semibold rounded-md bg-neutral-subtle text-neutral-fg border border-neutral-border">
+            <span className="px-2 py-0.5 text-[10px] font-semibold rounded-md bg-neutral-subtle text-neutral-fg border border-neutral-border shrink-0">
               {badge}
             </span>
           )}
         </div>
       </div>
 
-      <div className="mt-3 pt-2.5 border-t border-border flex items-center justify-between text-xs">
+      <div className="mt-3 pt-2.5 border-t border-border flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs min-w-0">
         {delta ? (
-          <div className="flex items-center gap-1.5 font-medium">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-medium min-w-0">
             {isUp ? (
               <span
-                className={`inline-flex items-center gap-0.5 tabular-nums ${
+                className={`inline-flex items-center gap-0.5 tabular-nums shrink-0 ${
                   delta.isPositive === false ? 'text-destructive-fg' : 'text-success-fg'
                 }`}
               >
@@ -98,7 +98,7 @@ export const KPICard: React.FC<KPICardProps> = ({
               </span>
             ) : isDown ? (
               <span
-                className={`inline-flex items-center gap-0.5 tabular-nums ${
+                className={`inline-flex items-center gap-0.5 tabular-nums shrink-0 ${
                   delta.isPositive === true ? 'text-success-fg' : 'text-destructive-fg'
                 }`}
               >
@@ -106,23 +106,24 @@ export const KPICard: React.FC<KPICardProps> = ({
                 {delta.value}
               </span>
             ) : (
-              <span className="inline-flex items-center gap-0.5 text-fg-muted tabular-nums">
-                <Minus size={13} />
+              <span className="inline-flex items-center text-fg-muted tabular-nums shrink-0">
                 {delta.value}
               </span>
             )}
-            <span className="text-fg-subtle text-[11px]">
-              {delta.label || 'vs prior 30d'}
-            </span>
+            {delta.label && (
+              <span className="text-[11px] font-normal text-fg-subtle leading-tight">
+                {delta.label}
+              </span>
+            )}
           </div>
         ) : (
-          <div className="text-fg-muted text-[11px]">
+          <div className="text-fg-muted text-[11px] min-w-0">
             {displaySubtext || 'Operational metric'}
           </div>
         )}
 
         {subtext && delta && (
-          <span className="text-[11px] text-fg-muted truncate max-w-[120px]">
+          <span className="text-[11px] text-fg-muted text-right min-w-0">
             {subtext}
           </span>
         )}

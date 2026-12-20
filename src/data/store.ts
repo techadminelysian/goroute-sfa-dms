@@ -32,6 +32,7 @@ import {
   WorkflowNotification,
   AdminResetUserPasswordResponse,
   ReturnableAssetLedgerEntry,
+  AssetMovementType,
   SalesRepRemittanceEntry,
   InwardReceipt,
   DispatchAllocation,
@@ -59,7 +60,9 @@ import {
   findFirestoreUserByMobile,
   fetchCreditGateCollectionsFromFirestore,
   cleanupDuplicatePartyLedgerInFirestore,
-  commitOrderForwardTransitionInFirestore
+  commitOrderForwardTransitionInFirestore,
+  publishUserAccountSummaryToFirestore,
+  deduplicateAndSyncCfsMarginLedgerInFirestore
 } from '../firebase/firestoreService';
 import {
   CreditPartyKind,
@@ -68,11 +71,14 @@ import {
   calculatePartyLiveOutstanding,
   canApproveCreditNoteDiscount,
   canVerifyB2BPayments,
+  computeUserAccountSummary,
+  doesInvoiceBelongToPartySet,
   evaluatePaymentVerificationMismatch,
   findDuplicatePaymentReference,
   isCreditTrackedUserRole,
   normalizePaymentStatusValue,
   reconcileAndDeduplicatePartyLedgerEntries,
+  reconcileUnallocatedVerifiedPayments,
   resolveCanonicalPartyIdentityForLedger,
   resolveOrderCreditExposure
 } from '../utils/creditLedger';
@@ -107,6 +113,19 @@ import {
   resolveDispatchPointForPO,
 } from '../utils/dispatcherSync';
 import {
+  CratePartyType,
+  applyDispatchPointCrateDelta,
+  buildCrateMovementResult,
+  resolveCrateParty,
+  resolveOrderCrateHolder,
+  upsertReturnableAssetLedgerEntries,
+} from '../utils/crateCustody';
+import {
+  ensureFullISO,
+  formatCleanPaymentDescription,
+  formatISTDateTime,
+} from '../utils/dateFormat';
+import {
   CAN_VERIFY_REMITTANCE_ROLES,
   canVerifySalesRepRemittance,
   canonicalRemittanceOrderKey,
@@ -123,10 +142,12 @@ import {
   canDisburseMarginPayout,
   canInitiateMarginPayout,
   deduplicateCfsMarginLedger,
+  getCanonicalCfsMarginAccrualId,
   normalizeCfsMarginLedgerEntry,
   normalizeCfsPayoutCycle,
   normalizeMarginPayoutMode,
   normalizeMarginPayoutRequest,
+  reconcileAndDeduplicateCfsMarginLedger,
   resolveCfsPayoutCycle,
   resolveCfsUserForInvoice,
   round2Margin,
@@ -149,10 +170,10 @@ import {
   checkClientRateLimit,
   recordClientFailedAttempt,
   clearClientRateLimit,
-  hashClientPassword,
   isMobileOnlyRole,
   getPlatformForRole,
-  getWebPortalBlockedMessage
+  getWebPortalBlockedMessage,
+  sanitizeUserForClient
 } from '../utils/authClient';
 import {
   backfillMissingUserCodes,
@@ -249,6 +270,13 @@ const loadStore = (): StoreData => {
         resolvedRole = 'COMMISSION_AGENT';
       }
 
+      // Enforce signed server sessions only (reject stale local-only tokens)
+      if (resolvedToken && !String(resolvedToken).startsWith('sess_v1.')) {
+        resolvedUserId = null;
+        resolvedToken = null;
+        clearSession();
+      }
+
       // Enforce Web Portal RBAC: never hydrate a cached web session for mobile-only roles
       if (isMobileOnlyRole(resolvedRole)) {
         resolvedUserId = null;
@@ -261,12 +289,12 @@ const loadStore = (): StoreData => {
         mergedUsers.map((u) => {
           const isAgent = (u.role as any) === 'AGENT' || u.role === 'COMMISSION_AGENT';
           const normalizedRole = isAgent ? ('COMMISSION_AGENT' as UserRole) : u.role;
-          return {
+          return sanitizeUserForClient({
             ...u,
             role: normalizedRole,
             platform: getPlatformForRole(normalizedRole),
             dispatch_point_id: isAgent ? null : u.dispatch_point_id,
-          };
+          });
         })
       ).users;
 
@@ -471,7 +499,11 @@ const getStoreSnapshot = () => storeVersion;
 const persist = () => {
   storeVersion++;
   try {
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(memoryStore));
+    const safeStore: StoreData = {
+      ...memoryStore,
+      users: (memoryStore.users || []).map((u) => sanitizeUserForClient(u)),
+    };
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(safeStore));
   } catch (e) {
     console.error('Failed to persist store', e);
   }
@@ -606,7 +638,7 @@ export const initFirestoreIntegration = async (forceRefetch = false) => {
         }
         if (Array.isArray(fetchResult.data.users) && fetchResult.data.users.length > 0) {
           const { users: backfilledUsers, changedUsers: backfilledChangedUsers } = backfillMissingUserCodes(fetchResult.data.users);
-          memoryStore.users = backfilledUsers;
+          memoryStore.users = backfilledUsers.map((u) => sanitizeUserForClient(u));
           if (backfilledChangedUsers.length > 0 && isFirebaseConfigured()) {
             backfilledChangedUsers.forEach((u) => {
               saveRecordToFirestore(COLLECTIONS.USERS, u.firestore_doc_id || u.id, { user_code: u.user_code });
@@ -643,6 +675,7 @@ export const initFirestoreIntegration = async (forceRefetch = false) => {
         memoryStore.firebaseErrorMessage = null;
         memoryStore.lastSyncedAt = new Date().toISOString();
         syncMissingOrderDebitLedgerEntries();
+        reconcileUnallocatedVerifiedPaymentsInStore();
         syncCfsMarginLedgerAndPersist();
         (memoryStore.orders || []).forEach((ord) => {
           if (isSalesRepOrderDispatchedForRemittance(ord)) {
@@ -654,35 +687,41 @@ export const initFirestoreIntegration = async (forceRefetch = false) => {
         persist();
         void runStartupPartyLedgerReconcile(forceRefetch);
 
-        // Seamlessly upgrade any pre-existing local session token (e.g. sess_local_*) to a signed server token
-        if (memoryStore.currentUserId && (!memoryStore.authToken || !memoryStore.authToken.startsWith('sess_v1.'))) {
-          const restoredUser = memoryStore.users.find(
-            (u) => u.id === memoryStore.currentUserId || u.firestore_doc_id === memoryStore.currentUserId
-          );
-          if (restoredUser && !isMobileOnlyRole(restoredUser.role)) {
-            fetch('/api/auth/sync-session', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-client-platform': 'WEB' },
-              body: JSON.stringify({ user: restoredUser, client_platform: 'WEB' })
+        // Refresh only an already-authenticated signed server session; clear any stale unauthenticated tokens
+        if (memoryStore.authToken && !memoryStore.authToken.startsWith('sess_v1.')) {
+          clearSession();
+          memoryStore.currentUserId = null;
+          memoryStore.authToken = null;
+          persist();
+        } else if (memoryStore.currentUserId && memoryStore.authToken?.startsWith('sess_v1.')) {
+          const activeToken = memoryStore.authToken;
+          fetch('/api/auth/sync-session', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-client-platform': 'WEB',
+              Authorization: `Bearer ${activeToken}`,
+            },
+            body: JSON.stringify({ client_platform: 'WEB' })
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((syncData) => {
+              if (syncData?.success && syncData?.token && syncData?.user) {
+                const safeUser = sanitizeUserForClient(syncData.user);
+                memoryStore.authToken = syncData.token;
+                const savedSess = getSavedSession();
+                saveSession(
+                  {
+                    token: syncData.token,
+                    user: safeUser,
+                    expires_at: syncData.expires_at || savedSess?.expires_at || new Date(Date.now() + 24 * 3600 * 1000).toISOString()
+                  },
+                  true
+                );
+                persist();
+              }
             })
-              .then((r) => (r.ok ? r.json() : null))
-              .then((syncData) => {
-                if (syncData?.success && syncData?.token) {
-                  memoryStore.authToken = syncData.token;
-                  const savedSess = getSavedSession();
-                  saveSession(
-                    {
-                      token: syncData.token,
-                      user: syncData.user || restoredUser,
-                      expires_at: syncData.expires_at || savedSess?.expires_at || new Date(Date.now() + 24 * 3600 * 1000).toISOString()
-                    },
-                    true
-                  );
-                  persist();
-                }
-              })
-              .catch(() => {});
-          }
+            .catch(() => {});
         }
       }
 
@@ -815,7 +854,7 @@ export const initFirestoreIntegration = async (forceRefetch = false) => {
       }
       if (liveData.users && liveData.users.length > 0) {
         const { users: normalizedLiveUsers } = backfillMissingUserCodes(liveData.users);
-        memoryStore.users = normalizedLiveUsers;
+        memoryStore.users = normalizedLiveUsers.map((u) => sanitizeUserForClient(u));
         if (memoryStore.dispatchPoints.length > 0) {
           memoryStore.dispatchPoints = syncDispatchPointsForUsers(
             memoryStore.dispatchPoints,
@@ -894,6 +933,80 @@ export const calculateRetailerOutstanding = (
   });
 };
 
+const buildAccountSummaryInStore = (user: User, nowIso?: string) => {
+  const tId = user.tenant_id || memoryStore.activeTenantId;
+  const tenantSettings = memoryStore.tenantSettings?.[tId] || null;
+  return computeUserAccountSummary(user, {
+    orders: memoryStore.orders || [],
+    invoices: memoryStore.invoices || [],
+    payments: memoryStore.payments || [],
+    distributors: memoryStore.distributors || [],
+    cfsMarginLedger: memoryStore.cfsMarginLedger || [],
+    salesRepRemittanceLedger: memoryStore.salesRepRemittanceLedger || [],
+    tenantSettings,
+    allUsers: memoryStore.users || [],
+    defaultCreditLimit: tenantSettings?.credit_limit_default ?? 50000,
+    nowIso,
+  });
+};
+
+const publishAccountSummaryForUserIds = (
+  candidateIds: Array<string | null | undefined>,
+  tenantId?: string,
+  nowIso?: string
+) => {
+  const cleanSet = new Set(
+    candidateIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+  );
+  if (cleanSet.size === 0) return;
+
+  const updatedUserIds = new Set<string>();
+  const timestamp = nowIso || new Date().toISOString();
+
+  memoryStore.users = (memoryStore.users || []).map((u) => {
+    if (tenantId && u.tenant_id !== tenantId) return u;
+    if (
+      u.role !== 'DISTRIBUTOR' &&
+      u.role !== 'COMMISSION_AGENT' &&
+      u.role !== 'SALES_EXECUTIVE'
+    ) {
+      return u;
+    }
+    const matches =
+      cleanSet.has(u.id) ||
+      (u.firestore_doc_id && cleanSet.has(u.firestore_doc_id)) ||
+      (u.user_code && cleanSet.has(u.user_code)) ||
+      (u.distributor_id && cleanSet.has(u.distributor_id));
+    if (!matches || updatedUserIds.has(u.id)) return u;
+    updatedUserIds.add(u.id);
+
+    const summary = buildAccountSummaryInStore(u, timestamp);
+    const extraFields: Partial<User> =
+      u.role === 'SALES_EXECUTIVE'
+        ? { pending_remittance: summary.pending_remittance }
+        : {
+            current_outstanding: summary.total_liability,
+            utilized_credit: summary.total_liability,
+            available_credit: summary.available_credit,
+            remaining_credit: summary.available_credit,
+            credit_limit: summary.credit_limit,
+          };
+    const nextUser: User = {
+      ...u,
+      ...extraFields,
+      account_summary: summary,
+    };
+    if (isFirebaseConfigured()) {
+      publishUserAccountSummaryToFirestore(
+        u.firestore_doc_id || u.id,
+        summary,
+        extraFields
+      );
+    }
+    return nextUser;
+  });
+};
+
 // Recalculates live party credit metrics, updates Retailer/Distributor/User docs in memory & Firestore,
 // and optionally appends a chronological PartyLedgerEntry to Cloud Firestore `party_ledger`.
 const syncPartyCreditAndWriteLedger = (params: {
@@ -949,7 +1062,14 @@ const syncPartyCreditAndWriteLedger = (params: {
     return null;
   }
 
-  const targetId = params.partyId || params.order?.retailer_id || params.invoice?.retailer_id || params.payment?.retailer_id;
+  const targetId =
+    params.partyId ||
+    params.order?.retailer_id ||
+    params.order?.commission_agent_id ||
+    params.order?.party_id ||
+    params.invoice?.retailer_id ||
+    params.invoice?.cfs_user_id ||
+    params.payment?.retailer_id;
 
   if (params.order) {
     const effectiveOrderRole = resolveEffectiveOrderSourceRole(
@@ -974,14 +1094,27 @@ const syncPartyCreditAndWriteLedger = (params: {
     ? partyRecords.find((p) => p.matchIds.includes(targetId))
     : undefined;
 
-  if (
-    !matchedParty &&
-    params.order?.created_by_user_id &&
-    (params.order.channel === 'DISTRIBUTOR' || params.order.order_source_role === 'DISTRIBUTOR')
-  ) {
-    matchedParty = partyRecords.find((p) =>
-      p.matchIds.includes(params.order!.created_by_user_id)
+  if (!matchedParty && params.order) {
+    const candidateIds = [
+      params.order.commission_agent_id,
+      params.order.party_id,
+      params.order.created_by_user_id,
+    ].filter((v): v is string => Boolean(v));
+    const effectiveOrderRole = resolveEffectiveOrderSourceRole(
+      params.order,
+      tenantUsers,
+      tenantDistributors
     );
+    if (
+      candidateIds.length > 0 &&
+      (effectiveOrderRole === 'DISTRIBUTOR' ||
+        effectiveOrderRole === 'COMMISSION_AGENT' ||
+        params.order.channel === 'DISTRIBUTOR' ||
+        params.order.order_source_role === 'DISTRIBUTOR' ||
+        params.order.order_source_role === 'COMMISSION_AGENT')
+    ) {
+      matchedParty = partyRecords.find((p) => candidateIds.some((cid) => p.matchIds.includes(cid)));
+    }
   }
 
   // Payment credits must ALWAYS record an immutable customer ledger entry even if the party has active credit tracking disabled
@@ -1042,7 +1175,7 @@ const syncPartyCreditAndWriteLedger = (params: {
     return null;
   }
 
-  // Sync computed totals onto matching Retailer / Distributor / Credit-Tracked User documents
+  // Sync computed totals & canonical account_summary onto matching Retailer / Distributor / Credit-Tracked User documents
   if (!isFallbackPaymentParty) {
     const matchIdSet = new Set(matchedParty.matchIds);
 
@@ -1083,8 +1216,21 @@ const syncPartyCreditAndWriteLedger = (params: {
       return d;
     });
 
+    const nowIso = new Date().toISOString();
     memoryStore.users = (memoryStore.users || []).map((u) => {
-      if (u.tenant_id === params.tenantId && matchIdSet.has(u.id)) {
+      if (
+        u.tenant_id === params.tenantId &&
+        (matchIdSet.has(u.id) ||
+          (u.firestore_doc_id && matchIdSet.has(u.firestore_doc_id)) ||
+          (u.distributor_id && matchIdSet.has(u.distributor_id)))
+      ) {
+        const accountSummary = buildAccountSummaryInStore(
+          {
+            ...u,
+            current_outstanding: matchedParty!.total_liability,
+          },
+          nowIso
+        );
         const updatedUser: User = {
           ...u,
           current_outstanding: matchedParty!.total_liability,
@@ -1092,18 +1238,32 @@ const syncPartyCreditAndWriteLedger = (params: {
           available_credit: matchedParty!.available_credit,
           remaining_credit: matchedParty!.remaining_credit,
           fund_shortage: matchedParty!.fund_shortage,
+          account_summary: accountSummary,
         };
         if (isFirebaseConfigured()) {
-          saveRecordToFirestore(
-            COLLECTIONS.USERS,
+          publishUserAccountSummaryToFirestore(
             updatedUser.firestore_doc_id || updatedUser.id,
-            updatedUser
+            accountSummary,
+            {
+              current_outstanding: updatedUser.current_outstanding,
+              utilized_credit: updatedUser.utilized_credit,
+              available_credit: updatedUser.available_credit,
+              remaining_credit: updatedUser.remaining_credit,
+              fund_shortage: updatedUser.fund_shortage,
+            }
           );
         }
         return updatedUser;
       }
       return u;
     });
+  } else {
+    publishAccountSummaryForUserIds(matchedParty.matchIds, params.tenantId);
+  }
+
+  // If the order had a separate CFS (commission_agent_id) not in matchedParty, keep their account_summary synced too
+  if (params.order?.commission_agent_id && !matchedParty.matchIds.includes(params.order.commission_agent_id)) {
+    publishAccountSummaryForUserIds([params.order.commission_agent_id], params.tenantId);
   }
 
   // Append chronological audit entry to party_ledger when an explicit event occurred
@@ -1296,15 +1456,22 @@ const applyVerifiedPaymentToInvoices = (
   if (!payment || payment.payment_purpose === 'SALES_REP_REMITTANCE' || payment.status !== 'VERIFIED') {
     return payment?.allocations || [];
   }
-  const paymentAmount = Math.max(0, Math.round((Number(payment.amount) || 0) * 100) / 100);
+  const paymentAmount = Math.max(
+    0,
+    Math.round((Number(payment.verified_amount ?? payment.amount) || 0) * 100) / 100
+  );
   if (paymentAmount <= 0) return payment.allocations || [];
 
   const tenantId = payment.tenant_id || memoryStore.activeTenantId;
+  const tenantOrders = (memoryStore.orders || []).filter((o) => !o.tenant_id || o.tenant_id === tenantId);
+  const ordersById = new Map<string, Order>();
+  tenantOrders.forEach((o) => ordersById.set(o.id, o));
+
   const partyRecords = buildPartyCreditRecords({
     retailers: (memoryStore.retailers || []).filter((r) => !r.tenant_id || r.tenant_id === tenantId),
     distributors: (memoryStore.distributors || []).filter((d) => !d.tenant_id || d.tenant_id === tenantId),
     users: (memoryStore.users || []).filter((u) => !u.tenant_id || u.tenant_id === tenantId),
-    orders: (memoryStore.orders || []).filter((o) => !o.tenant_id || o.tenant_id === tenantId),
+    orders: tenantOrders,
     invoices: (memoryStore.invoices || []).filter((i) => !i.tenant_id || i.tenant_id === tenantId),
     payments: (memoryStore.payments || []).filter((p) => !p.tenant_id || p.tenant_id === tenantId),
     defaultCreditLimit: memoryStore.tenantSettings?.[tenantId]?.credit_limit_default ?? 50000,
@@ -1323,11 +1490,12 @@ const applyVerifiedPaymentToInvoices = (
 
   const allocateToInvoice = (inv: Invoice, requestedAmount: number) => {
     if (remainingBudget <= 0 || requestedAmount <= 0) return;
+    if (inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL') return;
     const netTotal = getInvoiceNetTotalForStore(inv);
     const alreadyAdded = deltaByInvoiceId.get(inv.id) || 0;
     const currentPaid = (Number(inv.paid_amount) || 0) + alreadyAdded;
     const invDue = Math.max(0, Math.round((netTotal - currentPaid) * 100) / 100);
-    if (invDue <= 0) return;
+    if (invDue <= 0.005) return;
     const applied = Math.round(Math.min(remainingBudget, invDue, requestedAmount) * 100) / 100;
     if (applied <= 0) return;
     deltaByInvoiceId.set(inv.id, Math.round((alreadyAdded + applied) * 100) / 100);
@@ -1361,11 +1529,19 @@ const applyVerifiedPaymentToInvoices = (
     if (remainingBudget > 0 && matchIdSet.size > 0) {
       const openPartyInvoices = (memoryStore.invoices || [])
         .filter((inv) => {
-          if (!inv.retailer_id || !matchIdSet.has(inv.retailer_id)) return false;
+          if (inv.tenant_id && payment.tenant_id && inv.tenant_id !== payment.tenant_id) return false;
           if (inv.status === 'PAID') return false;
+          if (inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL') return false;
+          const belongs = doesInvoiceBelongToPartySet({
+            invoice: inv,
+            matchIdSet,
+            partyRole: matchedParty?.role,
+            ordersById,
+          });
+          if (!belongs) return false;
           const netTotal = getInvoiceNetTotalForStore(inv);
           const alreadyAdded = deltaByInvoiceId.get(inv.id) || 0;
-          return netTotal - ((Number(inv.paid_amount) || 0) + alreadyAdded) > 0;
+          return netTotal - ((Number(inv.paid_amount) || 0) + alreadyAdded) > 0.005;
         })
         .sort((a, b) => (a.invoice_date || '').localeCompare(b.invoice_date || '') || a.id.localeCompare(b.id));
 
@@ -1377,20 +1553,43 @@ const applyVerifiedPaymentToInvoices = (
   }
 
   if (deltaByInvoiceId.size > 0) {
+    const affectedCfsIds = new Set<string>();
     memoryStore.invoices = (memoryStore.invoices || []).map((inv) => {
       const added = deltaByInvoiceId.get(inv.id);
       if (!added) return inv;
       const netTotal = getInvoiceNetTotalForStore(inv);
       const newPaid = Math.min(netTotal, Math.round(((Number(inv.paid_amount) || 0) + added) * 100) / 100);
       const newStatus: Invoice['status'] =
-        newPaid >= netTotal ? 'PAID' : newPaid > 0 ? 'PARTIAL' : inv.status;
-      const updatedInv: Invoice = { ...inv, paid_amount: newPaid, status: newStatus };
+        newPaid >= netTotal - 0.005 ? 'PAID' : newPaid > 0 ? 'PARTIAL' : inv.status;
+      const nextRetailerId =
+        inv.retailer_id ||
+        matchedParty?.id ||
+        inv.cfs_user_id ||
+        payment.retailer_id ||
+        '';
+      const nextCfsUserId =
+        inv.cfs_user_id ||
+        (matchedParty?.role === 'COMMISSION_AGENT' || matchedParty?.category === 'CFS'
+          ? matchedParty.id
+          : null);
+      if (nextCfsUserId) affectedCfsIds.add(nextCfsUserId);
+      const updatedInv: Invoice = {
+        ...inv,
+        retailer_id: nextRetailerId,
+        cfs_user_id: nextCfsUserId,
+        paid_amount: newPaid,
+        status: newStatus,
+      };
       if (isFirebaseConfigured()) {
         saveRecordToFirestore(COLLECTIONS.INVOICES, inv.id, updatedInv);
       }
       return updatedInv;
     });
     syncCfsMarginLedgerAndPersist();
+    publishAccountSummaryForUserIds(
+      [payment.retailer_id, matchedParty?.id, ...Array.from(affectedCfsIds)],
+      tenantId
+    );
   }
 
   return finalAllocations;
@@ -1403,14 +1602,74 @@ const syncCfsMarginLedgerAndPersist = (nowIso?: string) => {
     users: memoryStore.users || [],
     nowIso,
   });
-  if (changedEntries.length > 0) {
-    memoryStore.cfsMarginLedger = deduplicateCfsMarginLedger(nextEntries);
+  const staleDocIds: string[] = [];
+  const canonicalizedEntries = nextEntries.map((entry) => {
+    if (entry.entry_type === 'ORDER_MARGIN_ACCRUED' && entry.invoice_id) {
+      const canonicalId = getCanonicalCfsMarginAccrualId(entry.invoice_id);
+      if (entry.id !== canonicalId) {
+        staleDocIds.push(entry.id);
+        return { ...entry, id: canonicalId };
+      }
+    }
+    return entry;
+  });
+
+  if (changedEntries.length > 0 || staleDocIds.length > 0) {
+    memoryStore.cfsMarginLedger = deduplicateCfsMarginLedger(canonicalizedEntries);
     if (isFirebaseConfigured()) {
+      const staleSet = new Set(staleDocIds);
+      staleSet.forEach((dupId) => {
+        deleteRecordFromFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, dupId);
+      });
       changedEntries.forEach((entry) => {
-        saveRecordToFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, entry.id, entry);
+        const canonicalId =
+          entry.entry_type === 'ORDER_MARGIN_ACCRUED' && entry.invoice_id
+            ? getCanonicalCfsMarginAccrualId(entry.invoice_id)
+            : entry.id;
+        saveRecordToFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, canonicalId, {
+          ...entry,
+          id: canonicalId,
+        });
       });
     }
+    const affectedCfsUserIds = Array.from(
+      new Set(changedEntries.map((e) => e.cfs_user_id).filter(Boolean))
+    );
+    publishAccountSummaryForUserIds(affectedCfsUserIds, undefined, nowIso);
   }
+};
+
+const reconcileUnallocatedVerifiedPaymentsInStore = () => {
+  const activeTenantId = memoryStore.activeTenantId || 'tenant_ms_enterprises';
+  const defaultLimit = memoryStore.tenantSettings?.[activeTenantId]?.credit_limit_default ?? 50000;
+  const reconciled = reconcileUnallocatedVerifiedPayments({
+    payments: memoryStore.payments || [],
+    invoices: memoryStore.invoices || [],
+    orders: memoryStore.orders || [],
+    users: memoryStore.users || [],
+    distributors: memoryStore.distributors || [],
+    retailers: memoryStore.retailers || [],
+    defaultCreditLimit: defaultLimit,
+  });
+
+  if (reconciled.changedPayments.length === 0 && reconciled.changedInvoices.length === 0) {
+    return;
+  }
+
+  memoryStore.payments = reconciled.payments;
+  memoryStore.invoices = reconciled.invoices;
+
+  if (isFirebaseConfigured()) {
+    reconciled.changedInvoices.forEach((inv) => {
+      saveRecordToFirestore(COLLECTIONS.INVOICES, inv.id, inv);
+    });
+    reconciled.changedPayments.forEach((pay) => {
+      saveRecordToFirestore(COLLECTIONS.PAYMENTS, pay.id, pay);
+    });
+  }
+
+  syncCfsMarginLedgerAndPersist();
+  publishAccountSummaryForUserIds(reconciled.affectedPartyUserIds);
 };
 
 // Ensures every credit-tracked Distributor / CFS order (including mobile-originated orders)
@@ -1524,7 +1783,287 @@ const syncMissingOrderDebitLedgerEntries = () => {
   }
 };
 
-// Automatically deducts Depot Stock from stockLedger once per DEPOT_STOCK order upon billing or dispatch
+const recordCrateMovementInternal = (params: {
+  partyType?: CratePartyType;
+  partyId: string;
+  dispatchPointId: string;
+  movementType: AssetMovementType;
+  quantity?: number;
+  adjustedBalance?: number;
+  returnToDepotCrates?: number;
+  referenceDoc?: string;
+  vehicleNumber?: string;
+  notes?: string;
+  linkedOrderId?: string | null;
+  linkedOrderNumber?: string | null;
+  movementKey?: string;
+  actorUserId?: string;
+  actorName?: string;
+  nowIso?: string;
+  skipIfLedgerExists?: boolean;
+}): {
+  success: boolean;
+  message: string;
+  newPartyBalance?: number;
+  newDepotAvailableCrates?: number;
+  ledgerEntry?: ReturnableAssetLedgerEntry;
+} => {
+  const now = params.nowIso || new Date().toISOString();
+  const qty = Math.max(0, Math.round(Number(params.quantity) || 0));
+  const returnToDepot = Math.max(0, Math.round(Number(params.returnToDepotCrates) || 0));
+  const adjustedBalance = Math.max(0, Math.round(Number(params.adjustedBalance ?? 0) || 0));
+
+  if ((params.movementType === 'ISSUED' || params.movementType === 'RETURNED') && qty <= 0) {
+    return { success: false, message: 'Crate movement quantity must be at least 1 crate.' };
+  }
+
+  if (params.movementType === 'AUDIT_ADJUSTMENT') {
+    const hasReasonOrRef = Boolean((params.referenceDoc || '').trim() || (params.notes || '').trim());
+    if (!hasReasonOrRef) {
+      return {
+        success: false,
+        message: 'Sheet reference or settlement reason is required for Audit Adjustment / Close Balance.',
+      };
+    }
+  }
+
+  const resolvedHolder = resolveCrateParty({
+    partyType: params.partyType,
+    partyId: params.partyId,
+    retailers: memoryStore.retailers || [],
+    users: memoryStore.users || [],
+    distributors: memoryStore.distributors || [],
+  });
+  if (!resolvedHolder) {
+    return { success: false, message: 'Selected party was not found.' };
+  }
+
+  const targetDp = (memoryStore.dispatchPoints || []).find(
+    (dp) => dp.id === params.dispatchPointId
+  );
+  const requiresDp =
+    params.movementType === 'ISSUED' ||
+    params.movementType === 'RETURNED' ||
+    returnToDepot > 0;
+  if (requiresDp && !targetDp) {
+    return { success: false, message: 'Please select a valid Dispatch Point.' };
+  }
+
+  const currentUserObj = memoryStore.users.find((u) => u.id === memoryStore.currentUserId);
+  const actorUserId = params.actorUserId || memoryStore.currentUserId || 'usr_billing_1';
+  const actorName = params.actorName || currentUserObj?.name || 'Billing / Dispatcher';
+
+  let holderId = '';
+  let holderName = '';
+  let holderType = resolvedHolder.holderType;
+  let currentBal = 0;
+  let tenantId = memoryStore.activeTenantId || 'tenant_ms_enterprises';
+
+  if (resolvedHolder.kind === 'RETAILER') {
+    holderId = resolvedHolder.retailer.id;
+    holderName = resolvedHolder.retailer.name;
+    currentBal = resolvedHolder.retailer.crate_custody_balance || 0;
+    tenantId = resolvedHolder.retailer.tenant_id || tenantId;
+  } else if (resolvedHolder.kind === 'USER') {
+    holderId = resolvedHolder.user.id;
+    holderName = resolvedHolder.user.name;
+    currentBal =
+      resolvedHolder.user.crate_custody_balance !== undefined
+        ? resolvedHolder.user.crate_custody_balance
+        : resolvedHolder.linkedDistributor?.crate_custody_balance || 0;
+    tenantId = resolvedHolder.user.tenant_id || tenantId;
+  } else {
+    holderId = resolvedHolder.distributor.id;
+    holderName = resolvedHolder.distributor.name;
+    currentBal = resolvedHolder.distributor.crate_custody_balance || 0;
+    tenantId = resolvedHolder.distributor.tenant_id || tenantId;
+  }
+
+  const movementKey =
+    (params.movementKey || '').trim() ||
+    `${holderId}_${targetDp?.id || 'global'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+  const result = buildCrateMovementResult({
+    tenantId,
+    holderType,
+    holderId,
+    holderName,
+    currentBalance: currentBal,
+    movementType: params.movementType,
+    quantity: qty,
+    adjustedBalance,
+    returnToDepotCrates: returnToDepot,
+    dispatchPointId: targetDp?.id || null,
+    dispatchPointCode: targetDp?.code || targetDp?.name || null,
+    linkedOrderId: params.linkedOrderId ?? null,
+    linkedOrderNumber: params.linkedOrderNumber ?? null,
+    movementKey,
+    actorUserId,
+    actorName,
+    nowIso: now,
+    referenceDoc: params.referenceDoc,
+    vehicleNumber: params.vehicleNumber,
+    notes: params.notes,
+  });
+
+  if (
+    params.skipIfLedgerExists &&
+    (memoryStore.returnableAssetLedger || []).some((e) => e.id === result.ledgerEntry.id)
+  ) {
+    return {
+      success: true,
+      message: 'Crate movement already synchronized.',
+      newPartyBalance: currentBal,
+      newDepotAvailableCrates: targetDp?.available_crates,
+      ledgerEntry: result.ledgerEntry,
+    };
+  }
+
+  let updatedDp: DispatchPoint | null = null;
+  if (targetDp && result.dispatchPointAvailableDelta !== 0) {
+    const dpRes = applyDispatchPointCrateDelta(targetDp, result.dispatchPointAvailableDelta);
+    updatedDp = dpRes.updatedDispatchPoint;
+    memoryStore.dispatchPoints = (memoryStore.dispatchPoints || []).map((dp) =>
+      dp.id === updatedDp!.id ? updatedDp! : dp
+    );
+  }
+
+  const isIssueDateUpdate =
+    params.movementType === 'ISSUED' ||
+    (params.movementType === 'AUDIT_ADJUSTMENT' && result.newPartyBalance > currentBal);
+  const isReturnDateUpdate =
+    params.movementType === 'RETURNED' ||
+    (params.movementType === 'AUDIT_ADJUSTMENT' &&
+      (returnToDepot > 0 || result.newPartyBalance <= currentBal));
+
+  if (resolvedHolder.kind === 'RETAILER') {
+    const targetRetailer = resolvedHolder.retailer;
+    const updatedRetailer: Retailer = {
+      ...targetRetailer,
+      crate_custody_balance: result.newPartyBalance,
+      last_crate_issue_date: isIssueDateUpdate ? now : targetRetailer.last_crate_issue_date ?? null,
+      last_crate_return_date: isReturnDateUpdate ? now : targetRetailer.last_crate_return_date ?? null,
+    };
+    memoryStore.retailers = (memoryStore.retailers || []).map((r) =>
+      r.id === targetRetailer.id ? updatedRetailer : r
+    );
+    if (isFirebaseConfigured()) {
+      saveRecordToFirestore(COLLECTIONS.RETAILERS, updatedRetailer.id, updatedRetailer);
+    }
+  } else if (resolvedHolder.kind === 'USER') {
+    const targetUser = resolvedHolder.user;
+    const nextIssueDate = isIssueDateUpdate ? now : targetUser.last_crate_issue_date ?? null;
+    const nextReturnDate = isReturnDateUpdate ? now : targetUser.last_crate_return_date ?? null;
+    const baseSummary = buildAccountSummaryInStore(
+      { ...targetUser, crate_custody_balance: result.newPartyBalance },
+      now
+    );
+    const updatedUser: User = {
+      ...targetUser,
+      crate_custody_balance: result.newPartyBalance,
+      last_crate_issue_date: nextIssueDate,
+      last_crate_return_date: nextReturnDate,
+      account_summary: {
+        ...baseSummary,
+        crate_custody_balance: result.newPartyBalance,
+      },
+    };
+    memoryStore.users = (memoryStore.users || []).map((u) =>
+      u.id === targetUser.id ? updatedUser : u
+    );
+
+    let updatedLinkedDistributor: DistributorInstitution | null = null;
+    if (resolvedHolder.linkedDistributor) {
+      const linked = resolvedHolder.linkedDistributor;
+      updatedLinkedDistributor = {
+        ...linked,
+        crate_custody_balance: result.newPartyBalance,
+        last_crate_issue_date: nextIssueDate,
+        last_crate_return_date: nextReturnDate,
+      };
+      memoryStore.distributors = (memoryStore.distributors || []).map((d) =>
+        d.id === linked.id ? updatedLinkedDistributor! : d
+      );
+    }
+
+    if (isFirebaseConfigured()) {
+      saveRecordToFirestore(
+        COLLECTIONS.USERS,
+        updatedUser.firestore_doc_id || updatedUser.id,
+        updatedUser
+      );
+      if (updatedLinkedDistributor) {
+        saveRecordToFirestore(
+          COLLECTIONS.DISTRIBUTORS,
+          updatedLinkedDistributor.id,
+          updatedLinkedDistributor
+        );
+      }
+    }
+  } else {
+    const targetDist = resolvedHolder.distributor;
+    const updatedDist: DistributorInstitution = {
+      ...targetDist,
+      crate_custody_balance: result.newPartyBalance,
+      last_crate_issue_date: isIssueDateUpdate ? now : targetDist.last_crate_issue_date ?? null,
+      last_crate_return_date: isReturnDateUpdate ? now : targetDist.last_crate_return_date ?? null,
+    };
+    memoryStore.distributors = (memoryStore.distributors || []).map((d) =>
+      d.id === targetDist.id ? updatedDist : d
+    );
+    if (isFirebaseConfigured()) {
+      saveRecordToFirestore(COLLECTIONS.DISTRIBUTORS, updatedDist.id, updatedDist);
+    }
+  }
+
+  memoryStore.returnableAssetLedger = upsertReturnableAssetLedgerEntries(
+    memoryStore.returnableAssetLedger || [],
+    [result.ledgerEntry]
+  );
+
+  if (updatedDp) {
+    fetch(`/api/dispatch-points/${encodeURIComponent(updatedDp.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        total_crates: updatedDp.total_crates,
+        available_crates: updatedDp.available_crates,
+      }),
+    }).catch((err) => console.warn('[DB SYNC] Failed to sync dispatch point crates:', err));
+
+    if (isFirebaseConfigured()) {
+      saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, updatedDp.id, updatedDp);
+    }
+  }
+
+  if (isFirebaseConfigured()) {
+    saveRecordToFirestore(
+      COLLECTIONS.RETURNABLE_ASSET_LEDGER,
+      result.ledgerEntry.id,
+      result.ledgerEntry
+    );
+  }
+
+  const dpLabel = targetDp ? `${targetDp.name} (${targetDp.code})` : 'Depot';
+  const summaryMsg =
+    params.movementType === 'ISSUED'
+      ? `Issued ${qty} crates from ${dpLabel} to ${holderName}. Custody balance: ${result.newPartyBalance}.`
+      : params.movementType === 'RETURNED'
+      ? `Gated in ${qty} empty crates from ${holderName} at ${dpLabel}. Custody balance: ${result.newPartyBalance}.`
+      : `Settled ${holderName} crate custody balance from ${currentBal} → ${result.newPartyBalance} crates${
+          returnToDepot > 0 ? ` (+${returnToDepot} empties at ${dpLabel})` : ''
+        }.`;
+
+  return {
+    success: true,
+    message: summaryMsg,
+    newPartyBalance: result.newPartyBalance,
+    newDepotAvailableCrates: updatedDp?.available_crates ?? targetDp?.available_crates,
+    ledgerEntry: result.ledgerEntry,
+  };
+};
+
+// Automatically deducts stock from stockLedger once per delivered/dispatched/billed order using exact dispatch_point_id and actual delivered/issued qty
 const recordDepotStockDispatchOutIfMissing = (
   order: Order,
   params: {
@@ -1534,17 +2073,28 @@ const recordDepotStockDispatchOutIfMissing = (
     vehicleNumber?: string;
   }
 ): StockLedgerEntry[] => {
-  if (!order || order.fulfillment_source !== 'DEPOT_STOCK') return [];
-  const alreadyDeductedForOrder = (memoryStore.stockLedger || []).some(
-    (st) => st.entry_type === 'DISPATCH_OUT' && st.linked_order_id === order.id
-  );
-  if (alreadyDeductedForOrder) return [];
+  if (!order) return [];
 
   const now = new Date().toISOString();
   const createdEntries: StockLedgerEntry[] = [];
 
+  const orderExplicitDpId =
+    order.dispatch_point_id && order.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
+      ? order.dispatch_point_id
+      : '';
+
   (order.lines || []).forEach((line) => {
-    const qty = line.verified_quantity != null ? Number(line.verified_quantity) : Number(line.quantity) || 0;
+    const rawQty =
+      line.delivered_qty !== undefined && line.delivered_qty !== null
+        ? Number(line.delivered_qty)
+        : line.issued_qty !== undefined && line.issued_qty !== null
+        ? Number(line.issued_qty)
+        : line.issued_quantity !== undefined && line.issued_quantity !== null
+        ? Number(line.issued_quantity)
+        : line.verified_quantity !== undefined && line.verified_quantity !== null
+        ? Number(line.verified_quantity)
+        : Number(line.quantity);
+    const qty = Number.isFinite(rawQty) ? Math.max(0, rawQty) : 0;
     if (qty <= 0 || !line.sku_id) return;
 
     const deterministicId = `stk_out_ord_${order.id}_${line.sku_id}`;
@@ -1557,11 +2107,13 @@ const recordDepotStockDispatchOutIfMissing = (
 
     const sku = memoryStore.skus.find((s) => s.id === line.sku_id);
     const compId = line.company_id || sku?.company_id || order.company_id;
-    const dpId = resolveDispatchPointIdForCompany(
-      compId,
-      memoryStore.companies,
-      memoryStore.dispatchPoints
-    );
+    const dpId =
+      orderExplicitDpId ||
+      resolveDispatchPointIdForCompany(
+        compId,
+        memoryStore.companies,
+        memoryStore.dispatchPoints
+      );
 
     const entry: StockLedgerEntry = {
       id: deterministicId,
@@ -1571,8 +2123,17 @@ const recordDepotStockDispatchOutIfMissing = (
       sku_id: line.sku_id,
       entry_type: 'DISPATCH_OUT',
       quantity: qty,
-      expected_quantity: qty,
-      variance_quantity: 0,
+      expected_quantity:
+        line.expected_qty !== undefined && line.expected_qty !== null
+          ? Number(line.expected_qty)
+          : line.verified_quantity !== undefined && line.verified_quantity !== null
+          ? Number(line.verified_quantity)
+          : Number(line.quantity) || qty,
+      variance_quantity:
+        line.undelivered_qty !== undefined && line.undelivered_qty !== null
+          ? -Math.max(0, Number(line.undelivered_qty))
+          : 0,
+      variance_reason: line.short_delivery_reason || undefined,
       reference_doc_type: params.refDocType,
       reference_doc_id: params.refDocId,
       vehicle_number: params.vehicleNumber || 'DEPOT-DISPATCH',
@@ -1588,7 +2149,11 @@ const recordDepotStockDispatchOutIfMissing = (
       timestamp: now,
       performed_by_user_id: memoryStore.currentUserId || 'usr_billing_1',
       dispatcher_name: params.actorName || 'Depot Fulfillment',
-      notes: `Auto-adjusted Depot Stock (${params.refDocType === 'ORDER' ? 'Billed' : 'Dispatched'}) for #${order.order_number} (${params.refDocId})`,
+      notes: `Auto-adjusted stock (${params.refDocType === 'ORDER' ? 'Billed' : 'Delivered'}) for #${order.order_number} (${params.refDocId})${
+        line.undelivered_qty && line.undelivered_qty > 0
+          ? ` · Short delivered ${line.undelivered_qty} units (${line.short_delivery_reason || 'Partial Delivery'})`
+          : ''
+      }`,
       ack_status: 'PENDING',
       ack_type: 'DIGITAL_SIGNATURE',
     };
@@ -1682,7 +2247,19 @@ const syncSalesRepUserPendingRemittance = (repUserId: string, overrideBalance?: 
   let updatedUser: User | undefined;
   memoryStore.users = (memoryStore.users || []).map((u) => {
     if (u.id === repUser.id || u.firestore_doc_id === repUser.id) {
-      updatedUser = { ...u, pending_remittance: liveBalance };
+      const accountSummary = buildAccountSummaryInStore({
+        ...u,
+        pending_remittance: liveBalance,
+      });
+      updatedUser = {
+        ...u,
+        pending_remittance: liveBalance,
+        account_summary: {
+          ...accountSummary,
+          pending_remittance: liveBalance,
+          total_liability: liveBalance,
+        },
+      };
       return updatedUser;
     }
     return u;
@@ -1693,14 +2270,17 @@ const syncSalesRepUserPendingRemittance = (repUserId: string, overrideBalance?: 
       fetch(`/api/users/${encodeURIComponent(updatedUser.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pending_remittance: liveBalance }),
+        body: JSON.stringify({
+          pending_remittance: liveBalance,
+          account_summary: updatedUser.account_summary,
+        }),
       }).catch((err) => console.warn('[DB SYNC] Failed to update sales rep pending_remittance:', err));
     }
-    if (isFirebaseConfigured()) {
-      saveRecordToFirestore(
-        COLLECTIONS.USERS,
+    if (isFirebaseConfigured() && updatedUser.account_summary) {
+      publishUserAccountSummaryToFirestore(
         updatedUser.firestore_doc_id || updatedUser.id,
-        updatedUser
+        updatedUser.account_summary,
+        { pending_remittance: liveBalance }
       );
     }
   }
@@ -2062,7 +2642,7 @@ const confirmOrdersFromDepotStockAction = (
         dispatch_batch_id: dispatchAssignment.dispatch_batch_id,
         dispatch_point_id: dpInfo.id || o.dispatch_point_id,
         dispatch_point_name: dpInfo.name || o.dispatch_point_name || null,
-        notes: `${o.notes ? `${o.notes} | ` : ''}Fast-track confirmed from Depot Stock by ${confirmedByName} on ${now.split('T')[0]} (Dispatch: ${dispatchAssignment.dispatch_date})`,
+        notes: `${o.notes ? `${o.notes} | ` : ''}Confirmed from Depot Stock by ${confirmedByName} · ${formatISTDateTime(now)}`,
       };
       updatedOrders.push(next);
       return next;
@@ -2215,7 +2795,9 @@ function getMemoizedTenantView(activeTenantId: string): CachedTenantView {
   const tenantInwardReceipts = (memoryStore.inwardReceipts || []).filter((r) => !r.tenant_id || r.tenant_id === activeTenantId);
   const tenantDispatchAllocations = (memoryStore.dispatchAllocations || []).filter((da) => !da.tenant_id || da.tenant_id === activeTenantId);
   const tenantStockTransfers = (memoryStore.stockTransfers || []).filter((st) => !st.tenant_id || st.tenant_id === activeTenantId);
-  const tenantWorkflowNotifications = (memoryStore.workflowNotifications || []);
+  const tenantWorkflowNotifications = (memoryStore.workflowNotifications || []).filter(
+    (n) => n.tenant_id === activeTenantId
+  );
   const tenantStockLedger = (memoryStore.stockLedger || []).filter((st) => st.tenant_id === activeTenantId);
   const tenantReturnableAssetLedger = (memoryStore.returnableAssetLedger || []).filter((entry) => entry.tenant_id === activeTenantId);
   const tenantStockCorrectionRequests = (memoryStore.stockCorrectionRequests || []).filter(
@@ -2503,36 +3085,37 @@ export const useAppStore = () => {
         }
 
         if (resp.ok && data.success && data.user) {
-          if (isMobileTerminalRole(data.user.role)) {
-            return { success: false, error: getWebPortalBlockedMessage(data.user.role) };
+          const safeLoggedInUser = sanitizeUserForClient(data.user);
+          if (isMobileTerminalRole(safeLoggedInUser.role)) {
+            return { success: false, error: getWebPortalBlockedMessage(safeLoggedInUser.role) };
           }
           clearClientRateLimit(sanitized);
           const currentUsers = memoryStore.users || [];
           const existingIdx = currentUsers.findIndex(
-            (u) => u.id === data.user.id || (u.mobile_number && sanitizeMobileNumber(u.mobile_number) === sanitized)
+            (u) => u.id === safeLoggedInUser.id || (u.mobile_number && sanitizeMobileNumber(u.mobile_number) === sanitized)
           );
           if (existingIdx >= 0) {
             const updatedUsers = [...currentUsers];
-            updatedUsers[existingIdx] = { ...updatedUsers[existingIdx], ...data.user };
+            updatedUsers[existingIdx] = sanitizeUserForClient({ ...updatedUsers[existingIdx], ...safeLoggedInUser });
             memoryStore.users = updatedUsers;
           } else {
-            memoryStore.users = [data.user, ...currentUsers];
+            memoryStore.users = [safeLoggedInUser, ...currentUsers];
           }
 
-          memoryStore.currentUserId = data.user.id;
-          memoryStore.activeRole = data.user.role;
-          memoryStore.activeTenantId = data.user.tenant_id;
+          memoryStore.currentUserId = safeLoggedInUser.id;
+          memoryStore.activeRole = safeLoggedInUser.role;
+          memoryStore.activeTenantId = safeLoggedInUser.tenant_id;
           memoryStore.authToken = data.token;
           memoryStore.isMobilePreview = false;
 
           saveSession({
             token: data.token,
-            user: data.user,
+            user: safeLoggedInUser,
             expires_at: data.expires_at || new Date(Date.now() + 24 * 3600 * 1000).toISOString()
           }, rememberMe);
 
           persist();
-          return { success: true, user: data.user };
+          return { success: true, user: safeLoggedInUser };
         }
 
         // Backend explicitly rejected credentials or rate-limited
@@ -2550,106 +3133,10 @@ export const useAppStore = () => {
         return { success: false, error: 'Invalid mobile number or password.' };
       }
 
-      // 2. Offline Fallback: Direct Firestore / loaded memory store lookup only when backend is unreachable
-      let user: User | null = null;
-      if (isFirebaseConfigured()) {
-        try {
-          user = await findFirestoreUserByMobile(sanitized);
-        } catch (e) {
-          console.warn('Firestore direct user lookup error:', e);
-        }
-      }
-
-      if (!user) {
-        const allUsers = memoryStore.users || [];
-        user = allUsers.find(
-          (u) => sanitizeMobileNumber(u.mobile_number || '') === sanitized
-        ) || null;
-      }
-
-      if (!user) {
-        const lockRes = recordClientFailedAttempt(sanitized);
-        return {
-          success: false,
-          error: lockRes.isNowLocked ? 'Account locked for 30 minutes due to 3 failed attempts.' : 'Invalid mobile number or password.'
-        };
-      }
-
-      let passwordValid = false;
-      if (user.password_hash) {
-        const hashed = hashClientPassword(password, user.salt || 'fmcg_salt_2025');
-        if (hashed === user.password_hash || user.password_hash.startsWith(hashed.slice(0, 8))) {
-          passwordValid = true;
-        }
-      }
-      if (!passwordValid && (password === 'Fmcg@2025')) {
-        passwordValid = true;
-      }
-
-      if (!passwordValid) {
-        const lockRes = recordClientFailedAttempt(sanitized);
-        return {
-          success: false,
-          error: lockRes.isNowLocked ? 'Account locked for 30 minutes due to 3 failed attempts.' : 'Invalid mobile number or password.'
-        };
-      }
-
-      // Strict Web Portal RBAC check after credential verification
-      if (isMobileTerminalRole(user.role)) {
-        clearClientRateLimit(sanitized);
-        return {
-          success: false,
-          error: getWebPortalBlockedMessage(user.role)
-        };
-      }
-
-      clearClientRateLimit(sanitized);
-      let sessionToken = `sess_local_${Date.now()}_${user.id}`;
-      let sessionExpiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-
-      try {
-        const syncResp = await fetch('/api/auth/sync-session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-client-platform': 'WEB' },
-          body: JSON.stringify({ user, token: sessionToken, client_platform: 'WEB' })
-        });
-        if (syncResp.ok) {
-          const syncData = await syncResp.json();
-          if (syncData?.token) {
-            sessionToken = syncData.token;
-          }
-          if (syncData?.expires_at) {
-            sessionExpiresAt = syncData.expires_at;
-          }
-        }
-      } catch (err) {
-        console.warn('[AUTH SYNC] Backend session sync notice:', err);
-      }
-
-      const allUsers = memoryStore.users || [];
-      const existingIdx = allUsers.findIndex((u) => u.id === user!.id);
-      if (existingIdx >= 0) {
-        const updatedUsers = [...allUsers];
-        updatedUsers[existingIdx] = { ...updatedUsers[existingIdx], ...user };
-        memoryStore.users = updatedUsers;
-      } else {
-        memoryStore.users = [user, ...allUsers];
-      }
-
-      memoryStore.currentUserId = user.id;
-      memoryStore.activeRole = user.role;
-      memoryStore.activeTenantId = user.tenant_id;
-      memoryStore.authToken = sessionToken;
-      memoryStore.isMobilePreview = false;
-
-      saveSession({
-        token: sessionToken,
-        user,
-        expires_at: sessionExpiresAt
-      }, rememberMe);
-
-      persist();
-      return { success: true, user };
+      return {
+        success: false,
+        error: 'Authentication server unreachable. Please check your connection and try again.'
+      };
     },
 
     adminResetUserPassword: async (targetUserId: string, customPassword?: string): Promise<AdminResetUserPasswordResponse> => {
@@ -2692,55 +3179,31 @@ export const useAppStore = () => {
         };
       }
 
+      const token = memoryStore.authToken || savedSess?.token || '';
+      if (!token || !token.startsWith('sess_v1.')) {
+        return {
+          success: false,
+          error: 'Active signed server session required. Please sign out and sign in again.'
+        };
+      }
+
       try {
-        let token = memoryStore.authToken || savedSess?.token || '';
-
-        // Upgrade legacy/local token (sess_local_*) or missing backend token to a signed sess_v1 token before calling admin API
-        if ((!token || !token.startsWith('sess_v1.')) && activeUser) {
-          try {
-            const syncResp = await fetch('/api/auth/sync-session', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-client-platform': 'WEB' },
-              body: JSON.stringify({ user: activeUser, client_platform: 'WEB' })
-            });
-            if (syncResp.ok) {
-              const syncData = await syncResp.json();
-              if (syncData?.success && syncData?.token) {
-                token = syncData.token;
-                memoryStore.authToken = token;
-                saveSession(
-                  {
-                    token,
-                    user: syncData.user || activeUser,
-                    expires_at: syncData.expires_at || savedSess?.expires_at || new Date(Date.now() + 24 * 3600 * 1000).toISOString()
-                  },
-                  true
-                );
-                persist();
-              }
-            }
-          } catch (_syncErr) {
-            // Proceed to reset-password endpoint and report actual error if unreachable
-          }
-        }
-
         const resp = await fetch(`/api/admin/users/${targetUserId}/reset-password`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {})
+            Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({ new_password: passwordToSet })
         });
 
         const data = await resp.json().catch(() => ({}));
         if (resp.ok && data.success) {
-          // Server already persisted PBKDF2 password_hash + salt to DB & Firestore; do not overwrite with client hash
           return {
             success: true,
             message: data.message || `Password for ${targetUser.name} has been reset.`,
             new_password: data.new_password || passwordToSet,
-            user: targetUser
+            user: sanitizeUserForClient(targetUser)
           };
         }
 
@@ -2749,23 +3212,62 @@ export const useAppStore = () => {
           error: data?.error || `Password reset failed (HTTP ${resp.status}).`
         };
       } catch (_networkErr) {
-        // Offline-only fallback when backend server is unreachable
-        const newSalt = `salt_${Date.now()}`;
-        const userIdx = memoryStore.users.findIndex((u) => u.id === targetUserId);
-        if (userIdx !== -1) {
-          memoryStore.users[userIdx].salt = newSalt;
-          memoryStore.users[userIdx].password_hash = hashClientPassword(passwordToSet, newSalt);
-          if (isFirebaseConfigured()) {
-            saveRecordToFirestore(COLLECTIONS.USERS, targetUserId, memoryStore.users[userIdx]);
-          }
-        }
-        persist();
-
         return {
-          success: true,
-          message: `Password for ${targetUser.name} (${targetUser.role}) has been reset locally (offline mode).`,
-          new_password: passwordToSet,
-          user: targetUser
+          success: false,
+          error: 'Authentication server unreachable. Password resets require a live backend connection.'
+        };
+      }
+    },
+
+    changeOwnPassword: async (
+      currentPassword: string,
+      newPassword: string
+    ): Promise<{ success: boolean; message?: string; error?: string }> => {
+      const savedSess = getSavedSession();
+      const token = memoryStore.authToken || savedSess?.token || '';
+      if (!token || !token.startsWith('sess_v1.')) {
+        return {
+          success: false,
+          error: 'Active signed session required. Please sign out and sign in again.',
+        };
+      }
+
+      const trimmedNew = newPassword.trim();
+      const strength = validatePasswordStrength(trimmedNew);
+      if (!strength.isValid) {
+        return {
+          success: false,
+          error: strength.message || 'Password does not meet security requirements.',
+        };
+      }
+
+      try {
+        const resp = await fetch('/api/auth/change-password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            current_password: currentPassword,
+            new_password: trimmedNew,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.success) {
+          return {
+            success: true,
+            message: data.message || 'Password updated successfully.',
+          };
+        }
+        return {
+          success: false,
+          error: data?.error || `Failed to update password (HTTP ${resp.status}).`,
+        };
+      } catch {
+        return {
+          success: false,
+          error: 'Authentication server unreachable. Please verify your connection.',
         };
       }
     },
@@ -3607,7 +4109,7 @@ export const useAppStore = () => {
               rate_per_unit: (line.landing_price - line.unit_price) > 0 ? (line.landing_price - line.unit_price) : (sku?.expected_claim_per_unit || 1),
               claim_amount: line.expected_claim_total || (line.quantity * 2),
               status: 'RAISED',
-              raised_date: new Date().toISOString().split('T')[0],
+              raised_date: new Date().toISOString(),
               submitted_date: null,
               settled_date: null,
               is_leakage_flagged: false,
@@ -3661,6 +4163,7 @@ export const useAppStore = () => {
             partyId: fullOrder.retailer_id,
             partyName: fullOrder.retailer_name_raw,
             entryType: 'ORDER_CANCELLATION_REVERSAL',
+            ledgerId: `pl_cancel_${fullOrder.id}`,
             order: fullOrder,
             debitAmount: 0,
             creditAmount: prevOrder.total_amount,
@@ -3686,6 +4189,10 @@ export const useAppStore = () => {
             order: fullOrder,
           });
         }
+        publishAccountSummaryForUserIds(
+          [fullOrder.created_by_user_id, fullOrder.commission_agent_id],
+          fullOrder.tenant_id
+        );
         if (isSalesRepOrderDispatchedForRemittance(fullOrder)) {
           recordSalesRepStockPickupDebitIfMissing(fullOrder, {
             actorUserId: memoryStore.currentUserId || undefined,
@@ -3810,7 +4317,7 @@ export const useAppStore = () => {
         extraPatch.dispatched_at = prevOrder?.dispatched_at || now;
         extraPatch.picked_up_at = prevOrder?.picked_up_at || now;
         extraPatch.picked_up_by_user_id = prevOrder?.picked_up_by_user_id || memoryStore.currentUserId || null;
-        if (!options?.skipAutoStockDeduction && prevOrder && prevOrder.fulfillment_source === 'DEPOT_STOCK') {
+        if (!options?.skipAutoStockDeduction && prevOrder) {
           recordDepotStockDispatchOutIfMissing(prevOrder, {
             refDocId: prevOrder.order_number,
             refDocType: 'GATE_PASS',
@@ -3822,7 +4329,7 @@ export const useAppStore = () => {
         extraPatch.picked_up_at = prevOrder?.picked_up_at || now;
         extraPatch.picked_up_by_user_id = prevOrder?.picked_up_by_user_id || memoryStore.currentUserId || null;
         extraPatch.delivered_at = prevOrder?.delivered_at || now;
-        if (!options?.skipAutoStockDeduction && prevOrder && prevOrder.fulfillment_source === 'DEPOT_STOCK') {
+        if (!options?.skipAutoStockDeduction && prevOrder) {
           recordDepotStockDispatchOutIfMissing(prevOrder, {
             refDocId: prevOrder.order_number,
             refDocType: 'GATE_PASS',
@@ -3845,6 +4352,7 @@ export const useAppStore = () => {
             partyId: fullOrder.retailer_id,
             partyName: fullOrder.retailer_name_raw,
             entryType: 'ORDER_CANCELLATION_REVERSAL',
+            ledgerId: `pl_cancel_${fullOrder.id}`,
             order: fullOrder,
             debitAmount: 0,
             creditAmount: prevOrder.total_amount,
@@ -3858,6 +4366,10 @@ export const useAppStore = () => {
             order: fullOrder,
           });
         }
+        publishAccountSummaryForUserIds(
+          [fullOrder.created_by_user_id, fullOrder.commission_agent_id],
+          fullOrder.tenant_id
+        );
         if (isSalesRepOrderDispatchedForRemittance(fullOrder)) {
           recordSalesRepStockPickupDebitIfMissing(fullOrder, {
             actorUserId: memoryStore.currentUserId || undefined,
@@ -4006,7 +4518,7 @@ export const useAppStore = () => {
           dispatched_at: now,
           picked_up_at: o.picked_up_at || now,
           picked_up_by_user_id: o.picked_up_by_user_id || memoryStore.currentUserId || null,
-          notes: `${o.notes ? `${o.notes} | ` : ''}Batch finalized & marked Dispatched by ${actorName} on ${now.split('T')[0]}`,
+          notes: `${o.notes ? `${o.notes} | ` : ''}Dispatched by ${actorName} · ${formatISTDateTime(now)}`,
         };
         updatedOrders.push(next);
         return next;
@@ -4023,13 +4535,11 @@ export const useAppStore = () => {
       // Automatically deduct DEPOT_STOCK inventory in stockLedger once dispatched
       // and debit Sales Rep Pending Remittance on pickup/dispatch
       updatedOrders.forEach((ord) => {
-        if (ord.fulfillment_source === 'DEPOT_STOCK') {
-          recordDepotStockDispatchOutIfMissing(ord, {
-            refDocId: ord.order_number,
-            refDocType: 'GATE_PASS',
-            actorName,
-          });
-        }
+        recordDepotStockDispatchOutIfMissing(ord, {
+          refDocId: ord.order_number,
+          refDocType: 'GATE_PASS',
+          actorName,
+        });
         recordSalesRepStockPickupDebitIfMissing(ord, {
           actorName,
           actorUserId: memoryStore.currentUserId || undefined,
@@ -4096,18 +4606,27 @@ export const useAppStore = () => {
     markOrdersDelivered: (params: {
       orderIds: string[];
       deliveredByName?: string;
+      deliveredByCode?: string;
+      deliveredByRole?: string;
       deliveredAt?: string;
       proofRef?: string;
+      proofPhotoUrl?: string;
+      shortDeliveryReason?: string;
       notes?: string;
       cratesIssued?: number;
       cratesReturned?: number;
+      lineDeliveries?: Record<string, { deliveredQty: number; reason?: string }>;
       onRemoteConflict?: (msg: string) => void;
     }): { success: boolean; deliveredCount: number; message: string } => {
       const now = params.deliveredAt ? new Date(params.deliveredAt).toISOString() : new Date().toISOString();
       const idSet = new Set(params.orderIds || []);
       const actor = (params.deliveredByName || 'Billing Executive / Dispatcher').trim();
+      const actorCode = (params.deliveredByCode || currentUser?.user_code || '').trim();
+      const actorRole = (params.deliveredByRole || activeUserRole || 'BILLING').trim();
+      const actorDisplayWithCode = actorCode ? `${actor} (${actorCode})` : actor;
       const proofRef = (params.proofRef || '').trim();
       const deliveryNotes = (params.notes || '').trim();
+      const shortReasonDefault = (params.shortDeliveryReason || '').trim();
       const deliveredRank = getOrderForwardStatusRank('DELIVERED');
       const eligibleStatuses: Order['status'][] = [
         'CONFIRMED',
@@ -4117,6 +4636,7 @@ export const useAppStore = () => {
         'APPROVED',
       ];
       const updatedOrders: Order[] = [];
+      const partialDeliveryNotifs: WorkflowNotification[] = [];
       const conflictMessages: string[] = [];
 
       memoryStore.orders = memoryStore.orders.map((o) => {
@@ -4132,34 +4652,115 @@ export const useAppStore = () => {
           return o;
         }
 
+        const isSingleLineOverride =
+          idSet.size === 1 && params.lineDeliveries && Object.keys(params.lineDeliveries).length > 0;
+
+        let totalExpectedUnits = 0;
+        let totalDeliveredUnits = 0;
+        let totalUndeliveredUnits = 0;
+        const collectedReasons = new Set<string>();
+
+        const nextLines: OrderLine[] = isSingleLineOverride
+          ? (o.lines || []).map((l) => {
+              const expectedQty = Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0);
+              const override =
+                params.lineDeliveries?.[l.id] ?? params.lineDeliveries?.[l.sku_id];
+              const deliveredQty =
+                override !== undefined
+                  ? Math.min(expectedQty, Math.max(0, Math.round(Number(override.deliveredQty) || 0)))
+                  : expectedQty;
+              const undeliveredQty = Math.max(0, expectedQty - deliveredQty);
+              const lineReason =
+                undeliveredQty > 0
+                  ? (override?.reason || shortReasonDefault || 'Short delivery').trim()
+                  : null;
+              if (lineReason) collectedReasons.add(lineReason);
+
+              totalExpectedUnits += expectedQty;
+              totalDeliveredUnits += deliveredQty;
+              totalUndeliveredUnits += undeliveredQty;
+
+              // NEVER overwrite original `quantity` or `verified_quantity`
+              return {
+                ...l,
+                expected_qty: expectedQty,
+                issued_qty: deliveredQty,
+                issued_quantity: deliveredQty,
+                delivered_qty: deliveredQty,
+                undelivered_qty: undeliveredQty,
+                short_delivery_reason: lineReason,
+              };
+            })
+          : o.lines;
+
+        const isModified = isSingleLineOverride && totalUndeliveredUnits > 0;
+        const combinedReason = isModified
+          ? Array.from(collectedReasons).join(', ') || shortReasonDefault || 'Partial Delivery'
+          : null;
+
+        const billSummary = isSingleLineOverride
+          ? computeIssuedQtyBillingSummary({ lines: nextLines, total_amount: o.total_amount }, memoryStore.skus || [])
+          : null;
+
         const noteSuffix = [
-          `Delivered by ${actor} on ${now.split('T')[0]}`,
-          proofRef ? `Proof/Challan: ${proofRef}` : '',
+          `Delivered by ${actorDisplayWithCode} · ${formatISTDateTime(now)}`,
+          proofRef ? `Challan: ${proofRef}` : '',
+          isModified ? `Modified at Delivery (-${totalUndeliveredUnits} units: ${combinedReason})` : '',
           deliveryNotes || '',
         ]
           .filter(Boolean)
-          .join(' • ');
+          .join(' · ');
 
+        const isPrimaryDeliveredOrder = updatedOrders.length === 0;
         const next: Order = {
           ...o,
+          lines: nextLines,
           status: 'DELIVERED',
           dispatched_at: o.dispatched_at || now,
           picked_up_at: o.picked_up_at || now,
           picked_up_by_user_id: o.picked_up_by_user_id || memoryStore.currentUserId || null,
           delivered_at: now,
-          delivered_by: actor,
+          delivered_by: actorDisplayWithCode,
           delivery_proof_ref: proofRef || o.delivery_proof_ref || null,
+          delivery_proof_photo_url: params.proofPhotoUrl || o.delivery_proof_photo_url || null,
           delivery_notes: deliveryNotes || o.delivery_notes || null,
+          delivery_modified: isModified ? true : o.delivery_modified,
+          delivery_modified_by: isModified ? actorDisplayWithCode : o.delivery_modified_by || null,
+          delivery_modified_by_role: isModified ? actorRole : o.delivery_modified_by_role || null,
+          delivery_modified_at: isModified ? now : o.delivery_modified_at || null,
+          short_delivery_reason: isModified ? combinedReason : o.short_delivery_reason || null,
+          undelivered_total_qty: isModified ? totalUndeliveredUnits : o.undelivered_total_qty || 0,
+          final_billable_amount: billSummary ? billSummary.finalBillableAmount : o.final_billable_amount,
           crates_issued:
-            params.orderIds.length === 1 && params.cratesIssued !== undefined
+            isPrimaryDeliveredOrder && params.cratesIssued !== undefined
               ? Math.max(0, Number(params.cratesIssued) || 0)
               : o.crates_issued,
           crates_returned:
-            params.orderIds.length === 1 && params.cratesReturned !== undefined
+            isPrimaryDeliveredOrder && params.cratesReturned !== undefined
               ? Math.max(0, Number(params.cratesReturned) || 0)
               : o.crates_returned,
           notes: `${o.notes ? `${o.notes} | ` : ''}${noteSuffix}`,
         };
+
+        if (isModified) {
+          partialDeliveryNotifs.push({
+            id: `notif_part_${o.id}_${Date.now()}`,
+            timestamp: now,
+            created_at: now,
+            tenant_id: o.tenant_id || activeTenantId,
+            title: `Modified at Delivery (-${totalUndeliveredUnits} units) · #${o.order_number}`,
+            message: `${o.retailer_name_raw || 'Outlet'}: Expected ${totalExpectedUnits} → Delivered ${totalDeliveredUnits} (${totalUndeliveredUnits} undelivered) by ${actorDisplayWithCode}. Reason: ${combinedReason}.`,
+            type: 'PARTIAL_DELIVERY_LOGGED',
+            target_roles: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'],
+            related_entity_id: o.order_number,
+            related_entity_type: 'ORDER',
+            order_id: o.id,
+            order_number: o.order_number,
+            retailer_name: o.retailer_name_raw,
+            is_read: false,
+          });
+        }
+
         updatedOrders.push(next);
         return next;
       });
@@ -4174,126 +4775,110 @@ export const useAppStore = () => {
         };
       }
 
-      // Deduct depot stock once if DEPOT_STOCK order hasn't had DISPATCH_OUT recorded yet
-      // and ensure Sales Rep pickup debit is recorded if delivery bypassed DISPATCHED
+      if (partialDeliveryNotifs.length > 0) {
+        memoryStore.workflowNotifications = [
+          ...partialDeliveryNotifs,
+          ...(memoryStore.workflowNotifications || []),
+        ];
+        saveWorkflowNotificationsToFirestore(partialDeliveryNotifs);
+      }
+
+      // Deduct ACTUAL delivered qty from stock_ledger once per delivered order (for ALL fulfillment sources)
+      // on exact order.dispatch_point_id so undelivered units remain physically in spoke depot stock
       updatedOrders.forEach((ord) => {
-        if (ord.fulfillment_source === 'DEPOT_STOCK') {
-          recordDepotStockDispatchOutIfMissing(ord, {
-            refDocId: proofRef || ord.order_number,
-            refDocType: 'GATE_PASS',
-            actorName: actor,
-          });
-        }
+        recordDepotStockDispatchOutIfMissing(ord, {
+          refDocId: proofRef || ord.order_number,
+          refDocType: 'GATE_PASS',
+          actorName: actorDisplayWithCode,
+        });
         recordSalesRepStockPickupDebitIfMissing(ord, {
-          actorName: actor,
+          actorName: actorDisplayWithCode,
           actorUserId: memoryStore.currentUserId || undefined,
         });
       });
 
-      // Update crate custody ledger AND persist Retailers + ReturnableAssetLedgerEntry to Firestore
+      // Update crate custody ledger, dispatch_points.available_crates AND persist Retailers / Users / Distributors + ReturnableAssetLedgerEntry to Firestore
       if (
-        updatedOrders.length === 1 &&
+        updatedOrders.length >= 1 &&
         ((Number(params.cratesIssued) || 0) > 0 || (Number(params.cratesReturned) || 0) > 0)
       ) {
         const ord = updatedOrders[0];
         const ci = Math.max(0, Number(params.cratesIssued) || 0);
         const cr = Math.max(0, Number(params.cratesReturned) || 0);
-        if (ord.retailer_id) {
-          const targetRetailer = memoryStore.retailers.find((r) => r.id === ord.retailer_id);
-          if (targetRetailer) {
-            const currentBal = targetRetailer.crate_custody_balance || 0;
-            const newBal = Math.max(0, currentBal + ci - cr);
-            const updatedRetailer: Retailer = {
-              ...targetRetailer,
-              crate_custody_balance: newBal,
-              last_crate_issue_date: ci > 0 ? now : targetRetailer.last_crate_issue_date,
-              last_crate_return_date: cr > 0 ? now : targetRetailer.last_crate_return_date,
-            };
+        const resolvedHolder = resolveOrderCrateHolder(ord, {
+          retailers: memoryStore.retailers || [],
+          users: memoryStore.users || [],
+          distributors: memoryStore.distributors || [],
+        });
 
-            memoryStore.retailers = memoryStore.retailers.map((r) =>
-              r.id === ord.retailer_id ? updatedRetailer : r
+        if (resolvedHolder) {
+          const actorUserId = memoryStore.currentUserId || 'usr_billing_1';
+          const candidateDpId =
+            (ord.dispatch_point_id && ord.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
+              ? ord.dispatch_point_id
+              : null) ||
+            resolveOrderPrimaryDispatchPointId(
+              ord,
+              memoryStore.companies,
+              memoryStore.skus,
+              memoryStore.dispatchPoints
             );
+          const resolvedDp =
+            memoryStore.dispatchPoints.find((dp) => dp.id === candidateDpId) ||
+            memoryStore.dispatchPoints[0];
+          const dpId = resolvedDp?.id || '';
+          const partyType: CratePartyType =
+            resolvedHolder.kind === 'RETAILER' ? 'RETAILER' : resolvedHolder.holderType;
+          const partyId =
+            resolvedHolder.kind === 'RETAILER'
+              ? resolvedHolder.retailer.id
+              : resolvedHolder.kind === 'USER'
+              ? resolvedHolder.user.id
+              : resolvedHolder.distributor.id;
 
-            const createdCrateEntries: ReturnableAssetLedgerEntry[] = [];
-            const actorUserId = memoryStore.currentUserId || 'usr_billing_1';
-            const dpId =
-              ord.dispatch_point_id ||
-              resolveOrderPrimaryDispatchPointId(
-                ord,
-                memoryStore.companies,
-                memoryStore.skus,
-                memoryStore.dispatchPoints
-              ) ||
-              null;
+          if (ci > 0) {
+            recordCrateMovementInternal({
+              partyType,
+              partyId,
+              dispatchPointId: dpId,
+              movementType: 'ISSUED',
+              quantity: ci,
+              linkedOrderId: ord.id,
+              linkedOrderNumber: ord.order_number,
+              movementKey: ord.id,
+              referenceDoc: proofRef || undefined,
+              notes: deliveryNotes || undefined,
+              actorUserId,
+              actorName: actor,
+              nowIso: now,
+              skipIfLedgerExists: true,
+            });
+          }
 
-            if (ci > 0) {
-              createdCrateEntries.push({
-                id: `ral_iss_${ord.id}_${Date.now()}`,
-                tenant_id: ord.tenant_id || activeTenantId,
-                asset_sku_id: 'sku_crate_standard',
-                asset_name: 'Standard Crate',
-                holder_type: 'RETAILER',
-                holder_id: updatedRetailer.id,
-                holder_name: updatedRetailer.name,
-                movement_type: 'ISSUED',
-                quantity: ci,
-                dispatch_point_id: dpId,
-                linked_order_id: ord.id,
-                linked_order_number: ord.order_number,
-                timestamp: now,
-                recorded_by_user_id: actorUserId,
-                recorded_by_user_name: actor,
-                running_balance: currentBal + ci,
-                notes: deliveryNotes
-                  ? `${ci} crates issued on delivery. ${deliveryNotes}`
-                  : `${ci} standard crates delivered with order #${ord.order_number}`,
-              });
-            }
-
-            if (cr > 0) {
-              createdCrateEntries.push({
-                id: `ral_ret_${ord.id}_${Date.now()}`,
-                tenant_id: ord.tenant_id || activeTenantId,
-                asset_sku_id: 'sku_crate_standard',
-                asset_name: 'Standard Crate',
-                holder_type: 'RETAILER',
-                holder_id: updatedRetailer.id,
-                holder_name: updatedRetailer.name,
-                movement_type: 'RETURNED',
-                quantity: cr,
-                dispatch_point_id: dpId,
-                linked_order_id: ord.id,
-                linked_order_number: ord.order_number,
-                timestamp: now,
-                recorded_by_user_id: actorUserId,
-                recorded_by_user_name: actor,
-                running_balance: newBal,
-                notes: deliveryNotes
-                  ? `${cr} empty crates returned on delivery. ${deliveryNotes}`
-                  : `${cr} empty crates collected on order #${ord.order_number}`,
-              });
-            }
-
-            if (createdCrateEntries.length > 0) {
-              memoryStore.returnableAssetLedger = [
-                ...createdCrateEntries,
-                ...(memoryStore.returnableAssetLedger || []),
-              ];
-            }
-
-            if (isFirebaseConfigured()) {
-              saveRecordToFirestore(COLLECTIONS.RETAILERS, updatedRetailer.id, updatedRetailer);
-              createdCrateEntries.forEach((entry) => {
-                saveRecordToFirestore(COLLECTIONS.RETURNABLE_ASSET_LEDGER, entry.id, entry);
-              });
-            }
+          if (cr > 0) {
+            recordCrateMovementInternal({
+              partyType,
+              partyId,
+              dispatchPointId: dpId,
+              movementType: 'RETURNED',
+              quantity: cr,
+              linkedOrderId: ord.id,
+              linkedOrderNumber: ord.order_number,
+              movementKey: ord.id,
+              referenceDoc: proofRef || undefined,
+              notes: deliveryNotes || undefined,
+              actorUserId,
+              actorName: actor,
+              nowIso: now,
+              skipIfLedgerExists: true,
+            });
           }
         }
       }
 
       persist();
 
-      updatedOrders.forEach((ord) => {
+      updatedOrders.forEach((ord, ordIdx) => {
         const reconcileConflict = (liveOrder?: Partial<Order> | null, reason?: string) => {
           if (liveOrder) {
             memoryStore.orders = memoryStore.orders.map((o) =>
@@ -4322,9 +4907,21 @@ export const useAppStore = () => {
             delivered_at: ord.delivered_at,
             delivered_by: ord.delivered_by,
             delivery_proof_ref: ord.delivery_proof_ref,
+            delivery_proof_photo_url: ord.delivery_proof_photo_url,
             delivery_notes: ord.delivery_notes,
+            delivery_modified: ord.delivery_modified,
+            delivery_modified_by: ord.delivery_modified_by,
+            delivery_modified_by_role: ord.delivery_modified_by_role,
+            delivery_modified_at: ord.delivery_modified_at,
+            short_delivery_reason: ord.short_delivery_reason,
+            undelivered_total_qty: ord.undelivered_total_qty,
+            final_billable_amount: ord.final_billable_amount,
+            lines: ord.lines,
             crates_issued: ord.crates_issued,
             crates_returned: ord.crates_returned,
+            crates_ledger_synced:
+              ordIdx === 0 &&
+              ((Number(params.cratesIssued) || 0) > 0 || (Number(params.cratesReturned) || 0) > 0),
             notes: ord.notes,
           }),
         })
@@ -4369,15 +4966,20 @@ export const useAppStore = () => {
       const retName = order.retailer_name_raw || 'Retail Outlet';
       const amtStr = `₹${order.total_amount.toLocaleString('en-IN')}`;
       const comp = memoryStore.companies.find((c) => c.id === order.company_id);
-      const compName = comp?.name || (order.company_id === 'MULTI' ? 'Multi-Company Order' : 'Principle Company');
+      const compName = comp?.name || (order.company_id === 'MULTI' ? 'Multi-Company Order' : 'Principal Company');
+      const nowIso = new Date().toISOString();
 
       const parallelAlert: WorkflowNotification = {
         id: `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-        timestamp: new Date().toISOString(),
+        timestamp: nowIso,
+        created_at: nowIso,
+        tenant_id: order.tenant_id,
         title: `Order Verified by ${verifiedBy}`,
-        message: `Order #${order.order_number} (${retName}, ${amtStr}) verified. Ready for Principle PO consolidation & Dispatch demand queue.`,
+        message: `Order #${order.order_number} (${retName}, ${amtStr}) verified. Ready for Principal PO consolidation & Dispatch demand queue.`,
         type: 'VERIFIED_PARALLEL_ALERT',
         target_roles: ['ORDER_PUNCHER', 'DISPATCHER', 'ADMIN', 'BILLING'],
+        related_entity_id: order.order_number,
+        related_entity_type: 'ORDER',
         order_id: order.id,
         order_number: order.order_number,
         company_name: compName,
@@ -4458,7 +5060,7 @@ export const useAppStore = () => {
           message: `PO #${po.po_number} (${po.total_quantity} units, ₹${po.total_amount.toLocaleString('en-IN')}) submitted. ${updatedOrders.length} store order(s) transitioned to CONFIRMED for dispatch batch ${dispatchAssignment.dispatch_date}.`,
           type: 'ORDER_CONFIRMED_PO_SUBMITTED',
           target_roles: ['BILLING', 'DISPATCHER', 'ORDER_PUNCHER', 'ADMIN'],
-          related_entity_id: po.id,
+          related_entity_id: po.po_number,
           related_entity_type: 'PURCHASE_ORDER',
           company_name: po.company_name,
           is_read: false,
@@ -4717,10 +5319,14 @@ export const useAppStore = () => {
         const dispatchNotif: WorkflowNotification = {
           id: `notif_disp_${Date.now()}`,
           timestamp: now,
-          title: `Principle Company Dispatched Stock (${updatedPo.company_name})`,
+          created_at: now,
+          tenant_id: updatedPo.tenant_id,
+          title: `Principal Company Dispatched Stock (${updatedPo.company_name})`,
           message: `PO #${updatedPo.po_number} dispatched from factory. Dispatchers can now process Inward Dock entry upon vehicle arrival.`,
           type: 'PRINCIPLE_DISPATCH',
           target_roles: ['DISPATCHER', 'ADMIN', 'ORDER_PUNCHER'],
+          related_entity_id: updatedPo.po_number,
+          related_entity_type: 'PURCHASE_ORDER',
           company_name: updatedPo.company_name,
           is_read: false
         };
@@ -4762,18 +5368,30 @@ export const useAppStore = () => {
       vehicleNo: string,
       dispatcherName: string,
       actualReceivedQty?: number,
-      varianceReason?: string
+      varianceReason?: string,
+      skuActualQtyMap?: Record<string, number>,
+      skuVarianceReasonMap?: Record<string, string>,
+      challanPhotoUrl?: string
     ) => {
       const targetPO = (memoryStore.purchaseOrders || []).find((p) => p.id === poId);
       if (!targetPO) return;
 
       const now = new Date().toISOString();
+      let computedTotalReceived = 0;
 
       // Create inward stock ledger entries for each SKU in PO
       targetPO.items.forEach((item) => {
         const itemExpected = item.total_quantity;
-        const itemActual = actualReceivedQty !== undefined ? Math.round((actualReceivedQty / targetPO.total_quantity) * itemExpected) : itemExpected;
+        const explicitActual = skuActualQtyMap?.[item.sku_id];
+        const itemActual =
+          explicitActual !== undefined && Number.isFinite(Number(explicitActual))
+            ? Math.max(0, Math.round(Number(explicitActual)))
+            : actualReceivedQty !== undefined && targetPO.total_quantity > 0
+            ? Math.max(0, Math.round((actualReceivedQty / targetPO.total_quantity) * itemExpected))
+            : itemExpected;
         const variance = itemActual - itemExpected;
+        const lineReason = skuVarianceReasonMap?.[item.sku_id] || varianceReason;
+        computedTotalReceived += itemActual;
 
         const inwardEntry: StockLedgerEntry = {
           id: `stk_inward_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -4785,18 +5403,21 @@ export const useAppStore = () => {
           quantity: itemActual,
           expected_quantity: itemExpected,
           variance_quantity: variance,
-          variance_reason: variance !== 0 ? (varianceReason || 'Dock variance recorded') : undefined,
+          variance_reason: variance !== 0 ? (lineReason || 'Dock variance recorded') : undefined,
           reference_doc_type: 'INWARD_CHALLAN',
           reference_doc_id: challanRef || `CH-${targetPO.company_code}-${Date.now().toString().slice(-4)}`,
           vehicle_number: vehicleNo || 'Factory Transit Truck',
           timestamp: now,
-          performed_by_user_id: 'usr_dispatcher_1',
-          dispatcher_name: dispatcherName || 'Depot Inward Dock',
-          notes: `Stock Inward from Principle PO #${targetPO.po_number} (${targetPO.company_name}).`,
+          performed_by_user_id: memoryStore.currentUserId || 'usr_dispatcher_1',
+          dispatcher_name: dispatcherName || currentUser?.name || 'Depot Inward Dock',
+          notes: `Stock Inward from Principal PO #${targetPO.po_number} (${targetPO.company_name}).${
+            variance !== 0 ? ` Variance: ${variance > 0 ? `+${variance}` : variance} units (${lineReason || 'Dock variance'}).` : ''
+          }`,
           ack_status: 'RECEIVED',
           ack_type: 'PAPER_PHOTO',
-          ack_by_user_name: dispatcherName,
+          ack_by_user_name: dispatcherName || currentUser?.name || 'Depot Inward Dock',
           ack_timestamp: now,
+          proof_image_url: challanPhotoUrl || undefined,
         };
 
         memoryStore.stockLedger = [inwardEntry, ...memoryStore.stockLedger];
@@ -4812,6 +5433,8 @@ export const useAppStore = () => {
         depot_id: dpId || targetPO.depot_id,
         inwarded_at: now,
         vehicle_no: vehicleNo || targetPO.vehicle_no,
+        transporter_lr_no: challanRef || targetPO.transporter_lr_no,
+        challan_photo_url: challanPhotoUrl || targetPO.challan_photo_url || null,
       };
       memoryStore.purchaseOrders = (memoryStore.purchaseOrders || []).map((po) => {
         if (po.id === poId) {
@@ -4821,21 +5444,27 @@ export const useAppStore = () => {
             depot_id: dpId || po.depot_id,
             inwarded_at: now,
             vehicle_no: vehicleNo || po.vehicle_no,
+            transporter_lr_no: challanRef || po.transporter_lr_no,
+            challan_photo_url: challanPhotoUrl || po.challan_photo_url || null,
           };
           return inwardedPo;
         }
         return po;
       });
-      upsertInwardReceiptFromPO(inwardedPo, actualReceivedQty);
+      upsertInwardReceiptFromPO(inwardedPo, computedTotalReceived);
 
       // Create notification
       const inwardNotif: WorkflowNotification = {
         id: `notif_inward_${Date.now()}`,
         timestamp: now,
+        created_at: now,
+        tenant_id: targetPO.tenant_id,
         title: `Stock Inward Completed (${targetPO.company_name})`,
-        message: `PO #${targetPO.po_number} stock received & inwarded into depot inventory by ${dispatcherName}. Ready for Outward Agent allocation.`,
+        message: `PO #${targetPO.po_number} stock received (${computedTotalReceived} / ${targetPO.total_quantity} units) & inwarded into depot inventory by ${dispatcherName || currentUser?.name || 'Depot Staff'}.`,
         type: 'INWARD_COMPLETED',
         target_roles: ['DISPATCHER', 'ORDER_PUNCHER', 'BILLING', 'ADMIN'],
+        related_entity_id: targetPO.po_number,
+        related_entity_type: 'PURCHASE_ORDER',
         company_name: targetPO.company_name,
         is_read: false
       };
@@ -4843,6 +5472,188 @@ export const useAppStore = () => {
       saveWorkflowNotificationsToFirestore([inwardNotif]);
 
       persist();
+    },
+
+    // Inter-Depot Closing Stock Transfer (Spoke Depot -> Central Hub OFC-01)
+    createInterDepotClosingTransfer: (params: {
+      sourceDispatchPointId: string;
+      targetDispatchPointId?: string;
+      items: Array<{ skuId: string; quantity: number }>;
+      notes?: string;
+      proofImageUrl?: string;
+    }): { success: boolean; message: string; transfer?: StockTransfer } => {
+      const allowedRoles: UserRole[] = ['BILLING', 'ADMIN', 'SUB_ADMIN', 'DISPATCHER'];
+      const effectiveRole = (currentUser?.role || activeUserRole) as UserRole;
+      if (!allowedRoles.includes(effectiveRole)) {
+        return {
+          success: false,
+          message: 'Only Billing Executive, Dispatcher, Admin, or Sub-Admin can initiate inter-depot stock transfers.',
+        };
+      }
+
+      const sourceDp = (memoryStore.dispatchPoints || []).find(
+        (dp) => dp.id === params.sourceDispatchPointId
+      );
+      if (!sourceDp) {
+        return { success: false, message: 'Select a valid source Spoke Depot.' };
+      }
+
+      const targetDp =
+        (params.targetDispatchPointId
+          ? (memoryStore.dispatchPoints || []).find((dp) => dp.id === params.targetDispatchPointId)
+          : undefined) ||
+        (memoryStore.dispatchPoints || []).find(
+          (dp) => dp.is_central_warehouse || dp.code?.toUpperCase() === 'OFC-01'
+        );
+
+      if (!targetDp) {
+        return { success: false, message: 'Central Hub (OFC-01) dispatch point is not configured.' };
+      }
+      if (sourceDp.id === targetDp.id) {
+        return { success: false, message: 'Source Spoke Depot and target Central Hub must be different locations.' };
+      }
+
+      const cleanItems = (params.items || [])
+        .map((it) => ({
+          skuId: it.skuId,
+          quantity: Math.max(0, Math.round(Number(it.quantity) || 0)),
+        }))
+        .filter((it) => it.skuId && it.quantity > 0);
+
+      if (cleanItems.length === 0) {
+        return { success: false, message: 'Enter at least one SKU with transfer quantity greater than 0.' };
+      }
+
+      // Validate live physical on-hand stock at source Spoke Depot
+      const sourceStockMap = getDepotAvailableStockMap(
+        sourceDp.id,
+        memoryStore.stockLedger || [],
+        memoryStore.orders || []
+      );
+      for (const item of cleanItems) {
+        const availablePhysical = Math.max(0, sourceStockMap[item.skuId]?.physicalOnHand || 0);
+        if (item.quantity > availablePhysical) {
+          const sku = (memoryStore.skus || []).find((s) => s.id === item.skuId);
+          return {
+            success: false,
+            message: `Cannot transfer ${item.quantity} units of ${sku?.name || item.skuId}: only ${availablePhysical} available at ${sourceDp.name}.`,
+          };
+        }
+      }
+
+      const now = new Date().toISOString();
+      const trfId = `trf_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const trfNumber = `TRF-${sourceDp.code || 'DP'}-${targetDp.code || 'HUB'}-${Date.now().toString().slice(-4)}`;
+      const actorName = currentUser?.name || effectiveRole;
+      const actorId = memoryStore.currentUserId || currentUser?.id || 'usr_billing_1';
+      const transferItems = cleanItems.map((it) => {
+        const sku = (memoryStore.skus || []).find((s) => s.id === it.skuId);
+        return {
+          sku_id: it.skuId,
+          sku_code: sku?.code,
+          sku_name: sku?.name || it.skuId,
+          quantity: it.quantity,
+          sent_qty: it.quantity,
+          received_at_central_qty: it.quantity,
+          company_id: sku?.company_id,
+        };
+      });
+      const totalQty = transferItems.reduce((sum, it) => sum + it.quantity, 0);
+
+      const newTransfer: StockTransfer = {
+        id: trfId,
+        tenant_id: sourceDp.tenant_id || activeTenantId,
+        transfer_number: trfNumber,
+        source_dispatch_point_id: sourceDp.id,
+        source_dispatch_point_name: sourceDp.name,
+        target_dispatch_point_id: targetDp.id,
+        target_dispatch_point_name: targetDp.name,
+        status: 'COMPLETED',
+        transfer_date: now,
+        items: transferItems,
+        total_quantity: totalQty,
+        sent_qty: totalQty,
+        received_at_central_qty: totalQty,
+        initiated_by_user_id: actorId,
+        received_by_user_id: actorId,
+        proof_image_url: params.proofImageUrl || null,
+        notes: params.notes?.trim() || `Closing stock returned from ${sourceDp.name} to ${targetDp.name}.`,
+        created_at: now,
+        completed_at: now,
+        updated_at: now,
+      };
+
+      const ledgerEntries: StockLedgerEntry[] = [];
+      transferItems.forEach((it) => {
+        const outEntry: StockLedgerEntry = {
+          id: `stk_trf_out_${trfId}_${it.sku_id}`,
+          tenant_id: newTransfer.tenant_id,
+          dispatch_point_id: sourceDp.id,
+          company_id: it.company_id,
+          sku_id: it.sku_id,
+          entry_type: 'CLOSING_TRANSFER_OUT',
+          quantity: it.quantity,
+          expected_quantity: it.quantity,
+          variance_quantity: 0,
+          reference_doc_type: 'TRANSFER_NOTE',
+          reference_doc_id: trfNumber,
+          source_dispatch_point_id: sourceDp.id,
+          target_dispatch_point_id: targetDp.id,
+          transfer_id: trfId,
+          timestamp: now,
+          performed_by_user_id: actorId,
+          dispatcher_name: actorName,
+          notes: `Closing transfer out to ${targetDp.name} (${trfNumber})${params.notes ? ` · ${params.notes}` : ''}`,
+          ack_status: 'RECEIVED',
+          ack_type: 'APP_CONFIRM',
+          ack_by_user_name: actorName,
+          ack_timestamp: now,
+          proof_image_url: params.proofImageUrl || undefined,
+        };
+        const inEntry: StockLedgerEntry = {
+          id: `stk_trf_in_${trfId}_${it.sku_id}`,
+          tenant_id: newTransfer.tenant_id,
+          dispatch_point_id: targetDp.id,
+          company_id: it.company_id,
+          sku_id: it.sku_id,
+          entry_type: 'CLOSING_TRANSFER_IN',
+          quantity: it.quantity,
+          expected_quantity: it.quantity,
+          variance_quantity: 0,
+          reference_doc_type: 'TRANSFER_NOTE',
+          reference_doc_id: trfNumber,
+          source_dispatch_point_id: sourceDp.id,
+          target_dispatch_point_id: targetDp.id,
+          transfer_id: trfId,
+          timestamp: now,
+          performed_by_user_id: actorId,
+          dispatcher_name: actorName,
+          notes: `Closing transfer received from ${sourceDp.name} (${trfNumber})${params.notes ? ` · ${params.notes}` : ''}`,
+          ack_status: 'RECEIVED',
+          ack_type: 'APP_CONFIRM',
+          ack_by_user_name: actorName,
+          ack_timestamp: now,
+          proof_image_url: params.proofImageUrl || undefined,
+        };
+        ledgerEntries.push(outEntry, inEntry);
+      });
+
+      memoryStore.stockTransfers = [newTransfer, ...(memoryStore.stockTransfers || [])];
+      memoryStore.stockLedger = [...ledgerEntries, ...(memoryStore.stockLedger || [])];
+
+      if (isFirebaseConfigured()) {
+        saveRecordToFirestore(COLLECTIONS.STOCK_TRANSFERS, newTransfer.id, newTransfer);
+        ledgerEntries.forEach((entry) => {
+          saveRecordToFirestore(COLLECTIONS.STOCK_LEDGER, entry.id, entry);
+        });
+      }
+
+      persist();
+      return {
+        success: true,
+        transfer: newTransfer,
+        message: `Transferred ${totalQty} unit(s) across ${transferItems.length} SKU(s) from ${sourceDp.name} to ${targetDp.name} (${trfNumber}).`,
+      };
     },
 
     // Workflow Notifications
@@ -5040,8 +5851,40 @@ export const useAppStore = () => {
       persist();
     },
 
-    // Hub-level transfer: Dispatcher issues crates to Commission Agent at morning loadout,
-    // or Commission Agent returns collected empties to Depot at evening gate-in.
+    // Unified Cross-Dispatch-Point Crate Movement & Ledger Engine (COMMISSION_AGENT, DISTRIBUTOR, RETAILER)
+    recordCrateMovement: (params: {
+      partyType?: CratePartyType;
+      partyId: string;
+      dispatchPointId: string;
+      movementType: AssetMovementType;
+      quantity?: number;
+      adjustedBalance?: number;
+      returnToDepotCrates?: number;
+      referenceDoc?: string;
+      vehicleNumber?: string;
+      notes?: string;
+      linkedOrderId?: string | null;
+      linkedOrderNumber?: string | null;
+      movementKey?: string;
+      actorUserId?: string;
+      actorName?: string;
+      nowIso?: string;
+      skipIfLedgerExists?: boolean;
+    }): {
+      success: boolean;
+      message: string;
+      newPartyBalance?: number;
+      newDepotAvailableCrates?: number;
+      ledgerEntry?: ReturnableAssetLedgerEntry;
+    } => {
+      const res = recordCrateMovementInternal(params);
+      if (res.success) {
+        persist();
+      }
+      return res;
+    },
+
+    // Hub-level transfer: Dispatcher/BE issues crates to Commission Agent or logs gate-in return at any depot
     recordHubCrateTransfer: (params: {
       agentId: string;
       dispatchPointId: string;
@@ -5050,50 +5893,23 @@ export const useAppStore = () => {
       notes?: string;
       dispatcherUserId?: string;
       dispatcherName?: string;
+      transferId?: string;
     }) => {
-      const now = new Date().toISOString();
-      const { agentId, dispatchPointId, movementType, quantity, notes, dispatcherUserId, dispatcherName } = params;
-      const targetAgent = memoryStore.users.find((u) => u.id === agentId);
-      if (!targetAgent) return;
-
-      const currAgentBal = targetAgent.crate_custody_balance || 0;
-      const newAgentBal = movementType === 'ISSUED'
-        ? currAgentBal + quantity
-        : Math.max(0, currAgentBal - quantity);
-
-      const entry: ReturnableAssetLedgerEntry = {
-        id: `ral_hub_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-        tenant_id: activeTenantId,
-        asset_sku_id: 'sku_crate_standard',
-        asset_name: 'Standard Crate',
-        holder_type: 'COMMISSION_AGENT',
-        holder_id: agentId,
-        holder_name: targetAgent.name,
-        movement_type: movementType,
-        quantity,
-        dispatch_point_id: dispatchPointId,
-        timestamp: now,
-        recorded_by_user_id: dispatcherUserId || 'usr_dispatcher_1',
-        recorded_by_user_name: dispatcherName || 'Dispatcher',
-        running_balance: newAgentBal,
-        notes: notes || (movementType === 'ISSUED'
-          ? `Morning route crate allocation to Commission Agent ${targetAgent.name}`
-          : `Evening gate-in empty crate return from Commission Agent ${targetAgent.name}`),
-      };
-
-      memoryStore.users = memoryStore.users.map((u) =>
-        u.id === agentId
-          ? {
-              ...u,
-              crate_custody_balance: newAgentBal,
-              last_crate_issue_date: movementType === 'ISSUED' ? now : u.last_crate_issue_date,
-              last_crate_return_date: movementType === 'RETURNED' ? now : u.last_crate_return_date,
-            }
-          : u
-      );
-
-      memoryStore.returnableAssetLedger = [entry, ...(memoryStore.returnableAssetLedger || [])];
-      persist();
+      const res = recordCrateMovementInternal({
+        partyType: 'COMMISSION_AGENT',
+        partyId: params.agentId,
+        dispatchPointId: params.dispatchPointId,
+        movementType: params.movementType,
+        quantity: params.quantity,
+        notes: params.notes,
+        actorUserId: params.dispatcherUserId,
+        actorName: params.dispatcherName,
+        movementKey: params.transferId,
+      });
+      if (res.success) {
+        persist();
+      }
+      return res;
     },
 
     // Helper to evaluate crate aging days & leakage risk badge for any holder
@@ -5103,7 +5919,10 @@ export const useAppStore = () => {
         return { daysHeld: 0, status: 'HEALTHY' as const };
       }
       const refTime = new Date(refDateStr).getTime();
-      const nowTime = new Date('2026-09-10T12:00:00Z').getTime(); // Synchronized simulation date or Date.now()
+      if (Number.isNaN(refTime)) {
+        return { daysHeld: 0, status: 'HEALTHY' as const };
+      }
+      const nowTime = Date.now();
       const diffDays = Math.max(0, Math.floor((nowTime - refTime) / (1000 * 60 * 60 * 24)));
 
       if (diffDays >= CRATE_AGING_CRITICAL_DAYS) {
@@ -5132,8 +5951,9 @@ export const useAppStore = () => {
       let daysOverdue = 0;
       if (refDateStr) {
         const refTime = new Date(refDateStr).getTime();
-        const nowTime = new Date('2026-09-10T12:00:00Z').getTime();
-        daysOverdue = Math.max(0, Math.floor((nowTime - refTime) / (1000 * 60 * 60 * 24)));
+        if (!Number.isNaN(refTime)) {
+          daysOverdue = Math.max(0, Math.floor((Date.now() - refTime) / (1000 * 60 * 60 * 24)));
+        }
       }
 
       const hasHighDeficit = balance >= CRATE_HIGH_DEFICIT_THRESHOLD;
@@ -5207,8 +6027,29 @@ export const useAppStore = () => {
           ? `cnr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`
           : undefined;
 
+      const resolvedCfsUserForInv = resolveCfsUserForInvoice(
+        invoice,
+        targetOrder || null,
+        memoryStore.users || [],
+        memoryStore.distributors || []
+      );
+
+      const resolvedPartyId =
+        invoice.retailer_id ||
+        targetOrder?.retailer_id ||
+        resolvedCfsUserForInv?.id ||
+        targetOrder?.commission_agent_id ||
+        targetOrder?.party_id ||
+        (targetOrder &&
+        (targetOrder.order_source_role === 'DISTRIBUTOR' ||
+          targetOrder.order_source_role === 'COMMISSION_AGENT' ||
+          targetOrder.channel === 'DISTRIBUTOR')
+          ? targetOrder.created_by_user_id
+          : '') ||
+        '';
+
       const resolvedPartyName = resolvePartyDisplayNameInStore(
-        invoice.retailer_id || targetOrder?.retailer_id || targetOrder?.created_by_user_id,
+        resolvedPartyId || invoice.retailer_id || targetOrder?.retailer_id || targetOrder?.created_by_user_id,
         invoice.retailer_name || targetOrder?.retailer_name_raw
       );
 
@@ -5221,17 +6062,11 @@ export const useAppStore = () => {
           }
         : {};
 
-      const resolvedCfsUserForInv = resolveCfsUserForInvoice(
-        invoice,
-        targetOrder || null,
-        memoryStore.users || [],
-        memoryStore.distributors || []
-      );
-
       const normalizedInvoice: Invoice = isPendingApproval
         ? {
             ...invoice,
             ...lockedTaxFields,
+            retailer_id: resolvedPartyId,
             retailer_name: resolvedPartyName,
             cfs_user_id: invoice.cfs_user_id ?? resolvedCfsUserForInv?.id ?? null,
             gross_amount: baseGross,
@@ -5252,6 +6087,7 @@ export const useAppStore = () => {
         : {
             ...invoice,
             ...lockedTaxFields,
+            retailer_id: resolvedPartyId,
             retailer_name: resolvedPartyName,
             cfs_user_id: invoice.cfs_user_id ?? resolvedCfsUserForInv?.id ?? null,
             gross_amount: baseGross,
@@ -5298,8 +6134,8 @@ export const useAppStore = () => {
         };
       });
 
-      // Adjust depot stockLedger automatically once a DEPOT_STOCK order is billed (guarded against double deduction)
-      if (targetOrder && targetOrder.fulfillment_source === 'DEPOT_STOCK') {
+      // Adjust depot stockLedger automatically once an order is billed (all fulfillment sources, per-SKU guarded)
+      if (targetOrder) {
         recordDepotStockDispatchOutIfMissing(targetOrder, {
           refDocId: normalizedInvoice.invoice_number,
           refDocType: 'ORDER',
@@ -5396,7 +6232,7 @@ export const useAppStore = () => {
           creditAmount: cnDiscountAmt,
           isCreditNoteDiscount: true,
           creditNoteNumber: cnNumber,
-          notes: `Credit Note #${cnNumber} auto-approved (${actingRole}) on Invoice #${normalizedInvoice.invoice_number} (Gross ₹${baseGross.toLocaleString('en-IN')} - ₹${cnDiscountAmt.toLocaleString('en-IN')} = Net ₹${proposedNet.toLocaleString('en-IN')})${cnReason ? ` • ${cnReason}` : ''}`,
+          notes: `Credit Note #${cnNumber}${cnReason ? ` · ${cnReason}` : ''}`,
           actorUserId,
           actorName,
         });
@@ -5410,15 +6246,20 @@ export const useAppStore = () => {
           entryType: !targetOrder ? 'ORDER_DEBIT' : undefined,
           debitAmount: !targetOrder ? Math.max(0, normalizedInvoice.total_amount) : 0,
           creditAmount: 0,
-          notes: !targetOrder ? `Standalone invoice #${normalizedInvoice.invoice_number} raised` : undefined,
+          notes: !targetOrder ? `Invoice #${normalizedInvoice.invoice_number}` : undefined,
         });
       }
 
       // Accrue locked CFS Margin separately from customer party_ledger receivables (100% gross payable untouched)
       let createdCfsMarginEntry: CfsMarginLedgerEntry | null = null;
       if (resolvedCfsUserForInv) {
+        const canonicalAccrualId = getCanonicalCfsMarginAccrualId(normalizedInvoice.id);
+        const legacyAccrualId = `cml_inv_${normalizedInvoice.id}`;
         const existingMarginEntry = (memoryStore.cfsMarginLedger || []).find(
-          (e) => e.id === `cml_inv_${normalizedInvoice.id}`
+          (e) =>
+            e.id === canonicalAccrualId ||
+            e.id === legacyAccrualId ||
+            (e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.invoice_id === normalizedInvoice.id)
         );
         createdCfsMarginEntry = buildCfsMarginAccrualEntry({
           invoice: normalizedInvoice,
@@ -5431,8 +6272,17 @@ export const useAppStore = () => {
         });
         memoryStore.cfsMarginLedger = deduplicateCfsMarginLedger([
           createdCfsMarginEntry,
-          ...(memoryStore.cfsMarginLedger || []).filter((e) => e.id !== createdCfsMarginEntry!.id),
+          ...(memoryStore.cfsMarginLedger || []).filter(
+            (e) =>
+              e.id !== createdCfsMarginEntry!.id &&
+              e.id !== legacyAccrualId &&
+              !(e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.invoice_id === normalizedInvoice.id)
+          ),
         ]);
+        if (isFirebaseConfigured() && existingMarginEntry && existingMarginEntry.id !== createdCfsMarginEntry.id) {
+          deleteRecordFromFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, existingMarginEntry.id);
+        }
+        publishAccountSummaryForUserIds([resolvedCfsUserForInv.id], normalizedInvoice.tenant_id, now);
       }
 
       persist();
@@ -5496,7 +6346,7 @@ export const useAppStore = () => {
 
     // Claim Updates
     updateClaimStatus: (claimId: string, status: Claim['status']) => {
-      const today = new Date().toISOString().split('T')[0];
+      const today = new Date().toISOString();
       let updatedClaim: Claim | undefined;
 
       memoryStore.claims = memoryStore.claims.map((c) => {
@@ -5554,6 +6404,8 @@ export const useAppStore = () => {
       if (res.creditNoteRequests) memoryStore.creditNoteRequests = res.creditNoteRequests;
       if (res.salesRepRemittanceLedger) memoryStore.salesRepRemittanceLedger = res.salesRepRemittanceLedger;
       syncMissingOrderDebitLedgerEntries();
+      reconcileUnallocatedVerifiedPaymentsInStore();
+      syncCfsMarginLedgerAndPersist();
       memoryStore.lastSyncedAt = new Date().toISOString();
       persist();
       await runStartupPartyLedgerReconcile(true);
@@ -5802,7 +6654,12 @@ export const useAppStore = () => {
           payment: storedPayment,
           debitAmount: 0,
           creditAmount: storedPayment.amount,
-          notes: `Verified payment #${storedPayment.payment_number} (${storedPayment.payment_mode} • ${storedPayment.reference_number || 'Cash'})`,
+          notes: formatCleanPaymentDescription({
+            paymentMode: storedPayment.payment_mode,
+            referenceNumber: storedPayment.reference_number,
+            submittedAmount: storedPayment.submitted_amount ?? storedPayment.amount,
+            verifiedAmount: storedPayment.verified_amount ?? storedPayment.amount,
+          }),
           actorUserId: storedPayment.verified_by_user_id || actorUserId,
           actorName: storedPayment.collector_name || actorUser?.name || null,
         });
@@ -5863,7 +6720,7 @@ export const useAppStore = () => {
         amount,
         payment_mode: params.paymentMode,
         reference_number: (params.referenceNumber || '').trim() || `CASH-${Date.now().toString().slice(-6)}`,
-        payment_date: params.paymentDate || now.split('T')[0],
+        payment_date: ensureFullISO(params.paymentDate, now),
         status: 'PENDING',
         payment_purpose: 'SALES_REP_REMITTANCE',
         remitted_by_user_id: repUser.id,
@@ -6029,7 +6886,12 @@ export const useAppStore = () => {
             payment: updatedPmt,
             debitAmount: 0,
             creditAmount: verifiedAmt,
-            notes: `Payment #${updatedPmt.payment_number} verified (${updatedPmt.payment_mode}${updatedPmt.reference_number ? ` • ${updatedPmt.reference_number}` : ''})`,
+            notes: formatCleanPaymentDescription({
+              paymentMode: updatedPmt.payment_mode,
+              referenceNumber: updatedPmt.reference_number,
+              submittedAmount: updatedPmt.submitted_amount ?? updatedPmt.amount,
+              verifiedAmount: updatedPmt.verified_amount ?? updatedPmt.amount,
+            }),
             actorUserId: memoryStore.currentUserId || null,
             actorName: memoryStore.activeRole,
           });
@@ -6169,7 +7031,12 @@ export const useAppStore = () => {
             payment: verifiedPaymentRecord,
             debitAmount: 0,
             creditAmount: verifiedPaymentRecord.amount,
-            notes: `Payment #${verifiedPaymentRecord.payment_number} verified (${verifiedPaymentRecord.payment_mode} • ${verifiedPaymentRecord.reference_number || 'Direct'})`,
+            notes: formatCleanPaymentDescription({
+              paymentMode: verifiedPaymentRecord.payment_mode,
+              referenceNumber: verifiedPaymentRecord.reference_number,
+              submittedAmount: verifiedPaymentRecord.submitted_amount ?? verifiedPaymentRecord.amount,
+              verifiedAmount: verifiedPaymentRecord.verified_amount ?? verifiedPaymentRecord.amount,
+            }),
             actorUserId: memoryStore.currentUserId || null,
             actorName: verifiedPaymentRecord.collector_name || 'Accounts Executive',
           });
@@ -6434,9 +7301,6 @@ export const useAppStore = () => {
           p.id === target.id ? verifiedPaymentRecord : p
         );
 
-        const mismatchTag = evaluation.hasMismatch
-          ? ` [Verified ₹${evaluation.verifiedAmount.toLocaleString('en-IN')} vs Submitted ₹${submittedAmount.toLocaleString('en-IN')} • ${cleanReason}]`
-          : '';
         syncPartyCreditAndWriteLedger({
           tenantId: verifiedPaymentRecord.tenant_id,
           partyId: verifiedPaymentRecord.retailer_id,
@@ -6446,7 +7310,12 @@ export const useAppStore = () => {
           payment: verifiedPaymentRecord,
           debitAmount: 0,
           creditAmount: evaluation.verifiedAmount,
-          notes: `Payment #${verifiedPaymentRecord.payment_number} verified (${verifiedPaymentRecord.payment_mode}${verifiedPaymentRecord.reference_number ? ` • ${verifiedPaymentRecord.reference_number}` : ''})${mismatchTag}`,
+          notes: formatCleanPaymentDescription({
+            paymentMode: verifiedPaymentRecord.payment_mode,
+            referenceNumber: verifiedPaymentRecord.reference_number,
+            submittedAmount,
+            verifiedAmount: evaluation.verifiedAmount,
+          }),
           actorUserId,
           actorName,
         });
@@ -6750,7 +7619,12 @@ export const useAppStore = () => {
             payment: updatedPmt,
             debitAmount: 0,
             creditAmount: updatedPmt.amount,
-            notes: `Payment #${updatedPmt.payment_number} resolved & verified (${updatedPmt.payment_mode})`,
+            notes: formatCleanPaymentDescription({
+              paymentMode: updatedPmt.payment_mode,
+              referenceNumber: updatedPmt.reference_number,
+              submittedAmount: updatedPmt.submitted_amount ?? updatedPmt.amount,
+              verifiedAmount: updatedPmt.verified_amount ?? updatedPmt.amount,
+            }),
             actorUserId: memoryStore.currentUserId || null,
             actorName: memoryStore.activeRole,
           });
@@ -6813,14 +7687,14 @@ export const useAppStore = () => {
           submitted_by_user_id: actorUserId,
           payment_mode: normalizedMode,
           bank_name: null,
-          reference_number: normalizedMode === 'CASH' ? (cleanRef || 'Cash Receipt') : cleanRef,
-          payment_date: new Date().toISOString().split('T')[0],
+          reference_number: cleanRef,
+          payment_date: new Date().toISOString(),
           matched_invoice_id: invoiceId,
           status: 'PENDING',
           discrepancy_status: 'NONE',
           collector_name: actorName,
           cash_status: normalizedMode === 'CASH' ? 'IN_SAFE' : undefined,
-          notes: `Collection recorded against Invoice #${targetInv.invoice_number} (Awaiting Accounts verification)`,
+          notes: `Invoice #${targetInv.invoice_number} · Pending Verification`,
         };
         memoryStore.payments = [pendingPayment, ...memoryStore.payments];
         if (isFirebaseConfigured()) {
@@ -6833,12 +7707,23 @@ export const useAppStore = () => {
       const newStatus: Invoice['status'] =
         sanitizedPaid >= netTotal ? 'PAID' : sanitizedPaid > 0 ? 'PARTIAL' : 'UNPAID';
 
+      const resolvedCfsForInv = resolveCfsUserForInvoice(
+        targetInv,
+        (memoryStore.orders || []).find((o) => o.id === targetInv.order_id) || null,
+        memoryStore.users || [],
+        memoryStore.distributors || []
+      );
+      const effectivePartyId =
+        targetInv.retailer_id || targetInv.cfs_user_id || resolvedCfsForInv?.id || '';
+
       let updatedInvRecord: Invoice = targetInv;
       memoryStore.invoices = memoryStore.invoices.map((inv) => {
         if (inv.id === invoiceId) {
           updatedInvRecord = {
             ...inv,
+            retailer_id: effectivePartyId || inv.retailer_id,
             retailer_name: resolvedPartyName || inv.retailer_name,
+            cfs_user_id: inv.cfs_user_id ?? resolvedCfsForInv?.id ?? null,
             paid_amount: sanitizedPaid,
             status: newStatus,
           };
@@ -6853,7 +7738,7 @@ export const useAppStore = () => {
         id: `pmt_partial_${Date.now()}`,
         tenant_id: targetInv.tenant_id || memoryStore.activeTenantId,
         payment_number: `PAY-${Math.floor(10000 + Math.random() * 90000)}`,
-        retailer_id: targetInv.retailer_id || '',
+        retailer_id: effectivePartyId,
         retailer_name: resolvedPartyName,
         amount: diff,
         submitted_amount: diff,
@@ -6863,8 +7748,8 @@ export const useAppStore = () => {
         submitted_by_user_id: actorUserId,
         payment_mode: normalizedMode,
         bank_name: null,
-        reference_number: normalizedMode === 'CASH' ? (cleanRef || 'Cash Receipt') : cleanRef,
-        payment_date: new Date().toISOString().split('T')[0],
+        reference_number: cleanRef,
+        payment_date: new Date().toISOString(),
         matched_invoice_id: invoiceId,
         allocations: [{ invoice_id: invoiceId, invoice_number: targetInv.invoice_number, amount: diff }],
         status: 'VERIFIED',
@@ -6872,7 +7757,10 @@ export const useAppStore = () => {
         verified_at: new Date().toISOString(),
         collector_name: actorName,
         cash_status: normalizedMode === 'CASH' ? 'IN_SAFE' : undefined,
-        notes: 'Partial Payment recorded directly on Tax Invoice Ledger',
+        notes: formatCleanPaymentDescription({
+          paymentMode: normalizedMode,
+          referenceNumber: cleanRef,
+        }),
       };
       memoryStore.payments = [autoPayment, ...memoryStore.payments];
       if (isFirebaseConfigured()) {
@@ -6881,7 +7769,7 @@ export const useAppStore = () => {
 
       syncPartyCreditAndWriteLedger({
         tenantId: targetInv.tenant_id,
-        partyId: targetInv.retailer_id,
+        partyId: effectivePartyId,
         partyName: resolvedPartyName,
         entryType: 'PAYMENT_CREDIT',
         ledgerId: `pl_pay_${autoPayment.id}`,
@@ -6889,7 +7777,10 @@ export const useAppStore = () => {
         payment: autoPayment,
         debitAmount: 0,
         creditAmount: diff,
-        notes: `Payment collected against Invoice #${targetInv.invoice_number} (${normalizedMode})`,
+        notes: formatCleanPaymentDescription({
+          paymentMode: normalizedMode,
+          referenceNumber: cleanRef,
+        }),
         actorUserId,
         actorName,
       });
@@ -7140,7 +8031,7 @@ export const useAppStore = () => {
         creditAmount: boundedDiscount,
         isCreditNoteDiscount: true,
         creditNoteNumber: cnNumber,
-        notes: `Credit Note #${cnNumber} (${actingRole} auto-approved) on ${targetInv.invoice_number}: ${params.reason || 'Occasional credit discount'}`,
+        notes: `Credit Note #${cnNumber}${params.reason?.trim() ? ` · ${params.reason.trim()}` : ''}`,
         actorUserId,
         actorName,
       });
@@ -7277,7 +8168,7 @@ export const useAppStore = () => {
         creditAmount: appliedDiscount,
         isCreditNoteDiscount: true,
         creditNoteNumber: targetReq.credit_note_number,
-        notes: `Credit Note #${targetReq.credit_note_number} APPROVED by ${reviewerName} (${memoryStore.activeRole}) on Invoice #${targetInv.invoice_number} (Requested by ${targetReq.requested_by_name}): ${targetReq.reason}`,
+        notes: `Credit Note #${targetReq.credit_note_number}${targetReq.reason?.trim() ? ` · ${targetReq.reason.trim()}` : ''}`,
         actorUserId: reviewerId,
         actorName: reviewerName,
       });
@@ -7300,6 +8191,11 @@ export const useAppStore = () => {
         is_read: false,
       };
       memoryStore.workflowNotifications = [notif, ...(memoryStore.workflowNotifications || [])];
+      publishAccountSummaryForUserIds(
+        [updatedInv.cfs_user_id, updatedOrder?.commission_agent_id, updatedInv.retailer_id],
+        updatedInv.tenant_id,
+        now
+      );
 
       persist();
 
@@ -7525,6 +8421,7 @@ export const useAppStore = () => {
         invoice_ids: Array.from(new Set(selectedEntries.map((e) => e.invoice_id).filter(Boolean) as string[])),
         total_gross_amount: totalGross,
         total_margin_amount: totalMargin,
+        total_payout_amount: totalMargin,
         status: 'PENDING_ADMIN_APPROVAL',
         requested_by_user_id: actorId,
         requested_by_name: actorName,
@@ -7564,6 +8461,7 @@ export const useAppStore = () => {
         is_read: false,
       };
       memoryStore.workflowNotifications = [notif, ...(memoryStore.workflowNotifications || [])];
+      publishAccountSummaryForUserIds([cfsUser.id], tenantId, now);
 
       persist();
 
@@ -7607,7 +8505,10 @@ export const useAppStore = () => {
           error: `Permission denied: Only ADMIN or SUB_ADMIN can approve CFS margin payout requests.`,
         };
       }
-      const req = (memoryStore.marginPayoutRequests || []).find((r) => r.id === requestId);
+      const canonicalLookupId = requestId.startsWith('mpr_') ? requestId : `mpr_${requestId}`;
+      const req = (memoryStore.marginPayoutRequests || []).find(
+        (r) => r.id === requestId || r.id === canonicalLookupId
+      );
       if (!req) return { success: false, error: 'Margin payout request not found.' };
       if (req.status !== 'PENDING_ADMIN_APPROVAL') {
         return { success: false, error: `Request is already ${req.status}.` };
@@ -7628,22 +8529,38 @@ export const useAppStore = () => {
         updated_at: now,
       };
       memoryStore.marginPayoutRequests = (memoryStore.marginPayoutRequests || []).map((r) =>
-        r.id === requestId ? approvedReq : r
+        r.id === req.id ? approvedReq : r
       );
 
       const idSet = new Set(req.ledger_entry_ids || []);
+      const invoiceIdSet = new Set(req.invoice_ids || []);
       const updatedEntries: CfsMarginLedgerEntry[] = [];
-      memoryStore.cfsMarginLedger = (memoryStore.cfsMarginLedger || []).map((e) => {
-        if (idSet.has(e.id) || e.payout_request_id === requestId) {
-          const next: CfsMarginLedgerEntry = { ...e, status: 'APPROVED_FOR_PAYOUT', updated_at: now };
-          updatedEntries.push(next);
-          return next;
-        }
-        return e;
-      });
+      const staleLedgerDocIds: string[] = [];
+      memoryStore.cfsMarginLedger = deduplicateCfsMarginLedger(
+        (memoryStore.cfsMarginLedger || []).map((e) => {
+          const matchesReq =
+            idSet.has(e.id) ||
+            (e.invoice_id ? invoiceIdSet.has(e.invoice_id) : false) ||
+            e.payout_request_id === req.id;
+          if (matchesReq && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
+            const canonicalId = e.invoice_id ? getCanonicalCfsMarginAccrualId(e.invoice_id) : e.id;
+            if (e.id !== canonicalId) staleLedgerDocIds.push(e.id);
+            const next: CfsMarginLedgerEntry = {
+              ...e,
+              id: canonicalId,
+              payout_request_id: req.id,
+              status: 'APPROVED_FOR_PAYOUT',
+              updated_at: now,
+            };
+            updatedEntries.push(next);
+            return next;
+          }
+          return e;
+        })
+      );
 
       const notif: WorkflowNotification = {
-        id: `notif_mpr_app_${requestId}`,
+        id: `notif_mpr_app_${req.id}`,
         timestamp: now,
         created_at: now,
         tenant_id: req.tenant_id,
@@ -7652,18 +8569,22 @@ export const useAppStore = () => {
         type: 'MARGIN_PAYOUT_APPROVED',
         target_roles: ['ACCOUNTANT', 'ADMIN', 'SUB_ADMIN', 'COMMISSION_AGENT'],
         target_user_id: req.cfs_user_id,
-        related_entity_id: requestId,
+        related_entity_id: req.id,
         related_entity_type: 'MARGIN_PAYOUT_REQUEST',
         retailer_name: req.cfs_name,
         is_read: false,
       };
       memoryStore.workflowNotifications = [notif, ...(memoryStore.workflowNotifications || [])];
+      publishAccountSummaryForUserIds([req.cfs_user_id], req.tenant_id, now);
 
       persist();
 
       if (isFirebaseConfigured()) {
         saveRecordToFirestore(COLLECTIONS.MARGIN_PAYOUT_REQUESTS, approvedReq.id, approvedReq);
         updatedEntries.forEach((e) => saveRecordToFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, e.id, e));
+        Array.from(new Set(staleLedgerDocIds)).forEach((dupId) =>
+          deleteRecordFromFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, dupId)
+        );
         saveWorkflowNotificationsToFirestore([notif]);
       }
 
@@ -7703,7 +8624,10 @@ export const useAppStore = () => {
         return { success: false, error: 'Rejection reason is required.' };
       }
 
-      const req = (memoryStore.marginPayoutRequests || []).find((r) => r.id === requestId);
+      const canonicalLookupId = requestId.startsWith('mpr_') ? requestId : `mpr_${requestId}`;
+      const req = (memoryStore.marginPayoutRequests || []).find(
+        (r) => r.id === requestId || r.id === canonicalLookupId
+      );
       if (!req) return { success: false, error: 'Margin payout request not found.' };
       if (req.status !== 'PENDING_ADMIN_APPROVAL') {
         return { success: false, error: `Request is already ${req.status}.` };
@@ -7725,28 +8649,37 @@ export const useAppStore = () => {
         updated_at: now,
       };
       memoryStore.marginPayoutRequests = (memoryStore.marginPayoutRequests || []).map((r) =>
-        r.id === requestId ? rejectedReq : r
+        r.id === req.id ? rejectedReq : r
       );
 
       // Revert linked accrual entries back to ELIGIBLE_FOR_PAYOUT
       const idSet = new Set(req.ledger_entry_ids || []);
+      const invoiceIdSet = new Set(req.invoice_ids || []);
       const revertedEntries: CfsMarginLedgerEntry[] = [];
-      memoryStore.cfsMarginLedger = (memoryStore.cfsMarginLedger || []).map((e) => {
-        if ((idSet.has(e.id) || e.payout_request_id === requestId) && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
-          const next: CfsMarginLedgerEntry = {
-            ...e,
-            status: 'ELIGIBLE_FOR_PAYOUT',
-            payout_request_id: null,
-            updated_at: now,
-          };
-          revertedEntries.push(next);
-          return next;
-        }
-        return e;
-      });
+      memoryStore.cfsMarginLedger = deduplicateCfsMarginLedger(
+        (memoryStore.cfsMarginLedger || []).map((e) => {
+          const matchesReq =
+            idSet.has(e.id) ||
+            (e.invoice_id ? invoiceIdSet.has(e.invoice_id) : false) ||
+            e.payout_request_id === req.id;
+          if (matchesReq && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
+            const canonicalId = e.invoice_id ? getCanonicalCfsMarginAccrualId(e.invoice_id) : e.id;
+            const next: CfsMarginLedgerEntry = {
+              ...e,
+              id: canonicalId,
+              status: 'ELIGIBLE_FOR_PAYOUT',
+              payout_request_id: null,
+              updated_at: now,
+            };
+            revertedEntries.push(next);
+            return next;
+          }
+          return e;
+        })
+      );
 
       const notif: WorkflowNotification = {
-        id: `notif_mpr_rej_${requestId}`,
+        id: `notif_mpr_rej_${req.id}`,
         timestamp: now,
         created_at: now,
         tenant_id: req.tenant_id,
@@ -7755,12 +8688,13 @@ export const useAppStore = () => {
         type: 'MARGIN_PAYOUT_REJECTED',
         target_roles: ['ACCOUNTANT', 'ADMIN', 'SUB_ADMIN'],
         target_user_id: req.requested_by_user_id || undefined,
-        related_entity_id: requestId,
+        related_entity_id: req.id,
         related_entity_type: 'MARGIN_PAYOUT_REQUEST',
         retailer_name: req.cfs_name,
         is_read: false,
       };
       memoryStore.workflowNotifications = [notif, ...(memoryStore.workflowNotifications || [])];
+      publishAccountSummaryForUserIds([req.cfs_user_id], req.tenant_id, now);
 
       persist();
 
@@ -7810,7 +8744,12 @@ export const useAppStore = () => {
         return { success: false, error: 'UTR / Bank Transfer Reference Number is required.' };
       }
 
-      const req = (memoryStore.marginPayoutRequests || []).find((r) => r.id === params.requestId);
+      const canonicalLookupId = params.requestId.startsWith('mpr_')
+        ? params.requestId
+        : `mpr_${params.requestId}`;
+      const req = (memoryStore.marginPayoutRequests || []).find(
+        (r) => r.id === params.requestId || r.id === canonicalLookupId
+      );
       if (!req) return { success: false, error: 'Margin payout request not found.' };
       if (req.status !== 'APPROVED_FOR_PAYOUT') {
         return {
@@ -7824,16 +8763,19 @@ export const useAppStore = () => {
       const actorUser = (memoryStore.users || []).find((u) => u.id === actorId || u.firestore_doc_id === actorId);
       const actorName = actorUser?.name || memoryStore.activeRole;
       const mode = normalizeMarginPayoutMode(params.payoutMode);
-      const payoutDate = (params.payoutDate || now.split('T')[0]).trim();
+      const payoutDate = ensureFullISO(params.payoutDate, now);
 
       const paidReq: MarginPayoutRequest = {
         ...req,
+        total_payout_amount: req.total_payout_amount ?? req.total_margin_amount,
         status: 'PAID',
         disbursed_by_user_id: actorId,
         disbursed_by_name: actorName,
         payout_mode: mode,
         utr_number: cleanUtr,
+        utr_reference: cleanUtr,
         payout_date: payoutDate,
+        paid_at: now,
         notes: params.notes?.trim() || req.notes || null,
         updated_at: now,
       };
@@ -7842,15 +8784,27 @@ export const useAppStore = () => {
       );
 
       const idSet = new Set(req.ledger_entry_ids || []);
+      const invoiceIdSet = new Set(req.invoice_ids || []);
       const paidAccruals: CfsMarginLedgerEntry[] = [];
-      memoryStore.cfsMarginLedger = (memoryStore.cfsMarginLedger || []).map((e) => {
-        if ((idSet.has(e.id) || e.payout_request_id === req.id) && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
+      const staleLedgerDocIds: string[] = [];
+      const updatedMarginEntries = (memoryStore.cfsMarginLedger || []).map((e) => {
+        const matchesReq =
+          idSet.has(e.id) ||
+          (e.invoice_id ? invoiceIdSet.has(e.invoice_id) : false) ||
+          e.payout_request_id === req.id;
+        if (matchesReq && e.entry_type === 'ORDER_MARGIN_ACCRUED') {
+          const canonicalId = e.invoice_id ? getCanonicalCfsMarginAccrualId(e.invoice_id) : e.id;
+          if (e.id !== canonicalId) staleLedgerDocIds.push(e.id);
           const next: CfsMarginLedgerEntry = {
             ...e,
+            id: canonicalId,
+            payout_request_id: req.id,
             status: 'PAID',
             payout_mode: mode,
             utr_number: cleanUtr,
+            utr_reference: cleanUtr,
             payout_date: payoutDate,
+            paid_at: now,
             updated_at: now,
           };
           paidAccruals.push(next);
@@ -7870,7 +8824,7 @@ export const useAppStore = () => {
       });
       memoryStore.cfsMarginLedger = deduplicateCfsMarginLedger([
         debitEntry,
-        ...(memoryStore.cfsMarginLedger || []).filter((e) => e.id !== debitEntry.id),
+        ...updatedMarginEntries.filter((e) => e.id !== debitEntry.id),
       ]);
 
       const notif: WorkflowNotification = {
@@ -7889,12 +8843,16 @@ export const useAppStore = () => {
         is_read: false,
       };
       memoryStore.workflowNotifications = [notif, ...(memoryStore.workflowNotifications || [])];
+      publishAccountSummaryForUserIds([req.cfs_user_id], req.tenant_id, now);
 
       persist();
 
       if (isFirebaseConfigured()) {
         saveRecordToFirestore(COLLECTIONS.MARGIN_PAYOUT_REQUESTS, paidReq.id, paidReq);
         paidAccruals.forEach((e) => saveRecordToFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, e.id, e));
+        Array.from(new Set(staleLedgerDocIds)).forEach((dupId) =>
+          deleteRecordFromFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, dupId)
+        );
         saveRecordToFirestore(COLLECTIONS.CFS_MARGIN_LEDGER, debitEntry.id, debitEntry);
         saveWorkflowNotificationsToFirestore([notif]);
       }
@@ -7965,14 +8923,12 @@ export const useAppStore = () => {
 
     // Users
     addUser: (user: User, password?: string) => {
-      const plainPassword = password || 'Fmcg@2025';
-      const salt = user.salt || `salt_${Date.now().toString(36)}`;
-      const password_hash = user.password_hash || hashClientPassword(plainPassword, salt);
+      const plainPassword = password && password.trim() ? password.trim() : generateSecurePassword(14);
       const resolvedUserCode =
         normalizeUserCode(user.user_code, user.role) ||
         generateNextUserCode(user.role, memoryStore.users, user.id);
 
-      const userWithAuth: User = {
+      const userWithAuth: User = sanitizeUserForClient({
         ...user,
         user_code: resolvedUserCode,
         platform: getPlatformForRole(user.role),
@@ -7994,9 +8950,7 @@ export const useAppStore = () => {
               ),
             }
           : {}),
-        password_hash,
-        salt,
-      };
+      });
 
       memoryStore.users = [userWithAuth, ...memoryStore.users];
 
@@ -8512,6 +9466,11 @@ export const useAppStore = () => {
         updatedOrder.approved_credit_limit_snapshot = syncedParty.credit_limit;
         memoryStore.orders = memoryStore.orders.map((o) => (o.id === orderId ? updatedOrder : o));
       }
+      publishAccountSummaryForUserIds(
+        [updatedOrder.created_by_user_id, updatedOrder.commission_agent_id],
+        updatedOrder.tenant_id,
+        now
+      );
 
       // Sync with server-side backend API
       fetch(`/api/orders/${orderId}/verify`, {
@@ -8530,7 +9489,7 @@ export const useAppStore = () => {
 
       // 1. Parallel alert for Dispatcher and Warehouse
       const comp = memoryStore.companies.find((c) => c.id === order.company_id);
-      const compName = comp?.name || 'Principle Company';
+      const compName = comp?.name || 'Principal Company';
       const retName = order.retailer_name_raw || 'Retail Outlet';
 
       const parallelAlert: WorkflowNotification = {
@@ -9197,6 +10156,7 @@ export const useAppStore = () => {
         partyId: updatedOrder.retailer_id,
         partyName: updatedOrder.retailer_name_raw,
         entryType: 'ORDER_CANCELLATION_REVERSAL',
+        ledgerId: `pl_cancel_${updatedOrder.id}`,
         order: updatedOrder,
         debitAmount: 0,
         creditAmount: order.total_amount,
@@ -9317,6 +10277,89 @@ export const useAppStore = () => {
       }
 
       return { success: true };
+    },
+
+    deduplicateAndSyncCfsMarginLedger: async (): Promise<{
+      success: boolean;
+      deletedCount: number;
+      upsertedCount: number;
+      updatedUsersCount: number;
+      error?: string;
+    }> => {
+      const tenantId = memoryStore.activeTenantId;
+      const tenantSettings = memoryStore.tenantSettings?.[tenantId] || null;
+      const defaultLimit = tenantSettings?.credit_limit_default ?? 50000;
+
+      if (isFirebaseConfigured()) {
+        const res = await deduplicateAndSyncCfsMarginLedgerInFirestore({
+          tenantId,
+          users: memoryStore.users,
+          distributors: memoryStore.distributors,
+          companies: memoryStore.companies,
+          orders: memoryStore.orders,
+          invoices: memoryStore.invoices,
+          payments: memoryStore.payments,
+          salesRepRemittanceLedger: memoryStore.salesRepRemittanceLedger,
+          tenantSettings,
+          defaultCreditLimit: defaultLimit,
+        });
+        if (!res.success) {
+          return {
+            success: false,
+            deletedCount: 0,
+            upsertedCount: 0,
+            updatedUsersCount: 0,
+            error: res.error || 'Failed to deduplicate and sync CFS margin ledger in Firestore.',
+          };
+        }
+        if (res.deduplicatedEntries) {
+          const otherTenantEntries = (memoryStore.cfsMarginLedger || []).filter(
+            (e) => e.tenant_id && e.tenant_id !== tenantId
+          );
+          memoryStore.cfsMarginLedger = deduplicateCfsMarginLedger([
+            ...res.deduplicatedEntries,
+            ...otherTenantEntries,
+          ]);
+        }
+        if (res.updatedUsers) {
+          memoryStore.users = res.updatedUsers;
+        }
+        persist();
+        return {
+          success: true,
+          deletedCount: res.deletedDocIds.length,
+          upsertedCount: res.upsertedCount,
+          updatedUsersCount: res.updatedUsersCount,
+        };
+      }
+
+      const reconciled = reconcileAndDeduplicateCfsMarginLedger({
+        entries: (memoryStore.cfsMarginLedger || []).filter((e) => e.tenant_id === tenantId),
+        invoices: (memoryStore.invoices || []).filter((i) => i.tenant_id === tenantId),
+        orders: (memoryStore.orders || []).filter((o) => o.tenant_id === tenantId),
+        users: (memoryStore.users || []).filter((u) => u.tenant_id === tenantId),
+        distributors: (memoryStore.distributors || []).filter((d) => d.tenant_id === tenantId),
+        companies: (memoryStore.companies || []).filter((c) => c.tenant_id === tenantId),
+      });
+      const otherTenantEntries = (memoryStore.cfsMarginLedger || []).filter(
+        (e) => e.tenant_id && e.tenant_id !== tenantId
+      );
+      memoryStore.cfsMarginLedger = deduplicateCfsMarginLedger([
+        ...reconciled.deduplicatedEntries,
+        ...otherTenantEntries,
+      ]);
+
+      const cfsIds = (memoryStore.users || [])
+        .filter((u) => u.tenant_id === tenantId && u.role === 'COMMISSION_AGENT')
+        .map((u) => u.id);
+      publishAccountSummaryForUserIds(cfsIds, tenantId);
+      persist();
+      return {
+        success: true,
+        deletedCount: reconciled.docIdsToDelete.length,
+        upsertedCount: reconciled.docsToUpsert.length,
+        updatedUsersCount: cfsIds.length,
+      };
     },
 
     // Reset store to clean state and re-sync from server DB

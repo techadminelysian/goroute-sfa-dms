@@ -37,6 +37,7 @@ import {
 import {
   buildPartyCreditRecords,
   calculatePartyCreditBreakdown,
+  computeUserAccountSummary,
   computeUserLiveCreditProfile,
   resolveOrderCreditExposure,
 } from './creditLedger';
@@ -46,7 +47,16 @@ import {
   resolveMasterInclusivePtr,
   resolveOrderPrePoEditable,
 } from './caRoutingLogic';
-import { normalizeFirestoreOrder, normalizeFirestoreUser } from '../firebase/firestoreService';
+import {
+  applyDispatchPointCrateDelta,
+  buildCrateMovementResult,
+  buildOrderCrateLedgerEntries,
+  buildUnifiedCrateCustodyRows,
+  resolveCrateParty,
+  resolveOrderCrateHolder,
+  upsertReturnableAssetLedgerEntries,
+} from './crateCustody';
+import { getCanonicalFirestoreDocId, normalizeFirestoreOrder, normalizeFirestoreUser } from '../firebase/firestoreService';
 import {
   buildDispatchBatchHistorySummaries,
   computeNextDayDispatchAssignment,
@@ -1947,6 +1957,310 @@ export function runDispatchRoutingTestSuite() {
       transferAlerts[0].varianceQty === -2 &&
       transferAlerts[0].proofImageUrl === 'https://example.com/trf-proof.jpg',
     `grn=${grnAlerts.length}, excess=${excessAlerts.length}, transfer=${transferAlerts.length}`
+  );
+
+  // Scenario P: CFS / Distributor / Retailer Crate Custody Resolution, Deterministic IDs & Unified Matrix
+  const crateCfsUser: User = {
+    id: 'usr_cfs_crate_1',
+    user_code: 'CFS-014',
+    tenant_id: 't1',
+    name: 'Amit Singh CFS',
+    role: 'COMMISSION_AGENT',
+    platform: 'MOBILE',
+    company_scope: ['comp_1'],
+    dispatch_point_id: 'dp_1',
+    is_active: true,
+    crate_custody_balance: 5,
+    credit_limit: 50000,
+  };
+  const crateDistInst: DistributorInstitution = {
+    id: 'dist_crate_1',
+    tenant_id: 't1',
+    name: 'Shree Ganesh Distributors',
+    code: 'DIST-101',
+    channel: 'DISTRIBUTOR',
+    address: 'Depot Road',
+    contact_person: 'Mohan',
+    phone: '9876543211',
+    phase_status: 'ACTIVE',
+    credit_limit: 100000,
+    current_outstanding: 0,
+    crate_custody_balance: 8,
+  };
+  const crateDistUser: User = {
+    id: 'usr_dist_crate_1',
+    user_code: 'DIST-101',
+    tenant_id: 't1',
+    name: 'Shree Ganesh Distributors',
+    role: 'DISTRIBUTOR',
+    platform: 'MOBILE',
+    company_scope: ['comp_1'],
+    dispatch_point_id: 'dp_1',
+    is_active: true,
+    distributor_id: 'dist_crate_1',
+    crate_custody_balance: 8,
+    credit_limit: 100000,
+  };
+  const crateStandaloneDist: DistributorInstitution = {
+    id: 'dist_crate_standalone',
+    tenant_id: 't1',
+    name: 'Apex Institutional Mart',
+    code: 'DIST-102',
+    channel: 'INSTITUTIONAL',
+    address: 'NH-58',
+    contact_person: 'Suresh',
+    phone: '9876543212',
+    phase_status: 'ACTIVE',
+    credit_limit: 50000,
+    current_outstanding: 0,
+    crate_custody_balance: 3,
+  };
+  const crateRetailer: Retailer = {
+    id: 'ret_crate_1',
+    tenant_id: 't1',
+    name: 'Gupta Kirana Store',
+    code: 'RET-101',
+    channel: 'GT',
+    beat_name: 'Sadar',
+    address: 'Main Market',
+    contact_person: 'Gupta',
+    phone: '9876543210',
+    phase_status: 'ACTIVE',
+    credit_limit: 30000,
+    current_outstanding: 0,
+    crate_custody_balance: 4,
+  };
+
+  const cfsOrderNoRetailer: Order = {
+    id: 'ord_cfs_crate_1',
+    tenant_id: 't1',
+    order_number: '#CFS-141226-0099',
+    channel: 'GT',
+    company_id: 'comp_1',
+    dispatch_point_id: 'dp_1',
+    retailer_id: '',
+    retailer_name_raw: 'Amit Singh CFS',
+    commission_agent_id: 'usr_cfs_crate_1',
+    created_by_user_id: 'usr_cfs_crate_1',
+    order_source_role: 'COMMISSION_AGENT',
+    beat_name: 'CFS Direct',
+    order_date: '2026-12-18',
+    delivery_date: '2026-12-19',
+    status: 'DELIVERED',
+    total_amount: 10000,
+    tax_amount: 476.19,
+    has_below_cost_lines: false,
+    lines: [],
+  };
+  const distOrderNoRetailer: Order = {
+    id: 'ord_dist_crate_1',
+    tenant_id: 't1',
+    order_number: '#DIST-141226-0022',
+    channel: 'DISTRIBUTOR',
+    company_id: 'comp_1',
+    dispatch_point_id: 'dp_1',
+    retailer_id: '',
+    retailer_name_raw: 'Shree Ganesh Distributors',
+    distributor_id: 'dist_crate_1',
+    created_by_user_id: 'usr_dist_crate_1',
+    order_source_role: 'DISTRIBUTOR',
+    beat_name: 'Direct',
+    order_date: '2026-12-18',
+    delivery_date: '2026-12-19',
+    status: 'DELIVERED',
+    total_amount: 20000,
+    tax_amount: 952.38,
+    has_below_cost_lines: false,
+    lines: [],
+  };
+
+  const resolvedCfsHolder = resolveOrderCrateHolder(cfsOrderNoRetailer, {
+    retailers: [crateRetailer],
+    users: [crateCfsUser, crateDistUser],
+    distributors: [crateDistInst, crateStandaloneDist],
+  });
+  const resolvedDistHolder = resolveOrderCrateHolder(distOrderNoRetailer, {
+    retailers: [crateRetailer],
+    users: [crateCfsUser, crateDistUser],
+    distributors: [crateDistInst, crateStandaloneDist],
+  });
+
+  const cfsCrateRes = buildOrderCrateLedgerEntries({
+    order: cfsOrderNoRetailer,
+    holderType: 'COMMISSION_AGENT',
+    holderId: crateCfsUser.id,
+    holderName: crateCfsUser.name,
+    currentBalance: crateCfsUser.crate_custody_balance || 0,
+    cratesIssued: 10,
+    cratesReturned: 3,
+    dispatchPointId: 'dp_1',
+    actorUserId: 'usr_disp_1',
+    actorName: 'Dispatcher',
+    nowIso: '2026-12-18T10:00:00.000Z',
+  });
+  const dedupedCrateLedger = upsertReturnableAssetLedgerEntries(
+    cfsCrateRes.entries,
+    cfsCrateRes.entries
+  );
+  const cfsSummaryWithCrates = computeUserAccountSummary(
+    { ...crateCfsUser, crate_custody_balance: cfsCrateRes.newBalance },
+    {
+      orders: [cfsOrderNoRetailer],
+      invoices: [],
+      payments: [],
+      distributors: [crateDistInst, crateStandaloneDist],
+      cfsMarginLedger: [],
+      allUsers: [crateCfsUser],
+    }
+  );
+  const unifiedMatrixRows = buildUnifiedCrateCustodyRows({
+    retailers: [crateRetailer],
+    users: [crateCfsUser, crateDistUser],
+    distributors: [crateDistInst, crateStandaloneDist],
+  });
+
+  assert(
+    'P1: CFS & Distributor Orders Without retailer_id Resolve Canonical Holders, Deterministic Ledger IDs, Deduplication & Account Summary Crate Balance',
+    resolvedCfsHolder?.kind === 'USER' &&
+      resolvedCfsHolder.holderType === 'COMMISSION_AGENT' &&
+      resolvedCfsHolder.user.id === crateCfsUser.id &&
+      resolvedDistHolder?.kind === 'USER' &&
+      resolvedDistHolder.holderType === 'DISTRIBUTOR' &&
+      resolvedDistHolder.linkedDistributor?.id === crateDistInst.id &&
+      cfsCrateRes.newBalance === 12 &&
+      cfsCrateRes.entries[0]?.id === 'ral_iss_ord_cfs_crate_1' &&
+      cfsCrateRes.entries[1]?.id === 'ral_ret_ord_cfs_crate_1' &&
+      dedupedCrateLedger.length === 2 &&
+      getCanonicalFirestoreDocId('returnable_asset_ledger', 'ral_hub_test_1', {}) === 'ral_hub_test_1' &&
+      cfsSummaryWithCrates.crate_custody_balance === 12 &&
+      unifiedMatrixRows.length === 4 &&
+      unifiedMatrixRows.some((r) => r.partyType === 'COMMISSION_AGENT' && r.partyId === crateCfsUser.id) &&
+      unifiedMatrixRows.filter((r) => r.partyType === 'DISTRIBUTOR').length === 2,
+    `cfsKind=${resolvedCfsHolder?.kind}, distKind=${resolvedDistHolder?.kind}, newBal=${cfsCrateRes.newBalance}, matrixLen=${unifiedMatrixRows.length}`
+  );
+
+  // ============================================================================
+  // TEST P2: Per-DP Crate Pool Normalization, Cross-Depot Returns & Audit Close
+  // ============================================================================
+  const dpUnconfigured = normalizeDispatchPoint(
+    { id: 'dp_unconf', name: 'New Depot', code: 'NEW-01' },
+    'dp_unconf'
+  );
+  const dpA = normalizeDispatchPoint(
+    { id: 'dp_a', name: 'Office Hub', code: 'OFC-01', total_crates: 120, available_crates: 100 },
+    'dp_a'
+  );
+  const dpB = normalizeDispatchPoint(
+    { id: 'dp_b', name: 'Kanpur Spoke', code: 'KNP-02', total_crates: 80, available_crates: 60 },
+    'dp_b'
+  );
+  const partyCfs = resolveCrateParty({
+    partyType: 'COMMISSION_AGENT',
+    partyId: crateCfsUser.id,
+    retailers: [crateRetailer],
+    users: [crateCfsUser, crateDistUser],
+    distributors: [crateDistInst, crateStandaloneDist],
+  });
+  const partyDist = resolveCrateParty({
+    partyType: 'DISTRIBUTOR',
+    partyId: crateStandaloneDist.id,
+    retailers: [crateRetailer],
+    users: [crateCfsUser, crateDistUser],
+    distributors: [crateDistInst, crateStandaloneDist],
+  });
+  const partyRet = resolveCrateParty({
+    partyType: 'RETAILER',
+    partyId: crateRetailer.id,
+    retailers: [crateRetailer],
+    users: [crateCfsUser, crateDistUser],
+    distributors: [crateDistInst, crateStandaloneDist],
+  });
+
+  // Step 1: Issue 15 crates from DP A to CFS (initial bal 5 -> 20; DP A 100 -> 85)
+  const crossIssue = buildCrateMovementResult({
+    tenantId: 't1',
+    holderType: 'COMMISSION_AGENT',
+    holderId: crateCfsUser.id,
+    holderName: crateCfsUser.name,
+    currentBalance: crateCfsUser.crate_custody_balance || 0,
+    movementType: 'ISSUED',
+    quantity: 15,
+    dispatchPointId: dpA.id,
+    dispatchPointCode: dpA.code,
+    movementKey: 'cross_dp_issue_1',
+    actorUserId: 'usr_billing_1',
+    actorName: 'Billing Executive',
+    nowIso: '2026-12-18T11:00:00.000Z',
+    referenceDoc: 'SHEET-101',
+  });
+  const dpAAfterIssue = applyDispatchPointCrateDelta(dpA, crossIssue.dispatchPointAvailableDelta).updatedDispatchPoint;
+
+  // Step 2: Return 8 empties at DP B (party 20 -> 12; DP B 60 -> 68)
+  const crossReturn = buildCrateMovementResult({
+    tenantId: 't1',
+    holderType: 'COMMISSION_AGENT',
+    holderId: crateCfsUser.id,
+    holderName: crateCfsUser.name,
+    currentBalance: crossIssue.newPartyBalance,
+    movementType: 'RETURNED',
+    quantity: 8,
+    dispatchPointId: dpB.id,
+    dispatchPointCode: dpB.code,
+    movementKey: 'cross_dp_return_1',
+    actorUserId: 'usr_disp_2',
+    actorName: 'Dispatcher KNP',
+    nowIso: '2026-12-18T14:00:00.000Z',
+    referenceDoc: 'SHEET-102',
+  });
+  const dpBAfterReturn = applyDispatchPointCrateDelta(dpB, crossReturn.dispatchPointAvailableDelta).updatedDispatchPoint;
+
+  // Step 3: AUDIT_ADJUSTMENT settle balance from 12 -> 0 with 2 physical empties gated into DP B (DP B 68 -> 70)
+  const auditClose = buildCrateMovementResult({
+    tenantId: 't1',
+    holderType: 'COMMISSION_AGENT',
+    holderId: crateCfsUser.id,
+    holderName: crateCfsUser.name,
+    currentBalance: crossReturn.newPartyBalance,
+    movementType: 'AUDIT_ADJUSTMENT',
+    adjustedBalance: 0,
+    returnToDepotCrates: 2,
+    dispatchPointId: dpB.id,
+    dispatchPointCode: dpB.code,
+    movementKey: 'cross_dp_audit_1',
+    actorUserId: 'usr_billing_1',
+    actorName: 'Billing Executive',
+    nowIso: '2026-12-18T16:00:00.000Z',
+    referenceDoc: 'AUDIT-2026-99',
+    notes: 'Account closure physical verification',
+  });
+  const dpBAfterAudit = applyDispatchPointCrateDelta(
+    dpBAfterReturn,
+    auditClose.dispatchPointAvailableDelta
+  ).updatedDispatchPoint;
+
+  assert(
+    'P2: Per-DP Crate Pool Normalization, Cross-Depot Returns (DP A -> DP B) & AUDIT_ADJUSTMENT Settlement to 0',
+    dpUnconfigured.total_crates === 0 &&
+      dpUnconfigured.available_crates === 0 &&
+      dpA.total_crates === 120 &&
+      dpA.available_crates === 100 &&
+      partyCfs?.kind === 'USER' &&
+      partyDist?.kind === 'DISTRIBUTOR_INSTITUTION' &&
+      partyRet?.kind === 'RETAILER' &&
+      crossIssue.newPartyBalance === 20 &&
+      dpAAfterIssue.available_crates === 85 &&
+      crossIssue.ledgerEntry.id === 'ral_iss_cross_dp_issue_1' &&
+      crossReturn.newPartyBalance === 12 &&
+      dpBAfterReturn.available_crates === 68 &&
+      crossReturn.ledgerEntry.id === 'ral_ret_cross_dp_return_1' &&
+      crossReturn.ledgerEntry.dispatch_point_id === 'dp_b' &&
+      auditClose.newPartyBalance === 0 &&
+      dpBAfterAudit.available_crates === 70 &&
+      auditClose.ledgerEntry.movement_type === 'AUDIT_ADJUSTMENT' &&
+      auditClose.ledgerEntry.id === 'ral_adj_cross_dp_audit_1' &&
+      getCanonicalFirestoreDocId('returnable_asset_ledger', auditClose.ledgerEntry.id, auditClose.ledgerEntry) ===
+        'ral_adj_cross_dp_audit_1',
+    `dpA=${dpAAfterIssue.available_crates}, dpB=${dpBAfterAudit.available_crates}, auditBal=${auditClose.newPartyBalance}`
   );
 
   const passedCount = results.filter((r) => r.passed).length;

@@ -56,6 +56,8 @@ export interface DispatchPoint {
   phone: string;
   dispatcher_user_id?: string;
   is_central_warehouse?: boolean;
+  total_crates?: number;
+  available_crates?: number;
 }
 
 export type SKUType = 'SELLABLE' | 'RETURNABLE_ASSET';
@@ -299,6 +301,9 @@ export interface DistributorInstitution {
   fund_shortage?: number;
   onboarded_by_role?: string | null;
   onboarded_by_user_id?: string | null;
+  crate_custody_balance?: number; // Running balance of standard crates held
+  last_crate_return_date?: string | null;
+  last_crate_issue_date?: string | null;
   created_at?: string;
   updated_at?: string;
   notes?: string | null;
@@ -416,6 +421,7 @@ export interface PrinciplePurchaseOrder {
   transporter_lr_no?: string | null;
   vehicle_no?: string | null;
   depot_id?: string;
+  challan_photo_url?: string | null;
 }
 
 export type NotificationType =
@@ -445,7 +451,8 @@ export type NotificationType =
   | 'MARGIN_PAYOUT_REQUESTED'
   | 'MARGIN_PAYOUT_APPROVED'
   | 'MARGIN_PAYOUT_REJECTED'
-  | 'MARGIN_PAYOUT_PAID';
+  | 'MARGIN_PAYOUT_PAID'
+  | 'PARTIAL_DELIVERY_LOGGED';
 
 export interface WorkflowNotification {
   id: string;
@@ -504,6 +511,10 @@ export interface OrderLine {
   verified_quantity?: number; // Quantity verified / amended by Billing Executive (pre-PO only)
   issued_qty?: number | null; // Actual physical quantity issued by Dispatcher (locks post-delivery billing)
   issued_quantity?: number | null; // Android mirror alias for issued_qty
+  expected_qty?: number | null; // Immutable expected snapshot at delivery entry
+  delivered_qty?: number | null; // Actual delivered qty recorded at offline/field delivery
+  undelivered_qty?: number | null; // expected_qty - delivered_qty (remains in spoke depot stock)
+  short_delivery_reason?: string | null;
   is_amended?: boolean; // Flag set if verified_quantity != quantity
   unit_price: number;
   landing_price: number;
@@ -544,8 +555,13 @@ export interface Order {
   created_by_user_id: string;
   commission_agent_id?: string | null;
   commission_agent_name?: string;
+  cfs_user_id?: string | null;
+  distributor_id?: string | null;
+  party_id?: string | null;
   order_date: string;
   delivery_date: string;
+  created_at?: string;
+  updated_at?: string;
   status: OrderStatus;
   total_amount: number;
   original_total_amount?: number; // Pre-amendment total amount
@@ -593,7 +609,14 @@ export interface Order {
   delivered_at?: string | null;
   delivered_by?: string | null;
   delivery_proof_ref?: string | null;
+  delivery_proof_photo_url?: string | null;
   delivery_notes?: string | null;
+  delivery_modified?: boolean;
+  delivery_modified_by?: string | null;
+  delivery_modified_by_role?: string | null;
+  delivery_modified_at?: string | null;
+  short_delivery_reason?: string | null;
+  undelivered_total_qty?: number | null;
   invoiced_at?: string | null;
   confirmed_at?: string | null;
   dispatch_date?: string | null;
@@ -1029,6 +1052,9 @@ export interface User {
   billing_executive_id?: string | null; // Fixed mapping: CFS/Commission Agent, Sales Executive, or Distributor -> Billing Executive (Many-to-One)
   platform: 'WEB' | 'MOBILE' | 'BOTH';
   is_active?: boolean;
+  can_manage_tenant_settings?: boolean;
+  can_access_onboarding?: boolean;
+  is_platform_admin?: boolean;
   credit_limit?: number;
   current_outstanding?: number;
   utilized_credit?: number;
@@ -1046,8 +1072,33 @@ export interface User {
   crate_custody_balance?: number; // Running balance of standard crates held in transit/van
   last_crate_return_date?: string | null;
   last_crate_issue_date?: string | null;
+  account_summary?: AccountSummary; // Centralized real-time mirror summary for Android/Web
   last_login_at?: string;
   firestore_doc_id?: string;
+}
+
+export interface AccountSummaryMargin {
+  total_earned: number;
+  locked_margin: number;
+  eligible_margin: number;
+  pending_approval_margin: number;
+  approved_margin: number;
+  paid_margin: number;
+  margin_rate_percent: number;
+  payout_cycle: CfsPayoutCycle;
+}
+
+export interface AccountSummary {
+  verified_order_value: number;
+  gross_order_payable: number;
+  total_liability: number;
+  available_credit: number;
+  credit_limit: number;
+  remittance_collected: number;
+  pending_remittance: number;
+  crate_custody_balance?: number;
+  margin_summary: AccountSummaryMargin;
+  updated_at: string;
 }
 
 export type SalesRepRemittanceEntryType =
@@ -1125,7 +1176,7 @@ export type CfsMarginLedgerStatus =
 export type MarginPayoutMode = 'NEFT_RTGS' | 'UPI' | 'CHEQUE' | 'CASH';
 
 export interface CfsMarginLedgerEntry {
-  id: string; // Deterministic: cml_inv_<invoice_id> or cml_payout_<request_id>
+  id: string; // Deterministic: cml_<invoice_id> or cml_payout_<request_id>
   tenant_id: string;
   cfs_user_id: string;
   cfs_user_code?: string | null;
@@ -1141,13 +1192,16 @@ export interface CfsMarginLedgerEntry {
   retailer_name?: string | null;
   gross_order_amount: number;
   margin_rate_percent: number;
+  earned_margin?: number; // Canonical snake_case alias for accrued margin (= credit_amount)
   credit_amount: number; // Accrued margin (+)
   debit_amount: number;  // Payout released (-)
   status: CfsMarginLedgerStatus;
   payout_request_id?: string | null;
   payout_mode?: MarginPayoutMode | null;
   utr_number?: string | null;
+  utr_reference?: string | null; // Canonical snake_case alias for utr_number
   payout_date?: string | null;
+  paid_at?: string | null; // Canonical snake_case ISO/date timestamp when PAID
   notes?: string;
   unlocked_at?: string | null;
   created_by_user_id?: string | null;
@@ -1163,7 +1217,7 @@ export type MarginPayoutRequestStatus =
   | 'PAID';
 
 export interface MarginPayoutRequest {
-  id: string;
+  id: string; // Deterministic: mpr_<id>
   tenant_id: string;
   request_number: string;
   cfs_user_id: string;
@@ -1175,6 +1229,7 @@ export interface MarginPayoutRequest {
   invoice_ids: string[];
   total_gross_amount: number;
   total_margin_amount: number;
+  total_payout_amount?: number; // Canonical snake_case alias for total_margin_amount
   status: MarginPayoutRequestStatus;
   requested_by_user_id: string;
   requested_by_name: string;
@@ -1189,7 +1244,9 @@ export interface MarginPayoutRequest {
   disbursed_by_name?: string | null;
   payout_mode?: MarginPayoutMode | null;
   utr_number?: string | null;
+  utr_reference?: string | null; // Canonical snake_case alias for utr_number
   payout_date?: string | null;
+  paid_at?: string | null; // Canonical snake_case ISO/date timestamp when PAID
   notes?: string | null;
   created_at?: string;
   updated_at?: string;
@@ -1202,6 +1259,7 @@ export interface CfsMarginSummary {
   margin_rate_percent: number;
   company_margin_rates?: Record<string, number>;
   payout_cycle: CfsPayoutCycle;
+  total_earned?: number;
   locked_margin: number;
   eligible_margin: number;
   pending_approval_margin: number;
@@ -1258,15 +1316,15 @@ export interface AdminResetUserPasswordResponse {
  * Tracks physical custody independently of sales revenue & GST
  */
 export type AssetMovementType = 'ISSUED' | 'RETURNED' | 'AUDIT_ADJUSTMENT';
-export type AssetHolderType = 'COMMISSION_AGENT' | 'AGENT' | 'RETAILER' | 'DISPATCH_POINT';
+export type AssetHolderType = 'COMMISSION_AGENT' | 'AGENT' | 'RETAILER' | 'DISTRIBUTOR' | 'DISPATCH_POINT';
 
 export interface ReturnableAssetLedgerEntry {
   id: string; // ledger_entry_id (PK)
   tenant_id: string;
   asset_sku_id: string; // FK -> SKU
   asset_name: string; // Default: 'Standard Crate'
-  holder_type: AssetHolderType; // 'COMMISSION_AGENT' | 'RETAILER' | 'DISPATCH_POINT'
-  holder_id: string; // FK -> User.id or Retailer.id or DispatchPoint.id
+  holder_type: AssetHolderType; // 'COMMISSION_AGENT' | 'RETAILER' | 'DISTRIBUTOR' | 'DISPATCH_POINT'
+  holder_id: string; // FK -> User.id, DistributorInstitution.id, Retailer.id, or DispatchPoint.id
   holder_name: string;
   movement_type: AssetMovementType; // 'ISSUED' (debit custody) | 'RETURNED' (credit custody)
   quantity: number;

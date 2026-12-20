@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAppStore } from '../../data/store';
 import { Order, OrderInvoicingType } from '../../types';
+import { PageHeader } from '../common/PageHeader';
 import {
   isOrderAssignedToBE,
   isOrderUnassignedToAnyBE,
@@ -27,9 +28,12 @@ import {
   detectInwardGrnVariances,
   detectExcessDispatchAllocations,
   detectClosingTransferDiscrepancies,
+  getDepotAvailableStockMap,
 } from '../../utils/stockAvailability';
+import { formatBestISTDateTime, sortNewestFirst } from '../../utils/dateFormat';
 import { KPICard } from '../common/KPICard';
 import { CompanyLogo } from '../common/CompanyLogo';
+import { AdminOwnerAnalytics, isPartyOverLimit, isSellableSku } from './AdminOwnerAnalytics';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { resolveDisplayUserCode } from '../../utils/userCode';
 import { BEDistributorOnboardingModal } from '../common/BEDistributorOnboardingModal';
@@ -67,7 +71,8 @@ import {
   Coins,
   FileSpreadsheet,
   Target,
-  Wallet
+  Wallet,
+  Users
 } from 'lucide-react';
 
 interface HomeViewProps {
@@ -98,6 +103,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
     marginPayoutRequests = [],
     cfsMarginLedger = [],
     salesRepRemittanceLedger = [],
+    returnableAssetLedger = [],
     users = [],
     currentUser,
     updateOrderStatus,
@@ -114,11 +120,11 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
   const [isBEPunchOpen, setIsBEPunchOpen] = useState(false);
   const [selectedBEClientId, setSelectedBEClientId] = useState<string | undefined>(undefined);
   const [homeBanner, setHomeBanner] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
-  const [triageTab, setTriageTab] = useState<'GRN' | 'EXCESS' | 'TRANSFER' | 'TYPO'>('GRN');
+  const [triageTab, setTriageTab] = useState<'GRN' | 'EXCESS' | 'PARTIAL' | 'TRANSFER' | 'TYPO'>('GRN');
   const [previewProofUrl, setPreviewProofUrl] = useState<string | null>(null);
 
-  // Strict access gate: Tenant Setup is restricted to Yash Sharma
-  const isYashSharma = isOnboardingAuthorized(currentUser);
+  // Strict access gate: Tenant Setup is restricted to authorized platform administrators
+  const isOnboardingAdmin = isOnboardingAuthorized(currentUser);
 
   // Sync invoicing classification default whenever an order is opened for review
   useEffect(() => {
@@ -145,16 +151,19 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
   const safeStockLedger = stockLedger || [];
   const safeDispatchPoints = dispatchPoints || [];
 
-  // Common calculations
-  const totalSalesValue = safeOrders.reduce((sum, o) => sum + (o.total_amount || 0), 0);
-  const pendingOrders = safeOrders.filter(
+  // Common calculations (strictly exclude CANCELLED orders; compute cash collected from VERIFIED B2B payments)
+  const activeNonCancelledOrders = useMemo(
+    () => safeOrders.filter((o) => o.status !== 'CANCELLED'),
+    [safeOrders]
+  );
+  const totalSalesValue = activeNonCancelledOrders.reduce((sum, o) => sum + (o.total_amount || 0), 0);
+  const pendingOrders = activeNonCancelledOrders.filter(
     (o) =>
       o.status === 'PENDING_VERIFICATION' ||
       o.status === 'PUNCHED' ||
-      o.status === 'FLAGGED' ||
-      o.status === 'APPROVED'
+      o.status === 'FLAGGED'
   );
-  const flaggedOrders = safeOrders.filter((o) => o.has_below_cost_lines);
+  const flaggedOrders = activeNonCancelledOrders.filter((o) => o.has_below_cost_lines);
 
   const creditThreshold = activeTenantSettings?.credit_limit_default ?? 50000;
   const partyCreditRecords = useMemo(
@@ -171,15 +180,77 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
     [safeRetailers, distributors, users, safeOrders, safeInvoices, payments, creditThreshold]
   );
 
+  const verifiedB2BPayments = useMemo(
+    () =>
+      (payments || []).filter(
+        (p) => p.status === 'VERIFIED' && p.payment_purpose !== 'SALES_REP_REMITTANCE'
+      ),
+    [payments]
+  );
   const totalInvoicedValue = safeInvoices.reduce((sum, i) => sum + (i.total_amount || 0), 0);
-  const totalCollectedValue = safeInvoices.reduce((sum, i) => sum + (i.paid_amount || 0), 0);
-  const totalOutstandingValue = partyCreditRecords.reduce((sum, p) => sum + (p.total_liability || 0), 0);
+  const totalCollectedValue =
+    Math.round(
+      verifiedB2BPayments.reduce(
+        (sum, p) => sum + Math.max(0, Number(p.verified_amount ?? p.amount) || 0),
+        0
+      ) * 100
+    ) / 100;
+  const collectionEfficiencyPct =
+    totalSalesValue > 0 ? (totalCollectedValue / totalSalesValue) * 100 : 0;
+  const totalOutstandingValue =
+    Math.round(
+      partyCreditRecords.reduce((sum, p) => sum + (p.total_liability || 0), 0) * 100
+    ) / 100;
 
-  const totalClaimsVal = safeClaims.reduce((s, c) => s + (c.claim_amount || 0), 0);
-  const leakageFlaggedCount = safeClaims.filter((c) => c.is_leakage_flagged).length;
+  const openClaims = safeClaims.filter((c) => c.status !== 'SETTLED' && c.status !== 'REJECTED');
+  const openClaimsVal = Math.round(openClaims.reduce((s, c) => s + (c.claim_amount || 0), 0) * 100) / 100;
+  const openLeakageFlaggedCount = openClaims.filter((c) => c.is_leakage_flagged).length;
 
-  const overLimitRetailers = partyCreditRecords.filter(
-    (p) => p.fund_shortage > 0 || p.total_liability > p.credit_limit || p.total_liability > creditThreshold
+  const overLimitParties = partyCreditRecords.filter(isPartyOverLimit);
+
+  const sellableSkus = useMemo(() => safeSkus.filter(isSellableSku), [safeSkus]);
+  const { totalPhysicalUnits, closingStockValue } = useMemo(() => {
+    const sellableById = new Map(sellableSkus.map((s) => [s.id, s]));
+    const dpIds = new Set<string>(safeDispatchPoints.map((d) => d.id));
+    for (const st of safeStockLedger) {
+      if (st.dispatch_point_id) dpIds.add(st.dispatch_point_id);
+    }
+    let units = 0;
+    let value = 0;
+    for (const dpId of dpIds) {
+      const stockMap = getDepotAvailableStockMap(dpId, safeStockLedger, activeNonCancelledOrders);
+      for (const [skuId, info] of Object.entries(stockMap)) {
+        const sku = sellableById.get(skuId);
+        if (!sku || info.physicalOnHand <= 0) continue;
+        units += info.physicalOnHand;
+        value += info.physicalOnHand * (Number(sku.landing_price) || 0);
+      }
+    }
+    return {
+      totalPhysicalUnits: Math.round(units),
+      closingStockValue: Math.round(value * 100) / 100,
+    };
+  }, [sellableSkus, safeDispatchPoints, safeStockLedger, activeNonCancelledOrders]);
+
+  const cfsEligibleMarginTotal = useMemo(
+    () =>
+      (cfsMarginLedger || [])
+        .filter((e) => e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.status === 'ELIGIBLE_FOR_PAYOUT')
+        .reduce((s, e) => s + (Number(e.credit_amount) || 0), 0),
+    [cfsMarginLedger]
+  );
+  const cfsApprovedReadyTotal = useMemo(
+    () =>
+      (marginPayoutRequests || [])
+        .filter((r) => r.status === 'APPROVED_FOR_PAYOUT')
+        .reduce((s, r) => s + (Number(r.total_margin_amount) || 0), 0),
+    [marginPayoutRequests]
+  );
+  const cfsMarginPayableTotal = Math.round((cfsEligibleMarginTotal + cfsApprovedReadyTotal) * 100) / 100;
+
+  const recentOrdersSorted = useMemo(
+    () => sortNewestFirst(safeOrders).slice(0, 6),
+    [safeOrders]
   );
 
   const salesRepSummaries = useMemo(
@@ -264,9 +335,28 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
     [stockTransfers, safeStockLedger, safeDispatchPoints]
   );
 
+  const partialDeliveryOrders = useMemo(
+    () =>
+      safeOrders
+        .filter(
+          (o) =>
+            o.status !== 'CANCELLED' &&
+            (o.delivery_modified ||
+              (o.undelivered_total_qty || 0) > 0 ||
+              (o.lines || []).some((l) => (l.undelivered_qty || 0) > 0))
+        )
+        .sort((a, b) =>
+          String(b.delivery_modified_at || b.delivered_at || '').localeCompare(
+            String(a.delivery_modified_at || a.delivered_at || '')
+          )
+        ),
+    [safeOrders]
+  );
+
   const totalOperationalVariancesCount =
     inwardGrnVariances.length +
     excessDispatchAlerts.length +
+    partialDeliveryOrders.length +
     closingTransferVariances.length +
     pendingStockCorrections.length;
 
@@ -304,72 +394,72 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
   if (activeRole === 'ADMIN' || activeRole === 'SUB_ADMIN') {
     return (
       <div className="space-y-6">
-        {/* Header Banner */}
-        <div className={`flex flex-wrap items-center justify-between gap-4 ${THEME_CLASSES.card} p-4`}>
-          <div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
-              <Home size={16} /> Home — Cross-Module Enterprise Overview
-            </div>
-            <h1 className={THEME_CLASSES.heading1}>
-              {activeTenant?.name || 'MS Enterprises'} Multi-Module Operations
-            </h1>
-            <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-              Live snapshot across Orders, Inventory, Billing, Credit, and Principal Claims.
-            </p>
-          </div>
+        <PageHeader
+          icon={Home}
+          title="Operational Overview"
+          subtitle="Live sales, stock valuation, collections, credit health, and dispatch readiness across your business."
+        />
 
-          {isYashSharma && (
-            <div className="flex items-center gap-2">
-              <button
-                onClick={onOpenOnboarding}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                <Plus size={14} /> Tenant Setup
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Overview KPIs from all 5 modules */}
+        {/* Business Owner Live KPI Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
           <KPICard
-            title="Orders & Sales"
-            value={`₹${(totalSalesValue || 0).toLocaleString('en-IN')}`}
-            delta={{ value: `${orders.length} orders`, isPositive: true, label: 'gross booked' }}
+            title="Net Billed Sales"
+            value={`₹${Math.round(totalSalesValue || 0).toLocaleString('en-IN')}`}
+            delta={{
+              value: `${activeNonCancelledOrders.length} active orders`,
+              isPositive: true,
+              label: 'excl. cancelled',
+            }}
             icon={ShoppingCart}
-            subtext="Across all channels"
+            subtext="All channels"
             accentColor="#3b82f6"
           />
           <KPICard
-            title="Inventory SKUs"
-            value={skus.length}
-            delta={{ value: 'Hard Gate', isPositive: true, label: 'stock ledger active' }}
+            title="Closing Stock Value"
+            value={`₹${Math.round(closingStockValue || 0).toLocaleString('en-IN')}`}
+            delta={{
+              value: `${totalPhysicalUnits.toLocaleString('en-IN')} units`,
+              isPositive: true,
+              label: `· ${sellableSkus.length} SKUs`,
+            }}
             icon={Boxes}
-            subtext="Tracked products"
+            subtext="At landing price"
             accentColor="#10b981"
           />
           <KPICard
-            title="Billing Collections"
-            value={`₹${(totalCollectedValue || 0).toLocaleString('en-IN')}`}
-            delta={{ value: 'Auto-match', isPositive: true, label: 'receipts matched' }}
+            title="Cash & Bank Collected"
+            value={`₹${Math.round(totalCollectedValue || 0).toLocaleString('en-IN')}`}
+            delta={{
+              value: `${collectionEfficiencyPct.toFixed(1)}% collected`,
+              isPositive: collectionEfficiencyPct >= 50,
+              label: `${verifiedB2BPayments.length} receipts`,
+            }}
             icon={Receipt}
-            subtext={`${invoices.length} total invoices`}
+            subtext={`${safeInvoices.length} invoices`}
             accentColor="#a855f7"
           />
           <KPICard
-            title="Credit Over-Limit"
-            value={overLimitRetailers.length}
-            delta={{ value: `₹${(totalOutstandingValue || 0).toLocaleString('en-IN')}`, isPositive: false, label: 'outstanding' }}
+            title="Money to Collect"
+            value={`₹${Math.round(totalOutstandingValue || 0).toLocaleString('en-IN')}`}
+            delta={{
+              value: `${overLimitParties.length} over-limit`,
+              isPositive: overLimitParties.length === 0,
+              label: 'parties',
+            }}
             icon={AlertTriangle}
-            subtext="Stores exceeding threshold"
+            subtext="Over-Limit Parties"
             accentColor="#f59e0b"
           />
           <KPICard
-            title="Claims & Leakage"
-            value={`₹${(totalClaimsVal || 0).toLocaleString('en-IN')}`}
-            delta={{ value: `${leakageFlaggedCount} flagged`, isPositive: false, label: 'below cost' }}
-            icon={FileCheck2}
-            subtext="Principal recovery"
+            title="CFS Margin & Claims"
+            value={`₹${Math.round(cfsMarginPayableTotal || 0).toLocaleString('en-IN')}`}
+            delta={{
+              value: `₹${Math.round(openClaimsVal).toLocaleString('en-IN')}`,
+              isPositive: openLeakageFlaggedCount === 0,
+              label: `open claims (${openClaims.length})`,
+            }}
+            icon={Wallet}
+            subtext={`${openLeakageFlaggedCount} leakage flagged`}
             accentColor="#ef4444"
           />
         </div>
@@ -377,11 +467,11 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
         {/* Quick Nav Shortcut Grid */}
         <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-3">
           {[
-            { label: 'Orders', icon: ShoppingCart, module: 'orders', color: 'text-info-fg', count: orders.length, roles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'COMMISSION_AGENT'] },
-            { label: 'Inventory', icon: Boxes, module: 'inventory', color: 'text-success-fg', count: skus.length, roles: ['ADMIN', 'SUB_ADMIN', 'DISPATCHER'] },
-            { label: 'Billing', icon: Receipt, module: 'billing', color: 'text-brand-fg', count: invoices.length, roles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ACCOUNTANT'] },
-            { label: 'Credit', icon: AlertTriangle, module: 'credit', color: 'text-warning-fg', count: overLimitRetailers.length, roles: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'] },
-            { label: 'Claims', icon: FileCheck2, module: 'claims', color: 'text-destructive-fg', count: claims.length, roles: ['ADMIN', 'SUB_ADMIN'] },
+            { label: 'Orders', icon: ShoppingCart, module: 'orders', color: 'text-info-fg', count: activeNonCancelledOrders.length, roles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'COMMISSION_AGENT'] },
+            { label: 'Inventory', icon: Boxes, module: 'inventory', color: 'text-success-fg', count: sellableSkus.length, roles: ['ADMIN', 'SUB_ADMIN', 'DISPATCHER'] },
+            { label: 'Billing', icon: Receipt, module: 'billing', color: 'text-brand-fg', count: safeInvoices.length, roles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ACCOUNTANT'] },
+            { label: 'Credit', icon: AlertTriangle, module: 'credit', color: 'text-warning-fg', count: overLimitParties.length, roles: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'] },
+            { label: 'Claims', icon: FileCheck2, module: 'claims', color: 'text-destructive-fg', count: openClaims.length, roles: ['ADMIN', 'SUB_ADMIN'] },
           ]
             .filter((item) => item.roles.includes(activeRole))
             .map((item) => (
@@ -403,6 +493,24 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
               </button>
             ))}
         </div>
+
+        {/* Plain-English Business Owner Analytics Command Center */}
+        <AdminOwnerAnalytics
+          activeNonCancelledOrders={activeNonCancelledOrders}
+          verifiedB2BPayments={verifiedB2BPayments}
+          skus={safeSkus}
+          companies={companies}
+          dispatchPoints={safeDispatchPoints}
+          stockLedger={safeStockLedger}
+          returnableAssetLedger={returnableAssetLedger}
+          retailers={safeRetailers}
+          distributors={distributors}
+          users={users}
+          partyCreditRecords={partyCreditRecords}
+          cfsMarginLedger={cfsMarginLedger}
+          marginPayoutRequests={marginPayoutRequests}
+          onNavigate={onNavigate}
+        />
 
         {/* Pending Discount & Credit Note Approvals Banner / Card */}
         <div
@@ -527,11 +635,8 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
                   size={15}
                   className={totalOperationalVariancesCount > 0 ? 'text-warning-fg' : 'text-success-fg'}
                 />
-                Operational Discrepancy Triage &amp; Typo Corrections ({totalOperationalVariancesCount})
+                Operational Discrepancy &amp; Pending Verification ({totalOperationalVariancesCount})
               </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                Live monitoring across Principal Inward GRN variances, Excess Dispatch Allocations, Spoke-to-OFC-01 Closing Transfers, and Dispatcher Typo Correction Requests.
-              </p>
             </div>
             <div className="flex items-center gap-2">
               {pendingStockCorrections.length > 0 && (
@@ -540,7 +645,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
                   onClick={() => onNavigate('billing')}
                   className={`${THEME_CLASSES.buttonPrimary} px-3 py-1.5 text-xs`}
                 >
-                  Review {pendingStockCorrections.length} Typo Correction{pendingStockCorrections.length === 1 ? '' : 's'} →
+                  Review {pendingStockCorrections.length} Pending Verification{pendingStockCorrections.length === 1 ? '' : 's'} →
                 </button>
               )}
             </div>
@@ -551,8 +656,9 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
               [
                 { id: 'GRN', label: `Inward GRN Variances (${inwardGrnVariances.length})` },
                 { id: 'EXCESS', label: `Excess Dispatch (${excessDispatchAlerts.length})` },
+                { id: 'PARTIAL', label: `Modified Deliveries (${partialDeliveryOrders.length})` },
                 { id: 'TRANSFER', label: `Closing Transfers (${closingTransferVariances.length})` },
-                { id: 'TYPO', label: `Pending Typo Corrections (${pendingStockCorrections.length})` },
+                { id: 'TYPO', label: `Pending Verification (${pendingStockCorrections.length})` },
               ] as const
             ).map((tab) => (
               <button
@@ -665,6 +771,64 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
             )
           )}
 
+          {triageTab === 'PARTIAL' && (
+            partialDeliveryOrders.length === 0 ? (
+              <div className="p-3 bg-muted border border-border rounded-xl text-xs text-fg-muted">
+                No partial or short-delivered orders recorded. All deliveries matched expected quantities.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                {partialDeliveryOrders.slice(0, 8).map((ord) => {
+                  const totalExpected = (ord.lines || []).reduce(
+                    (s, l) => s + Number(l.expected_qty ?? l.verified_quantity ?? l.quantity ?? 0),
+                    0
+                  );
+                  const totalDelivered = (ord.lines || []).reduce(
+                    (s, l) => s + Number(l.delivered_qty ?? l.issued_qty ?? l.verified_quantity ?? l.quantity ?? 0),
+                    0
+                  );
+                  const totalUndelivered =
+                    ord.undelivered_total_qty ?? Math.max(0, totalExpected - totalDelivered);
+                  return (
+                    <div
+                      key={ord.id}
+                      className="p-3 bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 rounded-xl flex items-start justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono font-bold text-fg-emphasized">{ord.order_number}</span>
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800">
+                            Modified at Delivery (-{totalUndelivered} units)
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-fg font-semibold truncate">
+                          {ord.retailer_name_raw}
+                        </div>
+                        <div className="text-[11px] text-amber-900/80 dark:text-amber-200/80">
+                          Reason: {ord.short_delivery_reason || 'Short delivery'} · By {ord.delivery_modified_by || ord.delivered_by || 'Staff'}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0 space-y-1">
+                        <div className="font-mono font-bold tabular-nums text-amber-800 dark:text-amber-200">
+                          {totalExpected} → {totalDelivered}
+                        </div>
+                        {ord.delivery_proof_photo_url && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewProofUrl(ord.delivery_proof_photo_url || null)}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-info-fg hover:underline cursor-pointer"
+                          >
+                            <Eye size={12} /> Challan Photo
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          )}
+
           {triageTab === 'TRANSFER' && (
             closingTransferVariances.length === 0 ? (
               <div className="p-3 bg-muted border border-border rounded-xl text-xs text-fg-muted">
@@ -712,7 +876,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
           {triageTab === 'TYPO' && (
             pendingStockCorrections.length === 0 ? (
               <div className="p-3 bg-muted border border-border rounded-xl text-xs text-fg-muted">
-                No Dispatcher typo correction requests awaiting approval.
+                No Dispatcher pending verification requests awaiting approval.
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
@@ -813,24 +977,33 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
             </div>
 
             <div className="space-y-2">
-              {orders.slice(0, 4).map((ord, idx) => (
+              {recentOrdersSorted.map((ord, idx) => (
                 <div
                   key={`${ord.id || ord.order_number}_${idx}`}
-                  className="p-2.5 bg-muted border border-border rounded-xl flex items-center justify-between text-xs"
+                  className="p-2.5 bg-muted border border-border rounded-xl flex items-center justify-between gap-2 text-xs"
                 >
-                  <div>
-                    <div className="font-mono font-bold text-fg-emphasized flex items-center gap-2">
+                  <div className="min-w-0">
+                    <div className="font-mono font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
                       {ord.order_number}
                       <span className={THEME_CLASSES.badgeNeutral}>
                         {ord.channel}
                       </span>
                     </div>
-                    <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums">
-                      {ord.retailer_name_raw} | ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
+                    <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums truncate">
+                      {ord.retailer_name_raw} · ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
+                    </div>
+                    <div className="text-[10px] text-fg-subtle font-mono mt-0.5">
+                      {formatBestISTDateTime([
+                        ord.verified_at,
+                        ord.delivered_at,
+                        ord.dispatched_at,
+                        ord.created_at,
+                        ord.order_date,
+                      ])}
                     </div>
                   </div>
 
-                  <span className={getStatusBadgeClasses(ord.status)}>
+                  <span className={`${getStatusBadgeClasses(ord.status)} shrink-0`}>
                     {ord.status}
                   </span>
                 </div>
@@ -869,8 +1042,8 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
 
               <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl flex items-center justify-between">
                 <div>
-                  <div className="font-bold text-fg-emphasized">Over-Limit Retailers ({overLimitRetailers.length})</div>
-                  <div className="text-[11px] text-fg-muted">Stores exceeding configured credit threshold</div>
+                  <div className="font-bold text-fg-emphasized">Over-Limit Parties ({overLimitParties.length})</div>
+                  <div className="text-[11px] text-fg-muted">CFS, Distributors &amp; Retailers exceeding their credit limit</div>
                 </div>
                 <button
                   onClick={() => onNavigate('credit')}
@@ -2281,7 +2454,17 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
   // 5. ACCOUNTANT HOME (Collections View)
   // ---------------------------------------------------------------------------
   if (activeRole === 'ACCOUNTANT') {
-    const uncollectedInvoices = invoices.filter((i) => i.status !== 'PAID');
+    const uncollectedInvoices = safeInvoices.filter((i) => i.status !== 'PAID');
+    const invoicedUnpaidBalance =
+      Math.round(
+        uncollectedInvoices.reduce(
+          (sum, i) => sum + Math.max(0, (Number(i.total_amount) || 0) - (Number(i.paid_amount) || 0)),
+          0
+        ) * 100
+      ) / 100;
+    const sortedPartyRecords = [...partyCreditRecords].sort(
+      (a, b) => b.total_liability - a.total_liability
+    );
 
     return (
       <div className="space-y-6">
@@ -2304,29 +2487,37 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
         </div>
 
         {/* Accountant KPIs */}
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <KPICard
-            title="Total Outstanding Receivables"
+            title="Total Net Party Liability"
             value={`₹${(totalOutstandingValue || 0).toLocaleString('en-IN')}`}
-            delta={{ value: `${uncollectedInvoices.length} invoices`, isPositive: false, label: 'uncollected' }}
+            delta={{
+              value: `₹${invoicedUnpaidBalance.toLocaleString('en-IN')}`,
+              isPositive: invoicedUnpaidBalance === 0,
+              label: `invoiced (${uncollectedInvoices.length} inv)`,
+            }}
             icon={DollarSign}
-            subtext="Retailer balance due"
+            subtext={`${partyCreditRecords.length} parties tracked`}
             accentColor="#e11d48"
           />
           <KPICard
-            title="Total Cash Collected"
+            title="Verified Collections"
             value={`₹${(totalCollectedValue || 0).toLocaleString('en-IN')}`}
-            delta={{ value: 'Auto Payment Match', isPositive: true, label: 'verified' }}
+            delta={{
+              value: `${verifiedB2BPayments.length} receipts`,
+              isPositive: true,
+              label: 'verified',
+            }}
             icon={CheckCircle2}
-            subtext="Bank & UPI receipts"
+            subtext="Incl. advances & UTRs"
             accentColor="#10b981"
           />
           <KPICard
-            title="Credit Limit Exceeded Stores"
-            value={overLimitRetailers.length}
-            delta={{ value: 'Credit Gate Active', isPositive: false, label: 'flagged' }}
+            title="Credit Limit Exceeded"
+            value={overLimitParties.length}
+            delta={{ value: 'Credit Gate', isPositive: overLimitParties.length === 0, label: 'flagged' }}
             icon={AlertTriangle}
-            subtext="Exceeds threshold"
+            subtext="Over-Limit Parties"
             accentColor="#f59e0b"
           />
           <KPICard
@@ -2334,7 +2525,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
             value={`₹${totalSalesRepPendingRemittance.toLocaleString('en-IN')}`}
             delta={{ value: `${pendingSalesRepRemittancesCount} Pending`, isPositive: pendingSalesRepRemittancesCount === 0, label: 'to verify' }}
             icon={Coins}
-            subtext={`${salesRepSummaries.length} Sales Reps tracked`}
+            subtext={`${salesRepSummaries.length} Sales Reps`}
             accentColor="#06b6d4"
           />
         </div>
@@ -2385,80 +2576,230 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate, onOpenOnboarding
           </div>
         )}
 
-        {/* CFS Margin & Payout Summary Card (Accountant) */}
+        {/* CFS Margin & Payout Summary Card (Accountant — All 4 Live Rupee Buckets) */}
         {(() => {
           const eligibleMarginTotal = (cfsMarginLedger || [])
             .filter((e) => e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.status === 'ELIGIBLE_FOR_PAYOUT')
             .reduce((s, e) => s + (Number(e.credit_amount) || 0), 0);
-          const approvedReadyTotal = (marginPayoutRequests || [])
-            .filter((r) => r.status === 'APPROVED_FOR_PAYOUT')
-            .reduce((s, r) => s + (Number(r.total_margin_amount) || 0), 0);
-          const approvedReadyCount = (marginPayoutRequests || []).filter(
+          const approvedReadyReqs = (marginPayoutRequests || []).filter(
             (r) => r.status === 'APPROVED_FOR_PAYOUT'
-          ).length;
+          );
+          const approvedReadyTotal = approvedReadyReqs.reduce(
+            (s, r) => s + (Number(r.total_margin_amount) || 0),
+            0
+          );
+          const paidDebits = (cfsMarginLedger || [])
+            .filter((e) => e.entry_type === 'PAYOUT_RELEASED')
+            .reduce((s, e) => s + (Number(e.debit_amount) || 0), 0);
+          const paidAccruals = (cfsMarginLedger || [])
+            .filter((e) => e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.status === 'PAID')
+            .reduce((s, e) => s + (Number(e.credit_amount) || 0), 0);
+          const paidRequestsTotal = (marginPayoutRequests || [])
+            .filter((r) => r.status === 'PAID')
+            .reduce((s, r) => s + (Number(r.total_margin_amount) || 0), 0);
+          const paidToDateTotal = paidDebits > 0 ? paidDebits : Math.max(paidAccruals, paidRequestsTotal);
 
           return (
-            <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
-              <div className="space-y-1">
+            <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
                   <Wallet size={15} className="text-brand-fg" />
                   CFS (Commission Agent) Margin &amp; Payouts
                 </h2>
-                <p className="text-[11px] text-fg-muted">
-                  Eligible (100% Paid Invoices):{' '}
-                  <strong className="font-mono text-success-fg">
-                    ₹{Math.round(eligibleMarginTotal).toLocaleString('en-IN')}
-                  </strong>{' '}
-                  • Approved Ready for UTR:{' '}
-                  <strong className="font-mono text-info-fg">
-                    ₹{Math.round(approvedReadyTotal).toLocaleString('en-IN')} ({approvedReadyCount})
-                  </strong>{' '}
-                  • Pending Admin Approval:{' '}
-                  <strong className="font-mono text-warning-fg">
-                    {pendingMarginPayoutRequests.length}
-                  </strong>
-                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('credit')}
+                  className={THEME_CLASSES.buttonSecondary}
+                >
+                  Open CFS Margin &amp; Payouts →
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => onNavigate('credit')}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                Open CFS Margin &amp; Payouts →
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="p-3 rounded-xl bg-success-subtle border border-success-border">
+                  <div className="text-[10px] font-bold uppercase text-success-fg">Eligible (100% Paid Inv.)</div>
+                  <div className="text-base font-bold font-mono tabular-nums text-success-fg mt-1">
+                    ₹{Math.round(eligibleMarginTotal).toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-warning-subtle border border-warning-border">
+                  <div className="text-[10px] font-bold uppercase text-warning-fg">Pending Admin Approval</div>
+                  <div className="text-base font-bold font-mono tabular-nums text-warning-fg mt-1">
+                    ₹{Math.round(pendingMarginPayoutTotal).toLocaleString('en-IN')}
+                    <span className="text-[11px] font-normal ml-1.5">({pendingMarginPayoutRequests.length})</span>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-info-subtle border border-info-border">
+                  <div className="text-[10px] font-bold uppercase text-info-fg">Approved Ready for UTR</div>
+                  <div className="text-base font-bold font-mono tabular-nums text-info-fg mt-1">
+                    ₹{Math.round(approvedReadyTotal).toLocaleString('en-IN')}
+                    <span className="text-[11px] font-normal ml-1.5">({approvedReadyReqs.length})</span>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-muted border border-border">
+                  <div className="text-[10px] font-bold uppercase text-fg-muted">Paid to Date</div>
+                  <div className="text-base font-bold font-mono tabular-nums text-fg-emphasized mt-1">
+                    ₹{Math.round(paidToDateTotal).toLocaleString('en-IN')}
+                  </div>
+                </div>
+              </div>
             </div>
           );
         })()}
 
-        {/* Verification Task Queue */}
+        {/* Party-Wise Receivable & Credit Summary Table */}
         <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
-          <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-            <DollarSign size={16} className="text-success-fg" />
-            Uncollected Invoices Needing Verification ({uncollectedInvoices.length})
-          </h2>
-
-          <div className="space-y-2 text-xs">
-            {uncollectedInvoices.map((inv) => (
-              <div
-                key={inv.id}
-                className="p-3 bg-muted border border-border rounded-xl flex items-center justify-between gap-3"
-              >
-                <div>
-                  <div className="font-mono font-bold text-fg-emphasized">{inv.invoice_number}</div>
-                  <div className="text-[11px] text-fg-muted tabular-nums">
-                    Retailer: <strong className="text-fg-emphasized">{inv.retailer_name}</strong> | Due: ₹{((inv.total_amount || 0) - (inv.paid_amount || 0)).toLocaleString('en-IN')}
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => onNavigate('billing')}
-                  className={THEME_CLASSES.buttonSuccess}
-                >
-                  Match Payment
-                </button>
-              </div>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                <Users size={15} className="text-brand-fg" />
+                Party-Wise Receivable &amp; Credit Summary ({sortedPartyRecords.length} Parties)
+              </h2>
+              <p className="text-[11px] text-fg-muted mt-0.5">
+                Live net balance across all non-cancelled orders (incl. un-invoiced), verified B2B payments, and approved credit notes.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('credit')}
+              className={THEME_CLASSES.buttonSecondary}
+            >
+              Open Full Ledger →
+            </button>
           </div>
+
+          <div className={THEME_CLASSES.tableWrapper}>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className={THEME_CLASSES.tableHeadRow}>
+                    <th className="py-2.5 px-3">Party Name</th>
+                    <th className="py-2.5 px-3">Role</th>
+                    <th className="py-2.5 px-3 text-right">Credit Limit</th>
+                    <th className="py-2.5 px-3 text-right">Gross Orders</th>
+                    <th className="py-2.5 px-3 text-right">Verified Payments</th>
+                    <th className="py-2.5 px-3 text-right">Credit Notes</th>
+                    <th className="py-2.5 px-3 text-right">Net Receivable / Advance</th>
+                    <th className="py-2.5 px-3 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedPartyRecords.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-8 text-center text-xs text-fg-muted">
+                        No active credit parties found for this tenant.
+                      </td>
+                    </tr>
+                  ) : (
+                    sortedPartyRecords.map((party) => {
+                      const isAdvance = party.total_liability < 0;
+                      const isExceeded = party.fund_shortage > 0 || party.is_credit_blocked;
+                      return (
+                        <tr key={`${party.partyKind}_${party.id}`} className={THEME_CLASSES.tableRow}>
+                          <td className="py-2.5 px-3 font-semibold text-fg-emphasized">
+                            {party.name}
+                            <div className="text-[10px] font-mono text-fg-subtle font-normal">{party.code}</div>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={
+                                party.category === 'CFS'
+                                  ? THEME_CLASSES.badgeBrand
+                                  : party.category === 'DISTRIBUTOR'
+                                    ? THEME_CLASSES.badgeInfo
+                                    : THEME_CLASSES.badgeNeutral
+                              }
+                            >
+                              {party.category === 'CFS' ? 'CFS' : party.categoryLabel}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-fg-muted">
+                            ₹{party.credit_limit.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-fg">
+                            ₹{party.non_cancelled_orders_total.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-success-fg font-semibold">
+                            ₹{party.verified_payments_total.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-warning-fg">
+                            ₹{party.credit_note_discounts_total.toLocaleString('en-IN')}
+                          </td>
+                          <td
+                            className={`py-2.5 px-3 text-right font-mono tabular-nums font-bold ${
+                              isAdvance
+                                ? 'text-success-fg'
+                                : isExceeded
+                                  ? 'text-destructive-fg'
+                                  : 'text-fg-emphasized'
+                            }`}
+                          >
+                            {isAdvance
+                              ? `₹${Math.abs(party.total_liability).toLocaleString('en-IN')} Cr`
+                              : `₹${party.total_liability.toLocaleString('en-IN')}`}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => onNavigate('credit')}
+                              className={`${THEME_CLASSES.buttonSecondary} px-2.5 py-1 text-[11px]`}
+                            >
+                              View Ledger
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        {/* Uncollected Invoices Verification Task Queue */}
+        <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+              <DollarSign size={16} className="text-success-fg" />
+              Uncollected Invoices Needing Verification ({uncollectedInvoices.length})
+            </h2>
+            <span className="text-[11px] font-mono tabular-nums text-fg-muted">
+              Unpaid Invoice Total: ₹{invoicedUnpaidBalance.toLocaleString('en-IN')}
+            </span>
+          </div>
+
+          {uncollectedInvoices.length === 0 ? (
+            <div className="p-6 text-center bg-muted border border-dashed border-border-strong rounded-xl space-y-1 text-xs">
+              <CheckCircle2 size={24} className="mx-auto text-success-fg" />
+              <div className="font-bold text-fg-emphasized">All generated invoices are collected</div>
+              <p className="text-[11px] text-fg-muted">
+                Any open liability shown above comes from un-invoiced orders tracked live in the Party-Wise Receivable &amp; Credit Summary table.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2 text-xs">
+              {uncollectedInvoices.map((inv) => (
+                <div
+                  key={inv.id}
+                  className="p-3 bg-muted border border-border rounded-xl flex items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="font-mono font-bold text-fg-emphasized">{inv.invoice_number}</div>
+                    <div className="text-[11px] text-fg-muted tabular-nums">
+                      Party: <strong className="text-fg-emphasized">{inv.retailer_name}</strong> | Due: ₹{Math.max(0, (inv.total_amount || 0) - (inv.paid_amount || 0)).toLocaleString('en-IN')}
+                    </div>
+                  </div>
+
+                  <button
+                    onClick={() => onNavigate('billing')}
+                    className={THEME_CLASSES.buttonSuccess}
+                  >
+                    Match Payment
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );

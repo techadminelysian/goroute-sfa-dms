@@ -1,11 +1,14 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
 import { Payment, PaymentMode, PaymentAllocation, Invoice } from '../../types';
+import { PageHeader } from '../common/PageHeader';
+import { formatINR } from '../../utils/currency';
 import {
   buildPartyCreditRecords,
   canApproveCreditNoteDiscount,
   canVerifyB2BPayments,
   CreditPartyCategory,
+  doesInvoiceBelongToPartySet,
   evaluatePaymentVerificationMismatch,
   PartyCreditRecord,
   PAYMENT_MISMATCH_REASONS,
@@ -16,6 +19,7 @@ import {
   canDisburseMarginPayout,
   canInitiateMarginPayout,
   computeCfsMarginSummary,
+  isCfsMarginRateConfigured,
   resolveCfsMarginRatePercent,
   resolveCfsPayoutCycle,
 } from '../../utils/cfsMarginLedger';
@@ -24,6 +28,17 @@ import {
   getOrderEffectiveDispatchDate,
   isOrderAlreadyDispatched,
 } from '../../utils/dispatchBatching';
+import {
+  formatBestISTDateTime,
+  formatCleanLedgerDescription,
+  formatCleanPaymentDescription,
+  formatHumanPaymentMode,
+  formatHumanStatus,
+  formatISTDateOnly,
+  formatISTDateTime,
+  parseTimestampMs,
+  sortNewestFirst,
+} from '../../utils/dateFormat';
 import {
   buildSalesRepRemittanceSummaries,
   canVerifySalesRepRemittance,
@@ -37,6 +52,7 @@ import {
   AlertTriangle,
   DollarSign,
   ShieldAlert,
+  ShieldCheck,
   Search,
   CheckCircle2,
   Clock,
@@ -102,7 +118,8 @@ export const CreditManagement: React.FC = () => {
     updatePartyCreditLimit,
     removeCreditParty,
     createMarginPayoutRequest,
-    disburseMarginPayoutRequest
+    disburseMarginPayoutRequest,
+    deduplicateAndSyncCfsMarginLedger
   } = useAppStore();
 
   // Active Sub-Tab: 'INBOX' | 'MODE_HELPERS' | 'LEDGER_CREDIT' | 'SALES_REP_REMITTANCE' | 'DISCOUNT_APPROVALS' | 'CFS_MARGIN_PAYOUTS'
@@ -179,6 +196,7 @@ export const CreditManagement: React.FC = () => {
   const canVerifyRemittance = canVerifySalesRepRemittance(effectiveRole);
   const canVerifyPayments = canVerifyB2BPayments(effectiveRole);
   const isCreditNoteApprover = canApproveCreditNoteDiscount(effectiveRole);
+  const canManageCreditLimitsAndParties = effectiveRole === 'ADMIN' || effectiveRole === 'SUB_ADMIN';
   const canManageCfsMarginPayouts =
     canInitiateMarginPayout(effectiveRole) ||
     canDisburseMarginPayout(effectiveRole) ||
@@ -206,6 +224,7 @@ export const CreditManagement: React.FC = () => {
   const [disburseDate, setDisburseDate] = useState(() => getISTDateString());
   const [disburseNotes, setDisburseNotes] = useState('');
   const [isSubmittingDisbursement, setIsSubmittingDisbursement] = useState(false);
+  const [isDeduplicatingCfsLedger, setIsDeduplicatingCfsLedger] = useState(false);
 
   // Unified Party Credit Gate Records (Retailers + Distributors + Active CFS Users)
   const partyCreditRecords = useMemo(() => {
@@ -288,29 +307,31 @@ export const CreditManagement: React.FC = () => {
   );
 
   // Filter B2B Payment Verification Inbox (strictly partyPayments)
-  const filteredPayments = partyPayments.filter((p) => {
-    const modeMatch =
-      filterMode === 'ALL' ||
-      p.payment_mode === filterMode ||
-      (filterMode === 'NEFT_RTGS' && (p.payment_mode as string) === 'NEFT');
-    if (!modeMatch) return false;
-    if (filterStatus === 'PENDING') {
-      if (!isPendingPaymentStatus(p.status)) return false;
-    } else if (filterStatus !== 'ALL' && p.status !== filterStatus) {
-      return false;
-    }
-    if (searchQuery && activeTab === 'INBOX') {
-      const q = searchQuery.toLowerCase();
-      return (
-        (p.payment_number || '').toLowerCase().includes(q) ||
-        (p.retailer_name || '').toLowerCase().includes(q) ||
-        (p.reference_number || '').toLowerCase().includes(q) ||
-        (p.collector_name && p.collector_name.toLowerCase().includes(q)) ||
-        (p.notes && p.notes.toLowerCase().includes(q))
-      );
-    }
-    return true;
-  });
+  const filteredPayments = sortNewestFirst(
+    partyPayments.filter((p) => {
+      const modeMatch =
+        filterMode === 'ALL' ||
+        p.payment_mode === filterMode ||
+        (filterMode === 'NEFT_RTGS' && (p.payment_mode as string) === 'NEFT');
+      if (!modeMatch) return false;
+      if (filterStatus === 'PENDING') {
+        if (!isPendingPaymentStatus(p.status)) return false;
+      } else if (filterStatus !== 'ALL' && p.status !== filterStatus) {
+        return false;
+      }
+      if (searchQuery && activeTab === 'INBOX') {
+        const q = searchQuery.toLowerCase();
+        return (
+          (p.payment_number || '').toLowerCase().includes(q) ||
+          (p.retailer_name || '').toLowerCase().includes(q) ||
+          (p.reference_number || '').toLowerCase().includes(q) ||
+          (p.collector_name && p.collector_name.toLowerCase().includes(q)) ||
+          (p.notes && p.notes.toLowerCase().includes(q))
+        );
+      }
+      return true;
+    })
+  );
 
   // Filter Unified Parties for Party Ledger & Credit Gate View
   const filteredParties = partyCreditRecords.filter((p) => {
@@ -360,13 +381,84 @@ export const CreditManagement: React.FC = () => {
     );
   };
 
+  const escapeCsvCell = (value: unknown): string => `"${String(value ?? '').replace(/"/g, '""')}"`;
+
+  const downloadCsvFile = (csvContent: string, filename: string) => {
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', filename);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportPartyOutstandingCsv = () => {
+    const headers = [
+      'Party Name',
+      'Code',
+      'Category',
+      'Territory / Beat',
+      'Mobile',
+      'Credit Limit (INR)',
+      'Orders Total (INR)',
+      'Approved Credit Notes (INR)',
+      'Verified Payments (INR)',
+      'Total Liability (INR)',
+      'Remaining Credit (INR)',
+      'Fund Shortage (INR)',
+      'Exposure %',
+      'Credit Gate Status',
+    ];
+    const rows = filteredParties.map((party) => {
+      const pct =
+        party.credit_limit > 0
+          ? Math.min(100, Math.round((party.total_liability / party.credit_limit) * 100))
+          : party.total_liability > 0
+            ? 100
+            : 0;
+      const isExceeded = party.fund_shortage > 0 || party.is_credit_blocked;
+      return [
+        escapeCsvCell(party.name),
+        escapeCsvCell(party.code),
+        escapeCsvCell(party.categoryLabel),
+        escapeCsvCell(party.routeOrLocation),
+        escapeCsvCell(party.mobileOrPhone || ''),
+        party.credit_limit.toFixed(2),
+        party.non_cancelled_orders_total.toFixed(2),
+        party.credit_note_discounts_total.toFixed(2),
+        party.verified_payments_total.toFixed(2),
+        party.total_liability.toFixed(2),
+        party.remaining_credit.toFixed(2),
+        party.fund_shortage.toFixed(2),
+        `${pct}%`,
+        escapeCsvCell(isExceeded ? 'Shortage Hold' : 'Clear'),
+      ].join(',');
+    });
+    downloadCsvFile(
+      [headers.join(','), ...rows].join('\n'),
+      `Party_Outstanding_Register_${getISTDateString()}.csv`
+    );
+    showToast('success', `Exported ${filteredParties.length} party balance record(s) to CSV.`);
+  };
+
   const handleOpenAdjustModal = (party: PartyCreditRecord) => {
+    if (!canManageCreditLimitsAndParties) {
+      showToast('error', 'Only Admin or Sub-Admin can adjust party credit limits.');
+      return;
+    }
     setAdjustingParty(party);
     setAdjustLimitInput(String(party.credit_limit));
   };
 
   const handleConfirmAdjustLimit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageCreditLimitsAndParties) {
+      showToast('error', 'Only Admin or Sub-Admin can adjust party credit limits.');
+      return;
+    }
     if (!adjustingParty) return;
     const numericLimit = Number(adjustLimitInput);
     if (isNaN(numericLimit) || numericLimit < 0) {
@@ -391,6 +483,10 @@ export const CreditManagement: React.FC = () => {
   };
 
   const handleConfirmRemoveParty = async () => {
+    if (!canManageCreditLimitsAndParties) {
+      showToast('error', 'Only Admin or Sub-Admin can remove parties from the Credit Gate.');
+      return;
+    }
     if (!removingParty) return;
     setIsRemovingParty(true);
     try {
@@ -413,8 +509,17 @@ export const CreditManagement: React.FC = () => {
       (p) => p.id === pay.retailer_id || (pay.retailer_id ? p.matchIds.includes(pay.retailer_id) : false)
     );
     const partyMatchIds = new Set(party?.matchIds || (pay.retailer_id ? [pay.retailer_id] : []));
+    const ordersById = new Map((orders || []).map((o) => [o.id, o]));
     const retInvoices = invoices
-      .filter((i) => i.retailer_id && partyMatchIds.has(i.retailer_id) && i.status !== 'PAID')
+      .filter(
+        (i) =>
+          doesInvoiceBelongToPartySet({
+            invoice: i,
+            matchIdSet: partyMatchIds,
+            partyRole: party?.role,
+            ordersById,
+          }) && i.status !== 'PAID'
+      )
       .sort((a, b) => new Date(a.invoice_date || 0).getTime() - new Date(b.invoice_date || 0).getTime());
 
     if (retInvoices.length === 0) return [];
@@ -625,8 +730,8 @@ export const CreditManagement: React.FC = () => {
       submitted_amount: amt,
       submitted_by_user_id: currentUser?.id || null,
       payment_mode: newPayMode,
-      reference_number: newPayMode === 'CASH' ? (cleanRef || 'Cash Counter Receipt') : cleanRef,
-      payment_date: new Date().toISOString().split('T')[0],
+      reference_number: newPayMode === 'CASH' ? cleanRef : cleanRef,
+      payment_date: new Date().toISOString(),
       matched_invoice_id: newPayInvoiceId || null,
       allocations: inv
         ? [{ invoice_id: inv.id, invoice_number: inv.invoice_number, amount: Math.min(amt, Math.max(0, getInvoiceNetTotal(inv) - (inv.paid_amount || 0))) }]
@@ -634,7 +739,7 @@ export const CreditManagement: React.FC = () => {
       status: canDirectVerify ? 'VERIFIED' : 'PENDING',
       collector_name: currentUser?.name || newPayCollector.trim() || effectiveRole || 'Accounts',
       bank_name: newPayMode === 'CASH' ? null : (newPayBank.trim() || null),
-      notes: newPayNotes.trim() || `${newPayMode} receipt logged for ${partyName}`,
+      notes: newPayNotes.trim() || formatCleanPaymentDescription({ paymentMode: newPayMode, referenceNumber: cleanRef }),
     };
 
     const addRes = addPayment(newPaymentObj);
@@ -679,21 +784,12 @@ export const CreditManagement: React.FC = () => {
         </div>
       )}
 
-      {/* Executive Role Header & Boundary Callout */}
-      <div className={`${THEME_CLASSES.card} flex flex-wrap items-center justify-between gap-4 p-4`}>
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-success-fg uppercase tracking-wider mb-1">
-            <ShieldCheckIcon /> Collections Controller Hub — Account Executive Desktop
-          </div>
-          <h1 className="text-lg font-bold text-fg flex items-center gap-2">
-            Incoming Payment Verification, Ledger Balancing &amp; Credit Controls
-          </h1>
-          <p className="text-xs text-fg-muted mt-0.5 max-w-3xl">
-            Account Executive verifies every incoming UPI, Cash, and RTGS/NEFT payment from agents, retailers, and sub-distributors against outstanding invoices, updates the ledger, and flags any mismatch.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
+      {/* Unified Module Header */}
+      <PageHeader
+        icon={ShieldCheck}
+        title="Incoming Payment Verification, Ledger Balancing & Credit Controls"
+        subtitle="Verify incoming UPI, Cash, and RTGS/NEFT payments against invoices, balance party ledgers, and flag mismatches."
+        actions={
           <button
             onClick={() => {
               setNewPayRetailerId((prev) => prev || partyCreditRecords[0]?.id || '');
@@ -703,14 +799,14 @@ export const CreditManagement: React.FC = () => {
           >
             <Plus size={16} /> Log Direct Bank/RTGS Payment
           </button>
-        </div>
-      </div>
+        }
+      />
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KPICard
           title="Verified Ledger Collections"
-          value={`₹${totalVerifiedSum.toLocaleString('en-IN')}`}
+          value={formatINR(totalVerifiedSum)}
           delta={{ value: `${verifiedPayments.length} Payments`, isPositive: true, label: 'locked in ledger' }}
           icon={CheckCircle2}
           subtext="Matched & verified"
@@ -837,17 +933,17 @@ export const CreditManagement: React.FC = () => {
             ? null
             : cfsUsers.find((u) => u.id === selectedCfsFilterId) || null;
 
-        const scopedLedgerEntries = cfsMarginLedger
-          .filter((e) => (selectedCfsFilterId === 'ALL' ? true : e.cfs_user_id === selectedCfsFilterId))
-          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        const scopedLedgerEntries = sortNewestFirst(
+          cfsMarginLedger.filter((e) => (selectedCfsFilterId === 'ALL' ? true : e.cfs_user_id === selectedCfsFilterId))
+        );
 
         const filteredLedgerEntries = scopedLedgerEntries.filter((e) =>
           cfsLedgerStatusFilter === 'ALL' ? true : e.status === cfsLedgerStatusFilter
         );
 
-        const scopedPayoutRequests = marginPayoutRequests
-          .filter((r) => (selectedCfsFilterId === 'ALL' ? true : r.cfs_user_id === selectedCfsFilterId))
-          .sort((a, b) => new Date(b.requested_at).getTime() - new Date(a.requested_at).getTime());
+        const scopedPayoutRequests = sortNewestFirst(
+          marginPayoutRequests.filter((r) => (selectedCfsFilterId === 'ALL' ? true : r.cfs_user_id === selectedCfsFilterId))
+        );
 
         const summary = selectedCfsUser
           ? computeCfsMarginSummary({
@@ -991,8 +1087,44 @@ export const CreditManagement: React.FC = () => {
           }
         };
 
+        const unconfiguredCfsUsers = cfsUsers.filter((u) => !isCfsMarginRateConfigured(u));
+
+        const handleDeduplicateAndSyncCfsLedger = async () => {
+          setIsDeduplicatingCfsLedger(true);
+          try {
+            const res = await deduplicateAndSyncCfsMarginLedger();
+            if (!res.success) {
+              showToast('error', res.error || 'Failed to deduplicate & sync CFS Margin Ledger.');
+              return;
+            }
+            showToast(
+              'success',
+              `CFS Margin Ledger synced to Firestore: removed ${res.deletedCount} legacy/duplicate doc(s), published ${res.upsertedCount} canonical accrual(s), updated ${res.updatedUsersCount} user account summary doc(s).`
+            );
+          } finally {
+            setIsDeduplicatingCfsLedger(false);
+          }
+        };
+
         return (
           <div className="space-y-4">
+            {unconfiguredCfsUsers.length > 0 && (
+              <div className="px-4 py-3 rounded-xl border bg-warning-subtle border-warning-border text-warning-fg text-xs flex items-start gap-2.5">
+                <AlertTriangle size={16} className="shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-bold">
+                    CFS Margin Rate Unconfigured ({unconfiguredCfsUsers.length} partner{unconfiguredCfsUsers.length > 1 ? 's' : ''})
+                  </div>
+                  <div className="text-[11px] mt-0.5 text-fg">
+                    {unconfiguredCfsUsers
+                      .map((u) => `${u.name} (${resolveDisplayUserCode(u)})`)
+                      .join(', ')}{' '}
+                    currently ha{unconfiguredCfsUsers.length > 1 ? 've' : 's'} 0% / missing <code className="font-mono">cfs_margin_rate_percent</code>. Configure their rate in <strong>Setup &gt; Users</strong> before invoicing so margin accrues cleanly instead of ₹0.
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Isolation Principle & Filter Header */}
             <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-3 text-xs`}>
               <div className="space-y-1">
@@ -1014,6 +1146,73 @@ export const CreditManagement: React.FC = () => {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const headers = [
+                      'Request #',
+                      'CFS Partner Name',
+                      'CFS Code',
+                      'Payout Cycle',
+                      'Invoice Accruals Count',
+                      'Gross Amount (INR)',
+                      'Margin Payout Amount (INR)',
+                      'Status',
+                      'Requested By',
+                      'Requested At (IST)',
+                      'Reviewed By',
+                      'Reviewed At (IST)',
+                      'Payout Mode',
+                      'UTR / Ref #',
+                      'Paid At / Payout Date (IST)',
+                    ];
+                    const rows = scopedPayoutRequests.map((req) =>
+                      [
+                        escapeCsvCell(req.request_number),
+                        escapeCsvCell(req.cfs_name),
+                        escapeCsvCell(req.cfs_user_code || ''),
+                        escapeCsvCell(req.payout_cycle),
+                        req.ledger_entry_ids.length,
+                        (Number(req.total_gross_amount) || 0).toFixed(2),
+                        (Number(req.total_margin_amount) || 0).toFixed(2),
+                        escapeCsvCell(req.status),
+                        escapeCsvCell(req.requested_by_name),
+                        escapeCsvCell(formatISTDateTime(req.requested_at)),
+                        escapeCsvCell(req.reviewed_by_name || ''),
+                        escapeCsvCell(req.reviewed_at ? formatISTDateTime(req.reviewed_at) : ''),
+                        escapeCsvCell(req.payout_mode || ''),
+                        escapeCsvCell(req.utr_number || req.utr_reference || ''),
+                        escapeCsvCell(
+                          req.paid_at
+                            ? formatISTDateTime(req.paid_at)
+                            : req.payout_date || ''
+                        ),
+                      ].join(',')
+                    );
+                    downloadCsvFile(
+                      [headers.join(','), ...rows].join('\n'),
+                      `CFS_Margin_Payouts_${getISTDateString()}.csv`
+                    );
+                    showToast('success', `Exported ${scopedPayoutRequests.length} CFS margin payout request(s) to CSV.`);
+                  }}
+                  disabled={scopedPayoutRequests.length === 0}
+                  className={`${THEME_CLASSES.buttonSecondary} px-3 py-1.5 text-xs inline-flex items-center gap-1.5 disabled:opacity-50`}
+                >
+                  <Download size={13} className="text-success-fg" />
+                  Export CFS Margin Payouts (CSV)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDeduplicateAndSyncCfsLedger}
+                  disabled={isDeduplicatingCfsLedger}
+                  className={`${THEME_CLASSES.buttonSecondary} px-3 py-1.5 text-xs inline-flex items-center gap-1.5 disabled:opacity-50`}
+                  title="Deletes legacy/duplicate cfs_margin_ledger docs (e.g. cml_inv_inv_*) and republishes canonical cml_<invoice_id> docs + users.account_summary"
+                >
+                  <RefreshCw size={13} className={isDeduplicatingCfsLedger ? 'animate-spin' : ''} />
+                  {isDeduplicatingCfsLedger ? 'Deduplicating...' : 'Deduplicate & Sync CFS Margin Ledger'}
+                </button>
+
                 <select
                   value={selectedCfsFilterId}
                   onChange={(e) => {
@@ -1158,7 +1357,7 @@ export const CreditManagement: React.FC = () => {
                           <span>•</span>
                           <span>Cycle: {req.payout_cycle}</span>
                           <span>•</span>
-                          <span>Requested by {req.requested_by_name} on {req.requested_at.split('T')[0]}</span>
+                          <span>Requested by {req.requested_by_name} · {formatISTDateTime(req.requested_at)}</span>
                           {req.reviewed_by_name && (
                             <>
                               <span>•</span>
@@ -1174,8 +1373,8 @@ export const CreditManagement: React.FC = () => {
                           </div>
                         )}
                         {req.status === 'PAID' && (
-                          <div className="text-[11px] text-success-fg font-mono font-semibold">
-                            Disbursed via {req.payout_mode} • UTR: {req.utr_number} • Date: {req.payout_date}
+                          <div className="text-[11px] text-success-fg font-mono font-semibold tabular-nums">
+                            Disbursed via {formatHumanPaymentMode(req.payout_mode)} • UTR: {req.utr_number} • {formatBestISTDateTime([req.paid_at, req.payout_date])}
                           </div>
                         )}
                       </div>
@@ -1303,8 +1502,8 @@ export const CreditManagement: React.FC = () => {
                                 <span className="text-fg-subtle">—</span>
                               )}
                             </td>
-                            <td className="py-2.5 px-3 font-mono text-[11px]">
-                              <div>{(entry.created_at || '').split('T')[0]}</div>
+                            <td className="py-2.5 px-3 font-mono text-[11px] tabular-nums whitespace-nowrap">
+                              <div>{formatISTDateTime(entry.created_at)}</div>
                               <div className="text-[10px] text-fg-muted font-sans">
                                 {isAccrual ? 'Accrual (+)' : 'Payout Debit (-)'}
                               </div>
@@ -1717,7 +1916,7 @@ export const CreditManagement: React.FC = () => {
                         >
                           <td className="py-3 px-4 font-mono font-bold text-fg tabular-nums">
                             {p.payment_number}
-                            <div className="text-[10px] text-fg-subtle font-sans font-normal">{p.payment_date}</div>
+                            <div className="text-[10px] text-fg-subtle font-sans font-normal">{formatBestISTDateTime([p.verified_at, p.created_at, p.payment_date])}</div>
                           </td>
 
                           <td className="py-3 px-4">
@@ -2199,15 +2398,27 @@ export const CreditManagement: React.FC = () => {
               </button>
             </div>
 
-            <div className="relative w-full sm:w-72">
-              <Search size={14} className="absolute left-2.5 top-2.5 text-fg-subtle" />
-              <input
-                type="text"
-                placeholder="Search party name, role, mobile, beat..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className={`${THEME_CLASSES.input} w-full pl-8 pr-3 py-1.5 text-xs`}
-              />
+            <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto justify-end">
+              <button
+                type="button"
+                onClick={handleExportPartyOutstandingCsv}
+                disabled={filteredParties.length === 0}
+                className={`${THEME_CLASSES.buttonSecondary} px-3 py-1.5 text-xs inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50`}
+              >
+                <Download size={13} className="text-success-fg" />
+                Export Party Outstanding (CSV)
+              </button>
+
+              <div className="relative w-full sm:w-72">
+                <Search size={14} className="absolute left-2.5 top-2.5 text-fg-subtle" />
+                <input
+                  type="text"
+                  placeholder="Search party name, role, mobile, beat..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className={`${THEME_CLASSES.input} w-full pl-8 pr-3 py-1.5 text-xs`}
+                />
+              </div>
             </div>
           </div>
 
@@ -2331,22 +2542,26 @@ export const CreditManagement: React.FC = () => {
                                 Statement
                               </button>
 
-                              <button
-                                type="button"
-                                onClick={() => handleOpenAdjustModal(party)}
-                                className={`${THEME_CLASSES.buttonSecondary} px-2 py-1 text-[10px] inline-flex items-center gap-1`}
-                              >
-                                <Edit2 size={11} /> Adjust Limit
-                              </button>
+                              {canManageCreditLimitsAndParties && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenAdjustModal(party)}
+                                    className={`${THEME_CLASSES.buttonSecondary} px-2 py-1 text-[10px] inline-flex items-center gap-1`}
+                                  >
+                                    <Edit2 size={11} /> Adjust Limit
+                                  </button>
 
-                              <button
-                                type="button"
-                                onClick={() => setRemovingParty(party)}
-                                className={`${THEME_CLASSES.buttonDestructiveSubtle} px-2 py-1 text-[10px] inline-flex items-center gap-1`}
-                                title="Remove party from Credit Gate in Cloud Firestore"
-                              >
-                                <Trash2 size={11} /> Remove
-                              </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setRemovingParty(party)}
+                                    className={`${THEME_CLASSES.buttonDestructiveSubtle} px-2 py-1 text-[10px] inline-flex items-center gap-1`}
+                                    title="Remove party from Credit Gate in Cloud Firestore"
+                                  >
+                                    <Trash2 size={11} /> Remove
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -2367,23 +2582,25 @@ export const CreditManagement: React.FC = () => {
         const totalPendingBalanceValue = salesRepSummaries.reduce((s, r) => s + r.pendingRemittance, 0);
         const totalAwaitingVerification = salesRepSummaries.reduce((s, r) => s + r.pendingVerificationRemittance, 0);
 
-        const filteredRemittances = salesRepRemittances.filter((p) => {
-          if (remittanceStatusFilter === 'PENDING') {
-            if (!isPendingPaymentStatus(p.status)) return false;
-          } else if (remittanceStatusFilter !== 'ALL' && p.status !== remittanceStatusFilter) {
-            return false;
-          }
-          if (searchQuery) {
-            const q = searchQuery.toLowerCase();
-            return (
-              p.payment_number.toLowerCase().includes(q) ||
-              (p.remitted_by_name || p.retailer_name || '').toLowerCase().includes(q) ||
-              p.reference_number.toLowerCase().includes(q) ||
-              (p.notes || '').toLowerCase().includes(q)
-            );
-          }
-          return true;
-        });
+        const filteredRemittances = sortNewestFirst(
+          salesRepRemittances.filter((p) => {
+            if (remittanceStatusFilter === 'PENDING') {
+              if (!isPendingPaymentStatus(p.status)) return false;
+            } else if (remittanceStatusFilter !== 'ALL' && p.status !== remittanceStatusFilter) {
+              return false;
+            }
+            if (searchQuery) {
+              const q = searchQuery.toLowerCase();
+              return (
+                p.payment_number.toLowerCase().includes(q) ||
+                (p.remitted_by_name || p.retailer_name || '').toLowerCase().includes(q) ||
+                p.reference_number.toLowerCase().includes(q) ||
+                (p.notes || '').toLowerCase().includes(q)
+              );
+            }
+            return true;
+          })
+        );
 
         return (
           <div className="space-y-6">
@@ -2586,7 +2803,7 @@ export const CreditManagement: React.FC = () => {
                           <tr key={pmt.id} className={THEME_CLASSES.tableRow}>
                             <td className="py-3 px-4 font-mono font-bold text-fg tabular-nums">
                               {pmt.payment_number}
-                              <div className="text-[10px] text-fg-subtle font-sans font-normal">{pmt.payment_date}</div>
+                              <div className="text-[10px] text-fg-subtle font-sans font-normal">{formatBestISTDateTime([pmt.verified_at, pmt.created_at, pmt.payment_date])}</div>
                             </td>
                             <td className="py-3 px-4 font-semibold text-fg">
                               {pmt.remitted_by_name || pmt.retailer_name}
@@ -2594,9 +2811,9 @@ export const CreditManagement: React.FC = () => {
                             </td>
                             <td className="py-3 px-4">
                               <span className={`${THEME_CLASSES.badgeInfo} font-mono mr-1.5`}>
-                                {pmt.payment_mode}
+                                {formatHumanPaymentMode(pmt.payment_mode)}
                               </span>
-                              <span className="font-mono text-fg-muted">{pmt.reference_number}</span>
+                              <span className="font-mono text-fg-muted">{pmt.reference_number || '—'}</span>
                               {pmt.notes && <div className="text-[10px] text-fg-muted mt-0.5 max-w-xs truncate">{pmt.notes}</div>}
                             </td>
                             <td className="py-3 px-4">
@@ -2798,8 +3015,17 @@ export const CreditManagement: React.FC = () => {
                   {(() => {
                     const selectedParty = partyCreditRecords.find((p) => p.id === newPayRetailerId);
                     const matchSet = new Set(selectedParty?.matchIds || (newPayRetailerId ? [newPayRetailerId] : []));
+                    const ordersById = new Map((orders || []).map((o) => [o.id, o]));
                     return invoices
-                      .filter((i) => i.retailer_id && matchSet.has(i.retailer_id) && i.status !== 'PAID')
+                      .filter(
+                        (i) =>
+                          doesInvoiceBelongToPartySet({
+                            invoice: i,
+                            matchIdSet: matchSet,
+                            partyRole: selectedParty?.role,
+                            ordersById,
+                          }) && i.status !== 'PAID'
+                      )
                       .map((i) => {
                         const netTot = getInvoiceNetTotal(i);
                         const due = Math.max(0, netTot - (i.paid_amount || 0));
@@ -2896,7 +3122,7 @@ export const CreditManagement: React.FC = () => {
                   <div className="flex justify-between">
                     <span className="text-fg-muted">Mode &amp; Date:</span>
                     <span className="font-mono font-semibold text-fg">
-                      {reviewingPayment.payment_mode} • {reviewingPayment.payment_date}
+                      {formatHumanPaymentMode(reviewingPayment.payment_mode)} • {formatBestISTDateTime([reviewingPayment.verified_at, reviewingPayment.created_at, reviewingPayment.payment_date])}
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -3352,12 +3578,19 @@ export const CreditManagement: React.FC = () => {
         const normalizeOrderKey = (raw?: string | null) =>
           (raw || '').trim().replace(/^#/, '').replace(/^ord_/, '');
 
+        const ordersById = new Map((orders || []).map((o) => [o.id, o]));
         const partyOrdersAll = orders.filter(
           (o) =>
             matchesParty(o.retailer_id) ||
             (liveParty.role === 'DISTRIBUTOR' &&
               o.created_by_user_id === liveParty.linkedUserId &&
-              (o.channel === 'DISTRIBUTOR' || o.order_source_role === 'DISTRIBUTOR'))
+              (o.channel === 'DISTRIBUTOR' || o.order_source_role === 'DISTRIBUTOR')) ||
+            (liveParty.role === 'COMMISSION_AGENT' &&
+              o.order_source_role !== 'SALES_EXECUTIVE' &&
+              (matchesParty(o.commission_agent_id) ||
+                matchesParty(o.party_id) ||
+                (o.created_by_user_id === liveParty.linkedUserId &&
+                  (o.order_source_role === 'COMMISSION_AGENT' || Boolean(o.commission_agent_id) || !o.retailer_id))))
         );
 
         const findOrderForRef = (orderId?: string | null, orderNumber?: string | null) => {
@@ -3421,7 +3654,14 @@ export const CreditManagement: React.FC = () => {
           }
 
           const linkedOrder = findOrderForRef(le.order_id, le.order_number);
-          const rawDate = le.created_at || linkedOrder?.order_date || '';
+          const rawDate =
+            le.created_at ||
+            linkedPayment?.verified_at ||
+            linkedPayment?.created_at ||
+            linkedPayment?.payment_date ||
+            linkedOrder?.created_at ||
+            linkedOrder?.order_date ||
+            '';
           const debit = Number(le.debit_amount) || 0;
           const credit = Number(le.credit_amount) || 0;
           const badgeClass =
@@ -3433,29 +3673,39 @@ export const CreditManagement: React.FC = () => {
                   ? THEME_CLASSES.badgePending
                   : THEME_CLASSES.badgeAlert;
 
-          const hasPaymentMismatch =
-            linkedPayment &&
-            linkedPayment.submitted_amount != null &&
-            linkedPayment.verified_amount != null &&
-            Math.abs(Number(linkedPayment.verified_amount) - Number(linkedPayment.submitted_amount)) >= 0.01;
-          const mismatchSuffix = hasPaymentMismatch
-            ? ` (Verified ₹${Number(linkedPayment!.verified_amount).toLocaleString('en-IN')} / Submitted ₹${Number(linkedPayment!.submitted_amount).toLocaleString('en-IN')})`
-            : '';
+          const cleanDescription = formatCleanLedgerDescription({
+            entryType: le.entry_type,
+            orderNumber: le.order_number || linkedOrder?.order_number,
+            invoiceNumber: le.invoice_number,
+            creditNoteNumber: le.credit_note_number,
+            paymentMode: linkedPayment?.payment_mode,
+            referenceNumber: linkedPayment?.reference_number || linkedPayment?.utr_number,
+            submittedAmount: linkedPayment?.submitted_amount ?? linkedPayment?.amount,
+            verifiedAmount: linkedPayment?.verified_amount,
+            rawNotes: le.notes,
+          });
 
           statementRows.push({
             id: `pl_${le.id}`,
             rawDate,
-            dateDisplay: rawDate ? getISTDateString(rawDate) : '—',
-            sortTime: rawDate ? new Date(rawDate).getTime() || 0 : 0,
+            dateDisplay: formatBestISTDateTime([
+              le.created_at,
+              linkedPayment?.verified_at,
+              linkedPayment?.created_at,
+              linkedPayment?.payment_date,
+              linkedOrder?.created_at,
+              linkedOrder?.order_date,
+            ]),
+            sortTime: parseTimestampMs(rawDate),
             eventType: le.entry_type,
             refNumber: le.order_number || linkedPayment?.payment_number || le.invoice_number || le.credit_note_number || 'LEDGER',
-            notes: `${le.notes || ''}${mismatchSuffix}`.trim(),
+            notes: cleanDescription,
             debit,
             credit,
             runningBalance: 0,
             linkedOrder,
             badgeClass,
-            statusLabel: linkedOrder ? linkedOrder.status : le.entry_type.replace(/_/g, ' '),
+            statusLabel: linkedOrder ? formatHumanStatus(linkedOrder.status) : formatHumanStatus(le.entry_type),
           });
         });
 
@@ -3471,27 +3721,36 @@ export const CreditManagement: React.FC = () => {
 
           const isCancelled = ord.status === 'CANCELLED';
           const amt = Number(ord.total_amount) || 0;
+          const ordTimestamp = ord.created_at || ord.order_date || '';
           statementRows.push({
             id: `ord_stmt_${ord.id}`,
-            rawDate: ord.order_date || '',
-            dateDisplay: ord.order_date ? getISTDateString(ord.order_date) : '—',
-            sortTime: ord.order_date ? new Date(ord.order_date).getTime() || 0 : 0,
+            rawDate: ordTimestamp,
+            dateDisplay: formatBestISTDateTime([ord.created_at, ord.order_date]),
+            sortTime: parseTimestampMs(ordTimestamp),
             eventType: isCancelled ? 'ORDER_CANCELLED' : 'ORDER_DEBIT',
             refNumber: ord.order_number,
-            notes: isCancelled
-              ? `Cancelled order (${ord.beat_name || 'Standard'}) — credit released`
-              : `Order ${ord.order_number} (${ord.status})`,
+            notes: formatCleanLedgerDescription({
+              entryType: isCancelled ? 'ORDER_CANCELLED' : 'ORDER_DEBIT',
+              orderNumber: ord.order_number,
+            }),
             debit: isCancelled ? 0 : amt,
             credit: 0,
             runningBalance: 0,
             linkedOrder: ord,
             badgeClass: isCancelled ? THEME_CLASSES.badgeNeutral : THEME_CLASSES.badgeAlert,
-            statusLabel: ord.status,
+            statusLabel: formatHumanStatus(ord.status),
           });
         });
 
         // Add standalone Invoices (with no backing order) or un-posted approved Credit Notes
-        const openAndAllInvoices = invoices.filter((i) => matchesParty(i.retailer_id));
+        const openAndAllInvoices = invoices.filter((i) =>
+          doesInvoiceBelongToPartySet({
+            invoice: i,
+            matchIdSet,
+            partyRole: liveParty.role,
+            ordersById,
+          })
+        );
         openAndAllInvoices.forEach((inv) => {
           const orderCovered =
             (inv.order_id && coveredOrderKeys.has(normalizeOrderKey(inv.order_id))) ||
@@ -3499,20 +3758,24 @@ export const CreditManagement: React.FC = () => {
 
           if (!orderCovered) {
             const netAmt = getInvoiceNetTotal(inv);
+            const invTimestamp = inv.verified_at || inv.invoice_date || '';
             statementRows.push({
               id: `inv_stmt_${inv.id}`,
-              rawDate: inv.invoice_date || '',
-              dateDisplay: inv.invoice_date ? getISTDateString(inv.invoice_date) : '—',
-              sortTime: inv.invoice_date ? new Date(inv.invoice_date).getTime() || 0 : 0,
+              rawDate: invTimestamp,
+              dateDisplay: formatBestISTDateTime([inv.verified_at, inv.invoice_date]),
+              sortTime: parseTimestampMs(invTimestamp),
               eventType: 'INVOICE_DEBIT',
               refNumber: inv.invoice_number,
-              notes: `Standalone ${inv.invoice_type} invoice`,
+              notes: formatCleanLedgerDescription({
+                entryType: 'INVOICE_DEBIT',
+                invoiceNumber: inv.invoice_number,
+              }),
               debit: inv.gross_amount ?? netAmt,
               credit: 0,
               runningBalance: 0,
               linkedOrder: null,
               badgeClass: THEME_CLASSES.badgeAlert,
-              statusLabel: inv.status,
+              statusLabel: formatHumanStatus(inv.status),
             });
           }
 
@@ -3523,20 +3786,26 @@ export const CreditManagement: React.FC = () => {
             !(inv.credit_note_number && coveredCreditNotes.has(inv.credit_note_number))
           ) {
             const cnAmt = Number(inv.credit_note_discount_amount) || 0;
+            const cnTimestamp = inv.verified_at || inv.invoice_date || '';
             statementRows.push({
               id: `cn_stmt_${inv.id}`,
-              rawDate: inv.verified_at || inv.invoice_date || '',
-              dateDisplay: getISTDateString(inv.verified_at || inv.invoice_date),
-              sortTime: new Date(inv.verified_at || inv.invoice_date || 0).getTime() || 0,
+              rawDate: cnTimestamp,
+              dateDisplay: formatBestISTDateTime([inv.verified_at, inv.invoice_date]),
+              sortTime: parseTimestampMs(cnTimestamp),
               eventType: 'CREDIT_NOTE_DISCOUNT',
               refNumber: inv.credit_note_number || inv.invoice_number,
-              notes: `${inv.credit_note_reason || 'Approved Credit Note Discount'} on ${inv.invoice_number}`,
+              notes: formatCleanLedgerDescription({
+                entryType: 'CREDIT_NOTE_DISCOUNT',
+                creditNoteNumber: inv.credit_note_number,
+                invoiceNumber: inv.invoice_number,
+                reason: inv.credit_note_reason,
+              }),
               debit: 0,
               credit: cnAmt,
               runningBalance: 0,
               linkedOrder: findOrderForRef(inv.order_id, null),
               badgeClass: THEME_CLASSES.badgeBrand,
-              statusLabel: 'APPROVED CN',
+              statusLabel: 'Approved CN',
             });
           }
         });
@@ -3553,31 +3822,32 @@ export const CreditManagement: React.FC = () => {
             if (coveredPaymentIds.has(pay.id) || (pay.payment_number && coveredPaymentIds.has(pay.payment_number))) {
               return;
             }
-            const rawDate = pay.verified_at || pay.payment_date || '';
+            const rawDate = pay.verified_at || pay.created_at || pay.payment_date || '';
             const submittedAmt = Number(pay.submitted_amount ?? pay.amount ?? 0);
             const verifiedAmt = pay.verified_amount != null ? Number(pay.verified_amount) : Number(pay.amount || 0);
-            const hasMismatch = pay.submitted_amount != null && Math.abs(verifiedAmt - submittedAmt) >= 0.01;
-            const mismatchText = hasMismatch
-              ? ` • Verified ₹${verifiedAmt.toLocaleString('en-IN')} (Submitted ₹${submittedAmt.toLocaleString('en-IN')})`
-              : '';
             statementRows.push({
               id: `pay_stmt_${pay.id}`,
               rawDate,
-              dateDisplay: rawDate ? getISTDateString(rawDate) : '—',
-              sortTime: rawDate ? new Date(rawDate).getTime() || 0 : 0,
+              dateDisplay: formatBestISTDateTime([pay.verified_at, pay.created_at, pay.payment_date]),
+              sortTime: parseTimestampMs(rawDate),
               eventType: 'PAYMENT_CREDIT',
               refNumber: pay.payment_number,
-              notes: `${pay.payment_mode}${pay.reference_number ? ` • Ref ${pay.reference_number}` : ''}${mismatchText}`,
+              notes: formatCleanPaymentDescription({
+                paymentMode: pay.payment_mode,
+                referenceNumber: pay.reference_number || pay.utr_number,
+                submittedAmount: pay.submitted_amount != null ? submittedAmt : undefined,
+                verifiedAmount: verifiedAmt,
+              }),
               debit: 0,
               credit: verifiedAmt,
               runningBalance: 0,
               linkedOrder: null,
               badgeClass: THEME_CLASSES.badgeSuccess,
-              statusLabel: 'VERIFIED',
+              statusLabel: 'Verified',
             });
           });
 
-        // Sort chronologically ascending and compute signed Running Balance (allows negative advance credit)
+        // Step 1: Sort strictly oldest -> newest to compute accurate signed Running Balance
         statementRows.sort((a, b) => {
           if (a.sortTime !== b.sortTime) return a.sortTime - b.sortTime;
           if (a.debit !== b.debit) return b.debit - a.debit;
@@ -3590,13 +3860,16 @@ export const CreditManagement: React.FC = () => {
           row.runningBalance = running;
         });
 
-        const filteredStatementRows = statementRows.filter((row) => {
-          if (!isWithinLedgerDates(row.rawDate)) return false;
-          if (ledgerDispatchDateFilter || ledgerDispatchStatusFilter !== 'ALL') {
-            return matchesOrderDispatchFilters(row.linkedOrder);
-          }
-          return true;
-        });
+        // Step 2: Filter, then display strictly newest on top (top row's balance matches closing balance)
+        const filteredStatementRows = statementRows
+          .filter((row) => {
+            if (!isWithinLedgerDates(row.rawDate)) return false;
+            if (ledgerDispatchDateFilter || ledgerDispatchStatusFilter !== 'ALL') {
+              return matchesOrderDispatchFilters(row.linkedOrder);
+            }
+            return true;
+          })
+          .reverse();
 
         return (
           <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
@@ -3752,20 +4025,20 @@ export const CreditManagement: React.FC = () => {
                             key={row.id}
                             className={`${THEME_CLASSES.tableRow} ${row.eventType === 'PAYMENT_CREDIT' ? 'bg-success-subtle/20' : row.eventType === 'ORDER_CANCELLED' ? 'opacity-70' : ''}`}
                           >
-                            <td className="py-2 px-3 text-fg-muted whitespace-nowrap">{row.dateDisplay}</td>
+                            <td className="py-2 px-3 text-fg-muted whitespace-nowrap tabular-nums">{row.dateDisplay}</td>
                             <td className="py-2 px-3 font-sans">
-                              <span className={row.badgeClass}>{row.eventType}</span>
+                              <span className={row.badgeClass}>{formatHumanStatus(row.eventType)}</span>
                             </td>
                             <td className="py-2 px-3 font-bold text-fg whitespace-nowrap">{row.refNumber}</td>
                             <td className="py-2 px-3 font-sans text-fg max-w-xs">
                               <div className="truncate" title={row.notes}>{row.notes || row.statusLabel}</div>
                               {row.linkedOrder && row.linkedOrder.status !== 'CANCELLED' && (
-                                <div className="text-[10px] text-fg-muted font-mono">
-                                  {row.linkedOrder.status}
+                                <div className="text-[10px] text-fg-muted font-mono tabular-nums">
+                                  {formatHumanStatus(row.linkedOrder.status)}
                                   {row.linkedOrder.dispatched_at
-                                    ? ` • Dispatched ${getISTDateString(row.linkedOrder.dispatched_at)}`
+                                    ? ` · Dispatched ${formatISTDateTime(row.linkedOrder.dispatched_at)}`
                                     : ['CONFIRMED', 'PUNCHED_TO_PRINCIPAL', 'APPROVED', 'DISPATCHED', 'INVOICED', 'DELIVERED'].includes(row.linkedOrder.status)
-                                      ? ` • Batch ${getOrderEffectiveDispatchDate(row.linkedOrder)}`
+                                      ? ` · Batch ${formatISTDateOnly(getOrderEffectiveDispatchDate(row.linkedOrder))}`
                                       : ''}
                                 </div>
                               )}
@@ -3803,7 +4076,7 @@ export const CreditManagement: React.FC = () => {
       })()}
 
       {/* MODAL 6: ADJUST PARTY CREDIT LIMIT (FIRESTORE SYNCED) */}
-      {adjustingParty && (
+      {adjustingParty && canManageCreditLimitsAndParties && (
         <div className={THEME_CLASSES.modalBackdrop}>
           <div className={`${THEME_CLASSES.modalPanel} w-full max-w-md p-6 text-fg space-y-4`}>
             <div className="flex items-center justify-between pb-3 border-b border-border">
@@ -3880,7 +4153,7 @@ export const CreditManagement: React.FC = () => {
       )}
 
       {/* MODAL 7: CONFIRM REMOVE PARTY FROM CREDIT GATE */}
-      {removingParty && (
+      {removingParty && canManageCreditLimitsAndParties && (
         <div className={THEME_CLASSES.modalBackdrop}>
           <div className={`${THEME_CLASSES.modalPanel} border-destructive-border w-full max-w-md p-6 text-fg space-y-4`}>
             <div className="flex items-center justify-between pb-3 border-b border-border">
@@ -3945,9 +4218,9 @@ export const CreditManagement: React.FC = () => {
         const liveRepSummary =
           salesRepSummaries.find((r) => r.rep.id === selectedRepForLedger.rep.id) ||
           selectedRepForLedger;
-        const repEntries = (salesRepRemittanceLedger || [])
-          .filter((e) => e.sales_rep_id === liveRepSummary.rep.id)
-          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        const repEntries = sortNewestFirst(
+          (salesRepRemittanceLedger || []).filter((e) => e.sales_rep_id === liveRepSummary.rep.id)
+        );
 
         return (
           <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
@@ -4020,8 +4293,8 @@ export const CreditManagement: React.FC = () => {
                     ) : (
                       repEntries.map((entry) => (
                         <tr key={entry.id} className={THEME_CLASSES.tableRow}>
-                          <td className="py-2 px-3 text-fg-muted">
-                            {(entry.created_at || '').split('T')[0]}
+                          <td className="py-2 px-3 text-fg-muted whitespace-nowrap tabular-nums">
+                            {formatISTDateTime(entry.created_at)}
                           </td>
                           <td className="py-2 px-3 font-sans">
                             <span
@@ -4031,7 +4304,7 @@ export const CreditManagement: React.FC = () => {
                                   : THEME_CLASSES.badgePending
                               }
                             >
-                              {entry.entry_type}
+                              {formatHumanStatus(entry.entry_type)}
                             </span>
                           </td>
                           <td className="py-2 px-3 font-sans text-fg max-w-xs truncate">

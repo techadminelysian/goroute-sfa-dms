@@ -9,6 +9,13 @@ import {
 } from '../../utils/stockAvailability';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import {
+  formatBestISTDateTime,
+  formatHumanPaymentMode,
+  formatHumanRole,
+  formatISTDateTime,
+  sortNewestFirst,
+} from '../../utils/dateFormat';
+import {
   CheckCircle2,
   XCircle,
   Clock,
@@ -128,27 +135,27 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
         : mpCounts;
 
   const filteredRequests = useMemo(() => {
-    return [...creditNoteRequests]
-      .filter((r) => (statusFilter === 'ALL' ? true : r.status === statusFilter))
-      .sort((a, b) => new Date(b.requested_at).getTime() - new Date(a.requested_at).getTime());
+    return sortNewestFirst(
+      creditNoteRequests.filter((r) => (statusFilter === 'ALL' ? true : r.status === statusFilter))
+    );
   }, [creditNoteRequests, statusFilter]);
 
   const filteredStockCorrections = useMemo(() => {
-    return [...stockCorrectionRequests]
-      .filter((r) => (statusFilter === 'ALL' ? true : r.status === statusFilter))
-      .sort((a, b) => new Date(b.requested_at).getTime() - new Date(a.requested_at).getTime());
+    return sortNewestFirst(
+      stockCorrectionRequests.filter((r) => (statusFilter === 'ALL' ? true : r.status === statusFilter))
+    );
   }, [stockCorrectionRequests, statusFilter]);
 
   const filteredMarginPayouts = useMemo(() => {
-    return [...marginPayoutRequests]
-      .filter((r) => {
+    return sortNewestFirst(
+      marginPayoutRequests.filter((r) => {
         if (statusFilter === 'ALL') return true;
         if (statusFilter === 'APPROVED') {
           return r.status === 'APPROVED_FOR_PAYOUT' || r.status === 'PAID';
         }
         return r.status === statusFilter;
       })
-      .sort((a, b) => new Date(b.requested_at).getTime() - new Date(a.requested_at).getTime());
+    );
   }, [marginPayoutRequests, statusFilter]);
 
   if (!isApprover) {
@@ -419,8 +426,8 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
             <p className="text-xs text-fg-muted mt-0.5 max-w-3xl">
               {queueSection === 'CREDIT_NOTES' ? (
                 <>
-                  Every invoice-time discount and post-invoice Credit Note (regardless of creator role) enters{' '}
-                  <strong className="text-warning-fg">Pending Admin Approval</strong> without modifying invoice totals or Customer Account Ledger balances until explicitly approved by an Admin or Sub-Admin.
+                  Every invoice discount and post-invoice Credit Note enters{' '}
+                  <strong className="text-warning-fg">Pending Admin Approval</strong>.
                 </>
               ) : queueSection === 'STOCK_CORRECTIONS' ? (
                 <>
@@ -536,10 +543,10 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
                       <div className="text-[11px] text-fg-muted flex flex-wrap items-center gap-2">
                         <span className="inline-flex items-center gap-1">
                           <UserCheck size={12} className="text-fg-subtle" />
-                          Requested by <strong className="text-fg">{req.requested_by_name}</strong> ({req.requested_by_role})
+                          Requested by <strong className="text-fg">{req.requested_by_name}</strong> ({formatHumanRole(req.requested_by_role)})
                         </span>
                         <span>•</span>
-                        <span className="font-mono tabular-nums">{req.requested_at.replace('T', ' ').slice(0, 16)}</span>
+                        <span className="font-mono tabular-nums">{formatISTDateTime(req.requested_at)}</span>
                       </div>
                     </div>
 
@@ -643,8 +650,8 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
                       <span>
                         {isApproved ? 'Approved' : 'Rejected'} by{' '}
                         <strong className="text-fg">{req.reviewed_by_name || 'Admin'}</strong> (
-                        {req.reviewed_by_role || 'ADMIN'}) on{' '}
-                        <span className="font-mono tabular-nums">{(req.reviewed_at || req.updated_at || req.requested_at).replace('T', ' ').slice(0, 16)}</span>
+                        {formatHumanRole(req.reviewed_by_role, 'Admin')}) on{' '}
+                        <span className="font-mono tabular-nums">{formatBestISTDateTime([req.reviewed_at, req.updated_at, req.requested_at])}</span>
                       </span>
                       {req.rejection_reason && (
                         <span className="text-destructive-fg font-semibold">
@@ -759,10 +766,10 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
                       <div className="text-[11px] text-fg-muted flex flex-wrap items-center gap-2">
                         <span className="inline-flex items-center gap-1">
                           <UserCheck size={12} className="text-fg-subtle" />
-                          Requested by <strong className="text-fg">{req.requested_by_name}</strong> ({req.requested_by_role || 'DISPATCHER'})
+                          Requested by <strong className="text-fg">{req.requested_by_name}</strong> ({formatHumanRole(req.requested_by_role, 'Dispatcher')})
                         </span>
                         <span>•</span>
-                        <span className="font-mono tabular-nums">{req.requested_at.replace('T', ' ').slice(0, 16)}</span>
+                        <span className="font-mono tabular-nums">{formatISTDateTime(req.requested_at)}</span>
                       </div>
                     </div>
 
@@ -886,8 +893,8 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
                       <span>
                         {isApproved ? 'Approved' : 'Rejected'} by{' '}
                         <strong className="text-fg">{req.reviewed_by_name || 'Admin'}</strong> (
-                        {req.reviewed_by_role || 'ADMIN'}) on{' '}
-                        <span className="font-mono tabular-nums">{(req.reviewed_at || req.updated_at || req.requested_at).replace('T', ' ').slice(0, 16)}</span>
+                        {formatHumanRole(req.reviewed_by_role, 'Admin')}) on{' '}
+                        <span className="font-mono tabular-nums">{formatBestISTDateTime([req.reviewed_at, req.updated_at, req.requested_at])}</span>
                       </span>
                       {req.rejection_reason && (
                         <span className="text-destructive-fg font-semibold">
@@ -965,10 +972,10 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
                       <div className="text-[11px] text-fg-muted flex flex-wrap items-center gap-2">
                         <span className="inline-flex items-center gap-1">
                           <UserCheck size={12} className="text-fg-subtle" />
-                          Initiated by <strong className="text-fg">{req.requested_by_name}</strong> ({req.requested_by_role || 'ACCOUNTANT'})
+                          Initiated by <strong className="text-fg">{req.requested_by_name}</strong> ({formatHumanRole(req.requested_by_role, 'Accountant')})
                         </span>
                         <span>•</span>
-                        <span className="font-mono tabular-nums">{req.requested_at.replace('T', ' ').slice(0, 16)}</span>
+                        <span className="font-mono tabular-nums">{formatISTDateTime(req.requested_at)}</span>
                       </div>
                     </div>
 
@@ -1095,12 +1102,12 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
                       <span>
                         {req.status === 'REJECTED' ? 'Rejected' : 'Approved'} by{' '}
                         <strong className="text-fg">{req.reviewed_by_name || 'Admin'}</strong> (
-                        {req.reviewed_by_role || 'ADMIN'})
-                        {req.reviewed_at ? ` on ${req.reviewed_at.replace('T', ' ').slice(0, 16)}` : ''}
+                        {formatHumanRole(req.reviewed_by_role, 'Admin')})
+                        {req.reviewed_at ? ` · ${formatISTDateTime(req.reviewed_at)}` : ''}
                       </span>
                       {req.status === 'PAID' && (
-                        <span className="font-mono font-semibold text-success-fg">
-                          Disbursed via {req.payout_mode} • UTR: {req.utr_number} ({req.payout_date})
+                        <span className="font-mono font-semibold text-success-fg tabular-nums">
+                          Disbursed via {formatHumanPaymentMode(req.payout_mode)} • UTR: {req.utr_number} · {formatBestISTDateTime([req.paid_at, req.payout_date])}
                         </span>
                       )}
                       {req.rejection_reason && (

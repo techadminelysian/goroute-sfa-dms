@@ -14,8 +14,11 @@ import {
   CRATE_HIGH_DEFICIT_THRESHOLD,
 } from '../../types';
 import { KPICard } from '../common/KPICard';
+import { PageHeader } from '../common/PageHeader';
 import { CompanyLogo } from '../common/CompanyLogo';
 import { TablePagination, AllowedPageSize } from '../common/TablePagination';
+import { formatINR, formatSignedUnits } from '../../utils/currency';
+import { InterDepotTransferPanel } from './InterDepotTransferPanel';
 import {
   Boxes,
   Warehouse,
@@ -23,6 +26,8 @@ import {
   ShieldCheck,
   ArrowUpRight,
   ArrowDownRight,
+  ArrowRightLeft,
+  Upload,
   AlertCircle,
   Search,
   CheckCircle2,
@@ -58,12 +63,22 @@ import { CrateTrackingSection } from './CrateTrackingSection';
 import {
   resolveDispatchPointSupervisor,
   resolveOrderPrimaryDispatchPointId,
+  UNMAPPED_DISPATCH_POINT_ID,
 } from '../../utils/dispatchRouting';
 import {
+  getISTDateString,
   getOrderEffectiveDispatchDate,
   getTodayISTDateString,
   getTomorrowISTDateString,
 } from '../../utils/dispatchBatching';
+import {
+  formatBestISTDateTime,
+  formatHumanRole,
+  formatHumanStatus,
+  formatISTDateOnly,
+  formatISTDateTime,
+  sortNewestFirst,
+} from '../../utils/dateFormat';
 import {
   getStockLedgerEntrySignedDelta,
   isStockAdditionEntry,
@@ -109,9 +124,9 @@ export const InventoryTally: React.FC = () => {
     }
   }, [dispatchPoints, selectedDpId]);
 
-  // Module Sub-Tab View: 'DELIVERY_ENTRY' | 'INWARD' | 'SNAPSHOT' | 'OUTWARD' | 'HISTORY' | 'CRATES'
+  // Module Sub-Tab View: 'DELIVERY_ENTRY' | 'INWARD' | 'TRANSFERS' | 'SNAPSHOT' | 'OUTWARD' | 'HISTORY' | 'CRATES'
   const [activeSubTab, setActiveSubTab] = useState<
-    'DELIVERY_ENTRY' | 'INWARD' | 'SNAPSHOT' | 'OUTWARD' | 'HISTORY' | 'CRATES'
+    'DELIVERY_ENTRY' | 'INWARD' | 'TRANSFERS' | 'SNAPSHOT' | 'OUTWARD' | 'HISTORY' | 'CRATES'
   >(activeRole === 'BILLING' || activeRole === 'ORDER_PUNCHER' ? 'DELIVERY_ENTRY' : 'SNAPSHOT');
 
   // Offline Sheet & Delivery Entry State
@@ -129,6 +144,10 @@ export const InventoryTally: React.FC = () => {
   const [modalCratesIssued, setModalCratesIssued] = useState<number>(0);
   const [modalCratesReturned, setModalCratesReturned] = useState<number>(0);
   const [modalNotes, setModalNotes] = useState('');
+  const [modalLineDeliveredQty, setModalLineDeliveredQty] = useState<Record<string, number>>({});
+  const [modalShortDeliveryReason, setModalShortDeliveryReason] = useState('');
+  const [modalProofPhotoUrl, setModalProofPhotoUrl] = useState('');
+  const [modalDeliveryError, setModalDeliveryError] = useState<string | null>(null);
   const [deliveryBanner, setDeliveryBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [pendingOutwardConfirm, setPendingOutwardConfirm] = useState<{
     qty: number;
@@ -137,11 +156,17 @@ export const InventoryTally: React.FC = () => {
     recipientName: string;
   } | null>(null);
 
-  // Principle PO Inward Docking Modal State
+  // Principal PO Inward Docking Modal State
   const [inwardingPO, setInwardingPO] = useState<any | null>(null);
+  const [poDockDpId, setPoDockDpId] = useState('');
   const [poDockChallan, setPoDockChallan] = useState('');
   const [poDockVehicle, setPoDockVehicle] = useState('');
   const [poDockNotes, setPoDockNotes] = useState('');
+  const [poDockVarianceReason, setPoDockVarianceReason] = useState('');
+  const [poSkuActuals, setPoSkuActuals] = useState<Record<string, number>>({});
+  const [poSkuReasons, setPoSkuReasons] = useState<Record<string, string>>({});
+  const [poDockChallanPhoto, setPoDockChallanPhoto] = useState('');
+  const [poDockError, setPoDockError] = useState<string | null>(null);
 
   // Search & Filters for History
   const [searchQuery, setSearchQuery] = useState('');
@@ -165,25 +190,26 @@ export const InventoryTally: React.FC = () => {
   const [disputeReasonText, setDisputeReasonText] = useState('');
 
   // --- FORM STATE: INWARD CAPTURE ---
-  const [inwardCompanyId, setInwardCompanyId] = useState<string>(companies[0]?.id || 'comp_brit');
-  const [inwardSkuId, setInwardSkuId] = useState<string>(skus[0]?.id || 'sku_brit_1');
-  const [inwardActualQty, setInwardActualQty] = useState<number>(1000);
-  const [inwardExpectedQty, setInwardExpectedQty] = useState<number>(1000);
-  const [inwardChallanRef, setInwardChallanRef] = useState<string>('CH-BRIT-2025-102');
-  const [inwardVehicleNo, setInwardVehicleNo] = useState<string>('HR-38-X-9012');
-  const [inwardNotes, setInwardNotes] = useState<string>('Physical consignment count verified at dock.');
+  const [inwardLinkedPoId, setInwardLinkedPoId] = useState<string>('');
+  const [inwardCompanyId, setInwardCompanyId] = useState<string>(companies[0]?.id || '');
+  const [inwardSkuId, setInwardSkuId] = useState<string>(skus[0]?.id || '');
+  const [inwardActualQty, setInwardActualQty] = useState<number>(0);
+  const [inwardExpectedQty, setInwardExpectedQty] = useState<number>(0);
+  const [inwardChallanRef, setInwardChallanRef] = useState<string>('');
+  const [inwardVehicleNo, setInwardVehicleNo] = useState<string>('');
+  const [inwardNotes, setInwardNotes] = useState<string>('');
 
   // --- FORM STATE: OUTWARD CAPTURE ---
   const [outwardRecipientType, setOutwardRecipientType] = useState<RecipientType>('COMMISSION_AGENT');
   const [outwardRecipientId, setOutwardRecipientId] = useState<string>(retailers[0]?.id || '');
-  const [outwardRecipientCustomName, setOutwardRecipientCustomName] = useState<string>('Agent Amit Kumar (Route 01)');
-  const [outwardCompanyId, setOutwardCompanyId] = useState<string>(companies[0]?.id || 'comp_brit');
-  const [outwardSkuId, setOutwardSkuId] = useState<string>(skus[0]?.id || 'sku_brit_1');
-  const [outwardQty, setOutwardQty] = useState<number>(200);
-  const [outwardVehicleNo, setOutwardVehicleNo] = useState<string>('DL-1L-AA-4411');
+  const [outwardRecipientCustomName, setOutwardRecipientCustomName] = useState<string>('');
+  const [outwardCompanyId, setOutwardCompanyId] = useState<string>(companies[0]?.id || '');
+  const [outwardSkuId, setOutwardSkuId] = useState<string>(skus[0]?.id || '');
+  const [outwardQty, setOutwardQty] = useState<number>(0);
+  const [outwardVehicleNo, setOutwardVehicleNo] = useState<string>('');
   const [outwardLinkedOrderId, setOutwardLinkedOrderId] = useState<string>('');
-  const [outwardRefDocId, setOutwardRefDocId] = useState<string>('DISP-GATE-2025-881');
-  const [outwardNotes, setOutwardNotes] = useState<string>('Stock handed over for GT route distribution.');
+  const [outwardRefDocId, setOutwardRefDocId] = useState<string>('');
+  const [outwardNotes, setOutwardNotes] = useState<string>('');
 
   // Current effective SKU selections
   const effectiveInwardSkuId =
@@ -204,20 +230,20 @@ export const InventoryTally: React.FC = () => {
   // Current Stock Ledger for this Depot
   const depotLedger = stockLedger.filter((s) => s.dispatch_point_id === selectedDpId);
 
-  // Today's Date String (YYYY-MM-DD)
-  const todayStr = new Date().toISOString().split('T')[0];
+  // Today's Date String (YYYY-MM-DD in IST)
+  const todayStr = getTodayISTDateString();
 
   // Stock Balance Calculations per SKU at Selected Depot
+  // Sum all signed deltas first and clamp once at the end so unsorted Firestore snapshots never erase DISPATCH_OUT / CLOSING_TRANSFER_OUT
   const stockBalanceMap: Record<string, number> = {};
   const inwardTodayMap: Record<string, number> = {};
   const outwardTodayMap: Record<string, number> = {};
 
   depotLedger.forEach((st) => {
-    const isToday = st.timestamp.startsWith(todayStr);
-    const curr = stockBalanceMap[st.sku_id] || 0;
+    const isToday = getISTDateString(st.timestamp) === todayStr;
     const signedDelta = getStockLedgerEntrySignedDelta(st);
 
-    stockBalanceMap[st.sku_id] = Math.max(0, curr + signedDelta);
+    stockBalanceMap[st.sku_id] = (stockBalanceMap[st.sku_id] || 0) + signedDelta;
     if (isToday) {
       if (signedDelta > 0) {
         inwardTodayMap[st.sku_id] = (inwardTodayMap[st.sku_id] || 0) + signedDelta;
@@ -226,6 +252,15 @@ export const InventoryTally: React.FC = () => {
       }
     }
   });
+
+  Object.keys(stockBalanceMap).forEach((skuId) => {
+    stockBalanceMap[skuId] = Math.max(0, stockBalanceMap[skuId]);
+  });
+
+  const resolveEffectiveOrderDpId = (ord: Order): string =>
+    ord.dispatch_point_id && ord.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
+      ? ord.dispatch_point_id
+      : resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints);
 
   // KPI Summaries
   const totalInwardTodayQty = Object.values(inwardTodayMap).reduce((a, b) => a + b, 0);
@@ -244,31 +279,33 @@ export const InventoryTally: React.FC = () => {
   const totalVariancesCount = depotLedger.filter((st) => (st.variance_quantity || 0) !== 0).length;
 
   // Orders awaiting Delivery confirmation (Confirmed / Dispatched via Offline Sheet or Mobile Dispatcher)
-  const pendingDeliveryOrders = orders.filter((o) => {
-    const eligible =
-      o.status === 'CONFIRMED' ||
-      o.status === 'DISPATCHED' ||
-      o.status === 'PUNCHED_TO_PRINCIPAL' ||
-      o.status === 'PRINCIPAL_DISPATCHED' ||
-      o.status === 'APPROVED';
-    if (!eligible) return false;
-    if (deliveryDpScope === 'SELECTED' && selectedDpId) {
-      const resolvedDp = resolveOrderPrimaryDispatchPointId(o, companies, skus, dispatchPoints);
-      if (resolvedDp !== selectedDpId) return false;
-    }
-    const effDate = getOrderEffectiveDispatchDate(o);
-    if (deliveryBatchFilter === 'TOMORROW' && effDate !== getTomorrowISTDateString()) return false;
-    if (deliveryBatchFilter === 'TODAY' && effDate !== getTodayISTDateString()) return false;
-    if (deliverySearch.trim()) {
-      const q = deliverySearch.toLowerCase();
-      return (
-        o.order_number.toLowerCase().includes(q) ||
-        o.retailer_name_raw.toLowerCase().includes(q) ||
-        (o.commission_agent_name || '').toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+  const pendingDeliveryOrders = sortNewestFirst(
+    orders.filter((o) => {
+      const eligible =
+        o.status === 'CONFIRMED' ||
+        o.status === 'DISPATCHED' ||
+        o.status === 'PUNCHED_TO_PRINCIPAL' ||
+        o.status === 'PRINCIPAL_DISPATCHED' ||
+        o.status === 'APPROVED';
+      if (!eligible) return false;
+      if (deliveryDpScope === 'SELECTED' && selectedDpId) {
+        const resolvedDp = resolveEffectiveOrderDpId(o);
+        if (resolvedDp !== selectedDpId) return false;
+      }
+      const effDate = getOrderEffectiveDispatchDate(o);
+      if (deliveryBatchFilter === 'TOMORROW' && effDate !== getTomorrowISTDateString()) return false;
+      if (deliveryBatchFilter === 'TODAY' && effDate !== getTodayISTDateString()) return false;
+      if (deliverySearch.trim()) {
+        const q = deliverySearch.toLowerCase();
+        return (
+          o.order_number.toLowerCase().includes(q) ||
+          o.retailer_name_raw.toLowerCase().includes(q) ||
+          (o.commission_agent_name || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    })
+  );
 
   const totalDeliveryPages = Math.max(1, Math.ceil(pendingDeliveryOrders.length / deliveryOrdersPageSize));
   const safeDeliveryPage = Math.min(deliveryOrdersPage, totalDeliveryPages);
@@ -283,29 +320,31 @@ export const InventoryTally: React.FC = () => {
     }
   }, [deliveryOrdersPage, totalDeliveryPages]);
 
-  const recentlyDeliveredOrders = orders
-    .filter((o) => o.status === 'DELIVERED')
-    .slice(0, 8);
+  const recentlyDeliveredOrders = sortNewestFirst(
+    orders.filter((o) => o.status === 'DELIVERED')
+  ).slice(0, 8);
 
   // Filtered History Entries
-  const filteredHistory = depotLedger.filter((st) => {
-    if (historyFilterType !== 'ALL' && st.entry_type !== historyFilterType) return false;
-    if (historyFilterCompany !== 'ALL' && st.company_id !== historyFilterCompany) return false;
-    if (historyFilterAck !== 'ALL' && st.ack_status !== historyFilterAck) return false;
+  const filteredHistory = sortNewestFirst(
+    depotLedger.filter((st) => {
+      if (historyFilterType !== 'ALL' && st.entry_type !== historyFilterType) return false;
+      if (historyFilterCompany !== 'ALL' && st.company_id !== historyFilterCompany) return false;
+      if (historyFilterAck !== 'ALL' && st.ack_status !== historyFilterAck) return false;
 
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const sku = skus.find((s) => s.id === st.sku_id);
-      return (
-        st.reference_doc_id.toLowerCase().includes(q) ||
-        (st.vehicle_number || '').toLowerCase().includes(q) ||
-        (st.recipient_name || '').toLowerCase().includes(q) ||
-        (sku?.name || '').toLowerCase().includes(q) ||
-        st.notes.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        const sku = skus.find((s) => s.id === st.sku_id);
+        return (
+          st.reference_doc_id.toLowerCase().includes(q) ||
+          (st.vehicle_number || '').toLowerCase().includes(q) ||
+          (st.recipient_name || '').toLowerCase().includes(q) ||
+          (sku?.name || '').toLowerCase().includes(q) ||
+          st.notes.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    })
+  );
 
   // --- HANDLER: SUBMIT INWARD ---
   const handleInwardSubmit = (e: React.FormEvent) => {
@@ -364,17 +403,29 @@ export const InventoryTally: React.FC = () => {
     });
 
     // Reset Form
-    setInwardActualQty(1000);
-    setInwardExpectedQty(1000);
+    setInwardLinkedPoId('');
+    setInwardActualQty(0);
+    setInwardExpectedQty(0);
+    setInwardChallanRef('');
+    setInwardVehicleNo('');
     setInwardNotes('');
     setActiveSubTab('SNAPSHOT');
   };
 
   const commitOutwardEntry = (effectiveSkuId: string, recipientName: string) => {
+    const linkedOrder = outwardLinkedOrderId
+      ? orders.find((o) => o.id === outwardLinkedOrderId)
+      : undefined;
+    const targetDpId = linkedOrder
+      ? (linkedOrder.dispatch_point_id && linkedOrder.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
+          ? linkedOrder.dispatch_point_id
+          : resolveOrderPrimaryDispatchPointId(linkedOrder, companies, skus, dispatchPoints) || selectedDpId)
+      : selectedDpId;
+
     const newEntry: StockLedgerEntry = {
       id: `stk_out_${Date.now()}`,
       tenant_id: activeTenant.id,
-      dispatch_point_id: selectedDpId,
+      dispatch_point_id: targetDpId,
       company_id: outwardCompanyId,
       sku_id: effectiveSkuId,
       entry_type: 'DISPATCH_OUT',
@@ -442,6 +493,11 @@ export const InventoryTally: React.FC = () => {
       if (ret) rName = ret.name;
     }
 
+    if (!Number.isFinite(Number(outwardQty)) || Number(outwardQty) <= 0) {
+      setDeliveryBanner({ type: 'error', text: 'Enter an outward quantity greater than 0.' });
+      return;
+    }
+
     const availableStock = stockBalanceMap[effectiveSkuId] || 0;
     if (outwardQty > availableStock) {
       setPendingOutwardConfirm({
@@ -471,7 +527,7 @@ export const InventoryTally: React.FC = () => {
       addStockLedgerEntry({
         id: `stk_out_ord_${order.id}_${line.sku_id}`,
         tenant_id: activeTenant.id,
-        dispatch_point_id: selectedDpId,
+        dispatch_point_id: resolveEffectiveOrderDpId(order) || selectedDpId,
         company_id: sku?.company_id || order.company_id,
         sku_id: line.sku_id,
         entry_type: 'DISPATCH_OUT',
@@ -516,7 +572,7 @@ export const InventoryTally: React.FC = () => {
     if (ackModalMode === 'SIGNATURE') {
       sigSvg = signatureDataUrl || 'SVG_SIGNATURE_CAPTURED';
     } else if (ackModalMode === 'PHOTO') {
-      proofUrl = paperPhotoInput || 'PAPER_SLIP_PHOTO_REF_88192.jpg';
+      proofUrl = paperPhotoInput.trim();
     }
 
     updateStockLedgerAck(
@@ -560,46 +616,36 @@ export const InventoryTally: React.FC = () => {
     });
   };
 
-  const dispatcherAlerts = workflowNotifications.filter(
-    (n) => !n.is_read && ((n.target_roles as string[]).includes('DISPATCHER') || (n.target_roles as string[]).includes('ALL'))
-  );
-
   return (
     <div className="space-y-6">
-      {/* Header & Role Scope Callout */}
-      <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-success-fg uppercase tracking-wider mb-1">
-            <Warehouse size={16} /> Dispatcher Depot Control Hub — Location: {currentDepot.name}
-            {currentDepot?.is_central_warehouse && (
-              <span className={THEME_CLASSES.badgeSuccess}>Central Warehouse Hub</span>
-            )}
+      {/* Unified Module Header */}
+      <PageHeader
+        icon={Warehouse}
+        title="Depot Inventory Ledger & Stock Movements"
+        subtitle={`Location: ${currentDepot.name} · Supervisor: ${resolveDispatchPointSupervisor(currentDepot, users).supervisorName} (${resolveDispatchPointSupervisor(currentDepot, users).phone || currentDepot.phone || 'Not set'})`}
+        badge={
+          currentDepot?.is_central_warehouse ? (
+            <span className={THEME_CLASSES.badgeSuccess}>Central Warehouse Hub</span>
+          ) : undefined
+        }
+        actions={
+          <div className="flex items-center gap-2 bg-muted px-2.5 py-1.5 rounded-lg border border-border">
+            <MapPin size={14} className="text-brand-fg shrink-0" />
+            <span className="text-xs text-fg-muted font-medium whitespace-nowrap">Location:</span>
+            <select
+              value={selectedDpId}
+              onChange={(e) => setSelectedDpId(e.target.value)}
+              className={`${THEME_CLASSES.select} font-semibold`}
+            >
+              {dispatchPoints.map((dp) => (
+                <option key={dp.id} value={dp.id}>
+                  {dp.name} ({dp.code})
+                </option>
+              ))}
+            </select>
           </div>
-          <h1 className={THEME_CLASSES.heading2}>
-            Physical Carton Movements, Depot Inventory Ledger & Hard Gate Dispatches
-          </h1>
-          <p className={`${THEME_CLASSES.bodyMuted} mt-0.5 max-w-3xl`}>
-            Dispatcher owns physical stock truth at this depot location. Logs every Inward factory shipment and Outward stock allocation with proof of receiver acknowledgment.
-          </p>
-        </div>
-
-        {/* Depot / Dispatch Point Selector */}
-        <div className="flex items-center gap-2 bg-muted p-2 rounded-xl border border-border">
-          <MapPin size={16} className="text-brand-fg" />
-          <span className="text-xs text-fg-muted font-medium">Select Location:</span>
-          <select
-            value={selectedDpId}
-            onChange={(e) => setSelectedDpId(e.target.value)}
-            className={`${THEME_CLASSES.select} font-bold`}
-          >
-            {dispatchPoints.map((dp) => (
-              <option key={dp.id} value={dp.id}>
-                {dp.name} ({dp.code})
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+        }
+      />
 
       {/* Global Action Feedback Banner */}
       {deliveryBanner && (
@@ -624,113 +670,11 @@ export const InventoryTally: React.FC = () => {
         </div>
       )}
 
-      {/* DISPATCHER PARALLEL WORKFLOW NOTIFICATIONS BANNER */}
-      {dispatcherAlerts.length > 0 && (
-        <div className="bg-surface border border-success-border rounded-2xl p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-xs font-bold text-success-fg uppercase tracking-wider">
-              <span className="inline-flex rounded-full h-2 w-2 bg-success-solid"></span>
-              Dispatcher Parallel Inward & Outward Alerts ({dispatcherAlerts.length} Active)
-            </div>
-            <button
-              onClick={() => {
-                dispatcherAlerts.forEach((n) => markNotificationAsRead(n.id));
-              }}
-              className="text-[11px] text-fg-muted hover:text-fg-emphasized underline font-semibold cursor-pointer"
-            >
-              Acknowledge All Alerts
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
-            {dispatcherAlerts.map((notif) => (
-              <div
-                key={notif.id}
-                className="bg-muted border border-border p-3 rounded-xl flex items-start justify-between gap-3 text-xs"
-              >
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-fg-emphasized">{notif.title}</span>
-                    <span className="text-[10px] text-fg-subtle font-mono tabular-nums">
-                      {new Date(notif.created_at || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </span>
-                  </div>
-                  <p className="text-fg-muted text-[11px] leading-snug">{notif.message}</p>
-                  {notif.related_entity_id && (
-                    <span className={`${THEME_CLASSES.badgeBrand} mt-1`}>
-                      Ref #{notif.related_entity_id}
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-col gap-1 shrink-0">
-                  {(notif.type === 'PRINCIPLE_DISPATCH' || (notif.type as string) === 'PRINCIPLE_DISPATCHED') && (
-                    <button
-                      onClick={() => {
-                        setActiveSubTab('INWARD');
-                        markNotificationAsRead(notif.id);
-                      }}
-                      className={`${THEME_CLASSES.buttonSuccess} !px-2.5 !py-1 !text-[10px]`}
-                    >
-                      Dock Inward
-                    </button>
-                  )}
-                  {(notif.type === 'VERIFIED_PARALLEL_ALERT' || (notif.type as string) === 'BILLING_ORDER_VERIFIED') && (
-                    <button
-                      onClick={() => {
-                        setActiveSubTab('OUTWARD');
-                        markNotificationAsRead(notif.id);
-                      }}
-                      className={`${THEME_CLASSES.buttonPrimary} !px-2.5 !py-1 !text-[10px]`}
-                    >
-                      Prepare Outward
-                    </button>
-                  )}
-                  <button
-                    onClick={() => markNotificationAsRead(notif.id)}
-                    className={`${THEME_CLASSES.buttonSecondary} !p-1 !text-[10px]`}
-                    title="Dismiss"
-                  >
-                    ✕
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Dispatcher Boundary Notice Box */}
-      <div className={`${THEME_CLASSES.card} p-4 text-xs space-y-2`}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-bold text-success-fg">
-            <ShieldCheck size={16} />
-            Depot Boundary: Physical Cartons → Trusted Ledger Entries
-          </div>
-          <span className="text-[10px] font-mono text-fg-muted">
-            Supervisor: <span className="text-fg-emphasized font-bold">{resolveDispatchPointSupervisor(currentDepot, users).supervisorName}</span> ({resolveDispatchPointSupervisor(currentDepot, users).phone || currentDepot.phone})
-          </span>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[11px] text-fg-muted">
-          <div className="bg-muted p-2.5 rounded-xl border border-border">
-            <span className="font-bold text-success-fg block mb-0.5">1. Inward Verification</span>
-            Match factory truck challan with physical cartons. Log variance & LR reference.
-          </div>
-          <div className="bg-muted p-2.5 rounded-xl border border-border">
-            <span className="font-bold text-brand-fg block mb-0.5">2. Outward Allocation</span>
-            Allocate to Sub-distributors, Commission Agents, or Reps. Reduce depot stock.
-          </div>
-          <div className="bg-muted p-2.5 rounded-xl border border-border">
-            <span className="font-bold text-info-fg block mb-0.5">3. Receiver Proof</span>
-            Capture digital signature or paper slip photo before route loading (OTP-free).
-          </div>
-        </div>
-      </div>
-
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KPICard
           title="Stock Inventory Valuation"
-          value={`₹${totalStockValuation.toLocaleString('en-IN')}`}
+          value={formatINR(totalStockValuation)}
           delta={{ value: `${totalClosingStockUnits.toLocaleString('en-IN')} units`, isPositive: true, label: 'at landing cost' }}
           icon={Boxes}
           subtext={`Depot ${currentDepot.code} stock asset`}
@@ -738,7 +682,7 @@ export const InventoryTally: React.FC = () => {
         />
         <KPICard
           title="Inward Consignments Today"
-          value={`+${totalInwardTodayQty.toLocaleString('en-IN')} units`}
+          value={formatSignedUnits(totalInwardTodayQty, '+')}
           delta={{ value: 'Fresh Stock', isPositive: true, label: 'received at dock' }}
           icon={ArrowDownRight}
           subtext="From principal companies"
@@ -746,7 +690,7 @@ export const InventoryTally: React.FC = () => {
         />
         <KPICard
           title="Outward Distributed Today"
-          value={`-${totalOutwardTodayQty.toLocaleString('en-IN')} units`}
+          value={formatSignedUnits(totalOutwardTodayQty, '-')}
           delta={{ value: 'Route Allocation', isPositive: true, label: 'issued to recipients' }}
           icon={ArrowUpRight}
           subtext="To agents, reps & institutions"
@@ -826,6 +770,18 @@ export const InventoryTally: React.FC = () => {
         </button>
 
         <button
+          onClick={() => setActiveSubTab('TRANSFERS')}
+          className={`px-4 py-2 rounded-lg flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer border ${
+            activeSubTab === 'TRANSFERS'
+              ? 'bg-brand-solid text-white border-brand-solid font-bold'
+              : 'bg-surface text-fg-muted hover:text-fg border-border'
+          }`}
+        >
+          <ArrowRightLeft size={15} />
+          Inter-Depot Transfers
+        </button>
+
+        <button
           onClick={() => setActiveSubTab('CRATES')}
           className={`px-4 py-2 rounded-lg flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer border ${
             activeSubTab === 'CRATES'
@@ -839,6 +795,16 @@ export const InventoryTally: React.FC = () => {
       </div>
 
       {/* ------------------------------------------------------------- */}
+      {/* SUB-TAB: INTER-DEPOT CLOSING STOCK TRANSFER (SPOKE -> OFC-01) */}
+      {/* ------------------------------------------------------------- */}
+      {activeSubTab === 'TRANSFERS' && (
+        <InterDepotTransferPanel
+          defaultSourceDpId={selectedDpId}
+          onNotify={(banner) => setDeliveryBanner(banner)}
+        />
+      )}
+
+      {/* ------------------------------------------------------------- */}
       {/* SUB-TAB: OFFLINE SHEET & DELIVERY ENTRY (BE / OFFICE STAFF) */}
       {/* ------------------------------------------------------------- */}
       {activeSubTab === 'DELIVERY_ENTRY' && (
@@ -849,11 +815,8 @@ export const InventoryTally: React.FC = () => {
               <div>
                 <h3 className="text-sm font-bold text-fg-emphasized flex items-center gap-2">
                   <Truck size={17} className="text-brand-fg" />
-                  Offline Dispatch Sheet & Delivery Entry Queue
+                  Dispatch Sheet & Delivery Queue
                 </h3>
-                <p className="text-xs text-fg-muted mt-0.5">
-                  Use this queue when the Dispatcher submits a completed paper Dispatch Sheet offline, or to verify deliveries before invoicing. Marking an order <strong className="text-success-fg">DELIVERED</strong> unlocks it in <strong className="text-fg-emphasized">Billing &rarr; Ready to Invoice</strong>.
-                </p>
               </div>
               <div className="flex items-center gap-2 text-xs tabular-nums">
                 <span className={THEME_CLASSES.badgePending}>
@@ -1014,7 +977,7 @@ export const InventoryTally: React.FC = () => {
                     </thead>
                     <tbody className="divide-y divide-border text-fg">
                       {paginatedDeliveryOrders.map((ord) => {
-                        const dpId = resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints);
+                        const dpId = resolveEffectiveOrderDpId(ord);
                         const dpObj = dispatchPoints.find((d) => d.id === dpId);
                         const effDate = getOrderEffectiveDispatchDate(ord);
                         const checked = selectedDeliveryIds.includes(ord.id);
@@ -1038,13 +1001,13 @@ export const InventoryTally: React.FC = () => {
                             <td className="py-2.5 px-3">
                               <div className="font-mono font-bold text-brand-fg">{ord.order_number}</div>
                               <div className="text-[10px] text-fg-muted tabular-nums">
-                                Dispatch Batch: <strong className="text-fg">{effDate}</strong> • {(ord.lines || []).length} SKUs
+                                Dispatch Batch: <strong className="text-fg">{formatISTDateOnly(effDate)}</strong> • {(ord.lines || []).length} SKUs
                               </div>
                             </td>
                             <td className="py-2.5 px-3">
                               <div className="font-semibold text-fg-emphasized">{ord.retailer_name_raw}</div>
                               <div className="text-[10px] text-fg-muted">
-                                {ord.channel} • {ord.commission_agent_name || ord.order_raiser_name || 'Direct'}
+                                {formatHumanRole(ord.channel)} • {ord.commission_agent_name || ord.order_raiser_name || 'Direct'}
                               </div>
                             </td>
                             <td className="py-2.5 px-3">
@@ -1060,7 +1023,7 @@ export const InventoryTally: React.FC = () => {
                               </span>
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono font-bold text-success-fg tabular-nums">
-                              ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
+                              {formatINR(ord.total_amount)}
                             </td>
                             <td className="py-2.5 px-3 text-center">
                               <span className={getStatusBadgeClasses(ord.status)}>
@@ -1071,14 +1034,25 @@ export const InventoryTally: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => {
+                                  const initialLineQty: Record<string, number> = {};
+                                  (ord.lines || []).forEach((l) => {
+                                    initialLineQty[l.id] = Math.max(
+                                      0,
+                                      Number(l.verified_quantity ?? l.quantity) || 0
+                                    );
+                                  });
                                   setDeliveryModalOrder(ord);
-                                  setModalProofRef(`SHEET-${ord.order_number.replace('#', '')}`);
+                                  setModalLineDeliveredQty(initialLineQty);
+                                  setModalShortDeliveryReason('');
+                                  setModalProofPhotoUrl('');
+                                  setModalDeliveryError(null);
+                                  setModalProofRef('');
                                   setModalDeliveredBy(currentUser?.name || 'Billing Executive');
                                   setModalCratesIssued(ord.crates_issued || 0);
                                   setModalCratesReturned(ord.crates_returned || 0);
                                   setModalNotes('');
                                 }}
-                                className={`${THEME_CLASSES.buttonSuccess} !py-1.5 !text-[11px]`}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer"
                               >
                                 <CheckCircle2 size={12} /> Record Delivery
                               </button>
@@ -1113,24 +1087,56 @@ export const InventoryTally: React.FC = () => {
                 </h4>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
-                {recentlyDeliveredOrders.map((ord) => (
-                  <div
-                    key={ord.id}
-                    className="p-2.5 rounded-xl bg-muted border border-border flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-mono font-bold text-fg-emphasized truncate">{ord.order_number}</div>
-                      <div className="text-[11px] text-fg-muted truncate">{ord.retailer_name_raw}</div>
-                      <div className="text-[10px] text-success-fg truncate">
-                        {ord.delivered_by ? `By ${ord.delivered_by}` : 'Delivered'}
-                        {ord.delivery_proof_ref ? ` • ${ord.delivery_proof_ref}` : ''}
+                {recentlyDeliveredOrders.map((ord) => {
+                  const expSum = (ord.lines || []).reduce(
+                    (s, l) => s + Number(l.expected_qty ?? l.verified_quantity ?? l.quantity ?? 0),
+                    0
+                  );
+                  const delSum = (ord.lines || []).reduce(
+                    (s, l) => s + Number(l.delivered_qty ?? l.issued_qty ?? l.verified_quantity ?? l.quantity ?? 0),
+                    0
+                  );
+                  const undelQty = ord.undelivered_total_qty ?? Math.max(0, expSum - delSum);
+                  const isPartial = Boolean(ord.delivery_modified) || undelQty > 0;
+                  return (
+                    <div
+                      key={ord.id}
+                      className={`p-2.5 rounded-xl border flex flex-col gap-1.5 ${
+                        isPartial
+                          ? 'bg-amber-50/60 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800'
+                          : 'bg-muted border-border'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-fg-emphasized truncate">{ord.order_number}</div>
+                          <div className="text-[11px] text-fg-muted truncate">{ord.retailer_name_raw}</div>
+                          <div className="text-[10px] text-success-fg truncate tabular-nums">
+                            {formatBestISTDateTime([ord.delivered_at, ord.dispatched_at, ord.created_at, ord.order_date])}
+                            {ord.delivery_proof_ref ? ` · ${ord.delivery_proof_ref}` : ''}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono font-bold text-success-fg shrink-0 tabular-nums">
+                          {formatINR(ord.final_billable_amount ?? ord.total_amount)}
+                        </div>
                       </div>
+                      {isPartial && (
+                        <div className="px-2 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800 text-[10px] space-y-0.5">
+                          <div className="font-semibold">
+                            Modified at Delivery (-{undelQty} units)
+                          </div>
+                          <div>
+                            Expected {expSum} → Delivered {delSum} · By {ord.delivery_modified_by || ord.delivered_by || 'Staff'} at{' '}
+                            {formatBestISTDateTime([ord.delivery_modified_at, ord.delivered_at])}
+                          </div>
+                          {ord.short_delivery_reason && (
+                            <div>Reason: {ord.short_delivery_reason}</div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div className="text-right font-mono font-bold text-success-fg shrink-0 tabular-nums">
-                      ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1167,9 +1173,6 @@ export const InventoryTally: React.FC = () => {
                     ))}
                   </select>
                 </div>
-                <span className="text-xs text-fg-muted font-mono hidden sm:inline">
-                  Formula: Closing Stock = Opening + Inward - Outward
-                </span>
               </div>
             </div>
 
@@ -1207,18 +1210,18 @@ export const InventoryTally: React.FC = () => {
                             <div className="text-[10px] text-fg-subtle">{comp?.name || 'Principal'}</div>
                           </td>
                           <td className="py-2.5 px-3 font-mono text-fg-muted text-[11px]">{s.code}</td>
-                          <td className="py-2.5 px-3 text-right font-mono text-fg tabular-nums">₹{s.landing_price}</td>
+                          <td className="py-2.5 px-3 text-right font-mono text-fg tabular-nums">{formatINR(s.landing_price)}</td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold text-success-fg tabular-nums">
-                            {inToday > 0 ? `+${inToday}` : '-'}
+                            {inToday > 0 ? `+${inToday}` : '0'}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold text-brand-fg tabular-nums">
-                            {outToday > 0 ? `-${outToday}` : '-'}
+                            {outToday > 0 ? `-${outToday}` : '0'}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold text-sm text-fg-emphasized tabular-nums">
                             {currStock.toLocaleString('en-IN')} units
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold text-success-fg tabular-nums">
-                            ₹{valuation.toLocaleString('en-IN')}
+                            {formatINR(valuation)}
                           </td>
                           <td className="py-2.5 px-3 text-center">
                             {isLow ? (
@@ -1256,11 +1259,8 @@ export const InventoryTally: React.FC = () => {
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
-                    Incoming Principle Factory Shipments (POs)
+                    Incoming Principal Company Shipments (POs)
                   </h3>
-                  <p className="text-xs text-fg-muted">
-                    Purchase Orders submitted to Principal Companies (Britannia, Marico, Parle, etc.). Verify truck arrival at dock and 1-click Inward into depot stock.
-                  </p>
                 </div>
               </div>
             </div>
@@ -1271,9 +1271,9 @@ export const InventoryTally: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-3">
-                {purchaseOrders
-                  .filter((po) => po.status !== 'INWARDED_AT_DEPOT')
-                  .map((po) => {
+                {sortNewestFirst(
+                  purchaseOrders.filter((po) => po.status !== 'INWARDED_AT_DEPOT')
+                ).map((po) => {
                     const poComp = companies.find((c) => c.id === po.company_id);
                     return (
                     <div
@@ -1298,25 +1298,35 @@ export const InventoryTally: React.FC = () => {
                                   : THEME_CLASSES.badgePending
                               }
                             >
-                              {po.status === 'DISPATCHED_BY_PRINCIPLE' ? 'Factory Dispatched — Truck In-Transit' : 'Submitted to Principle'}
+                              {po.status === 'DISPATCHED_BY_PRINCIPLE' ? 'Factory Dispatched — Truck In-Transit' : 'Submitted to Principal'}
                             </span>
                           </div>
                           <p className="text-xs text-fg-muted tabular-nums">
-                            {po.items.length} SKUs | Total Demanded: <strong className="text-warning-fg font-mono">{po.total_quantity.toLocaleString()} pcs</strong> | Landing Value: <strong className="text-success-fg font-mono">₹{po.total_amount.toLocaleString('en-IN')}</strong>
+                            {po.items.length} SKUs | Total Demanded: <strong className="text-warning-fg font-mono">{po.total_quantity.toLocaleString('en-IN')} pcs</strong> | Landing Value: <strong className="text-success-fg font-mono">{formatINR(po.total_amount)}</strong>
                           </p>
                         </div>
                       </div>
 
                       <button
                         onClick={() => {
+                          const initialActuals: Record<string, number> = {};
+                          (po.items || []).forEach((it: any) => {
+                            initialActuals[it.sku_id] = Number(it.total_quantity ?? it.demanded_quantity) || 0;
+                          });
                           setInwardingPO(po);
-                          setPoDockChallan(`CH-${po.company_code}-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`);
-                          setPoDockVehicle('HR-38-T-4912');
-                          setPoDockNotes(`Dock inwarded at ${currentDepot.name} with seal intact.`);
+                          setPoDockDpId(po.depot_id || selectedDpId || dispatchPoints[0]?.id || '');
+                          setPoDockChallan('');
+                          setPoDockVehicle('');
+                          setPoDockNotes('');
+                          setPoDockVarianceReason('');
+                          setPoSkuActuals(initialActuals);
+                          setPoSkuReasons({});
+                          setPoDockChallanPhoto('');
+                          setPoDockError(null);
                         }}
-                        className={THEME_CLASSES.buttonSuccess}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer"
                       >
-                        <ArrowDownRight size={15} /> Receive & Dock Factory PO
+                        <ArrowDownRight size={15} /> Receive &amp; Dock Factory PO
                       </button>
                     </div>
                     );
@@ -1342,6 +1352,45 @@ export const InventoryTally: React.FC = () => {
             </div>
 
             <form onSubmit={handleInwardSubmit} className="space-y-4 text-xs">
+              <div>
+                <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
+                  Link Submitted Principal PO (auto-populates Expected &amp; Actual Qty)
+                </label>
+                <select
+                  value={inwardLinkedPoId}
+                  onChange={(e) => {
+                    const poId = e.target.value;
+                    setInwardLinkedPoId(poId);
+                    const matchedPo = (purchaseOrders || []).find((p) => p.id === poId);
+                    if (matchedPo) {
+                      setInwardCompanyId(matchedPo.company_id);
+                      const firstItem = matchedPo.items?.[0];
+                      if (firstItem) {
+                        const submittedQty = Math.max(0, Number(firstItem.total_quantity ?? firstItem.demanded_quantity) || 0);
+                        setInwardSkuId(firstItem.sku_id);
+                        setInwardExpectedQty(submittedQty);
+                        setInwardActualQty(submittedQty);
+                      } else {
+                        const totalPoQty = Math.max(0, Number(matchedPo.total_quantity) || 0);
+                        setInwardExpectedQty(totalPoQty);
+                        setInwardActualQty(totalPoQty);
+                      }
+                    } else {
+                      setInwardExpectedQty(0);
+                      setInwardActualQty(0);
+                    }
+                  }}
+                  className={`${THEME_CLASSES.select} w-full p-2.5 font-medium`}
+                >
+                  <option value="">No PO linked (manual ad-hoc entry)</option>
+                  {sortNewestFirst(purchaseOrders.filter((po) => po.status !== 'INWARDED_AT_DEPOT')).map((po) => (
+                    <option key={po.id} value={po.id}>
+                      {po.po_number} · {po.company_name} ({po.total_quantity.toLocaleString('en-IN')} pcs)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
@@ -1352,6 +1401,9 @@ export const InventoryTally: React.FC = () => {
                     onChange={(e) => {
                       const newCompId = e.target.value;
                       setInwardCompanyId(newCompId);
+                      setInwardLinkedPoId('');
+                      setInwardExpectedQty(0);
+                      setInwardActualQty(0);
                       const compSkus = skus.filter((s) => s.company_id === newCompId);
                       if (compSkus.length > 0) {
                         setInwardSkuId(compSkus[0].id);
@@ -1373,7 +1425,19 @@ export const InventoryTally: React.FC = () => {
                   </label>
                   <select
                     value={inwardSkuId}
-                    onChange={(e) => setInwardSkuId(e.target.value)}
+                    onChange={(e) => {
+                      const nextSkuId = e.target.value;
+                      setInwardSkuId(nextSkuId);
+                      if (inwardLinkedPoId) {
+                        const matchedPo = (purchaseOrders || []).find((p) => p.id === inwardLinkedPoId);
+                        const poItem = matchedPo?.items?.find((it: any) => it.sku_id === nextSkuId);
+                        const submittedQty = poItem
+                          ? Math.max(0, Number(poItem.total_quantity ?? poItem.demanded_quantity) || 0)
+                          : 0;
+                        setInwardExpectedQty(submittedQty);
+                        setInwardActualQty(submittedQty);
+                      }
+                    }}
                     className={`${THEME_CLASSES.select} w-full p-2.5 font-medium`}
                   >
                     {skus
@@ -1390,13 +1454,22 @@ export const InventoryTally: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                    Expected Qty (as per Challan)
+                    Expected Qty {inwardLinkedPoId ? '(PO Submitted — Read-Only)' : '(as per Challan)'}
                   </label>
                   <input
                     type="number"
-                    value={inwardExpectedQty}
-                    onChange={(e) => setInwardExpectedQty(Number(e.target.value))}
-                    className={`${THEME_CLASSES.input} w-full p-2.5 font-mono font-bold tabular-nums`}
+                    min={0}
+                    value={inwardExpectedQty === 0 && !inwardLinkedPoId ? '' : inwardExpectedQty}
+                    placeholder="0"
+                    readOnly={Boolean(inwardLinkedPoId)}
+                    onChange={(e) => {
+                      if (inwardLinkedPoId) return;
+                      const nextQty = Math.max(0, Number(e.target.value) || 0);
+                      setInwardExpectedQty(nextQty);
+                    }}
+                    className={`${THEME_CLASSES.input} w-full p-2.5 font-mono font-bold tabular-nums ${
+                      inwardLinkedPoId ? 'bg-muted text-fg-muted cursor-not-allowed' : ''
+                    }`}
                     required
                   />
                 </div>
@@ -1407,8 +1480,10 @@ export const InventoryTally: React.FC = () => {
                   </label>
                   <input
                     type="number"
-                    value={inwardActualQty}
-                    onChange={(e) => setInwardActualQty(Number(e.target.value))}
+                    min={0}
+                    value={inwardActualQty === 0 && !inwardLinkedPoId ? '' : inwardActualQty}
+                    placeholder="Enter actual qty"
+                    onChange={(e) => setInwardActualQty(Math.max(0, Number(e.target.value) || 0))}
                     className={`${THEME_CLASSES.input} w-full p-2.5 !border-success-border font-mono font-bold text-sm tabular-nums`}
                     required
                   />
@@ -1440,7 +1515,7 @@ export const InventoryTally: React.FC = () => {
                   </label>
                   <input
                     type="text"
-                    placeholder="e.g. CH-BRIT-2025-102"
+                    placeholder="Enter challan or LR number"
                     value={inwardChallanRef}
                     onChange={(e) => setInwardChallanRef(e.target.value)}
                     className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
@@ -1454,7 +1529,7 @@ export const InventoryTally: React.FC = () => {
                   </label>
                   <input
                     type="text"
-                    placeholder="e.g. HR-38-X-9012"
+                    placeholder="Enter vehicle registration #"
                     value={inwardVehicleNo}
                     onChange={(e) => setInwardVehicleNo(e.target.value)}
                     className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
@@ -1516,7 +1591,7 @@ export const InventoryTally: React.FC = () => {
                 Log Outward Stock Allocation to Recipients
               </h3>
               <p className="text-xs text-fg-muted">
-                Allocate stock from {currentDepot.name} pool to Sub-distributors, Commission Agents, Field Reps, or Delivery Vans with explicit proof of receipt.
+                Allocate stock from {currentDepot.name} depot
               </p>
             </div>
           </div>
@@ -1553,7 +1628,7 @@ export const InventoryTally: React.FC = () => {
                   }}
                   className={`${THEME_CLASSES.select} w-full p-2.5 font-medium`}
                 >
-                  <option value="">-- Custom / Walk-in Recipient --</option>
+                  <option value="">Custom / Walk-in Recipient</option>
                   {retailers.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.name} ({r.beat_name})
@@ -1572,7 +1647,7 @@ export const InventoryTally: React.FC = () => {
                   type="text"
                   value={outwardRecipientCustomName}
                   onChange={(e) => setOutwardRecipientCustomName(e.target.value)}
-                  placeholder="e.g. Agent Amit Kumar (GT Route 01)"
+                  placeholder="Enter recipient or agent name"
                   className={`${THEME_CLASSES.input} w-full p-2.5 font-medium`}
                   required
                 />
@@ -1629,8 +1704,10 @@ export const InventoryTally: React.FC = () => {
                 </label>
                 <input
                   type="number"
-                  value={outwardQty}
-                  onChange={(e) => setOutwardQty(Number(e.target.value))}
+                  min={1}
+                  value={outwardQty === 0 ? '' : outwardQty}
+                  placeholder="Enter outward qty"
+                  onChange={(e) => setOutwardQty(Math.max(0, Number(e.target.value) || 0))}
                   className={`${THEME_CLASSES.input} w-full p-2.5 !border-brand-border font-mono font-bold text-sm tabular-nums`}
                   required
                 />
@@ -1645,6 +1722,7 @@ export const InventoryTally: React.FC = () => {
                 <input
                   type="text"
                   value={outwardRefDocId}
+                  placeholder="Enter gate pass or note #"
                   onChange={(e) => setOutwardRefDocId(e.target.value)}
                   className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
                   required
@@ -1658,6 +1736,7 @@ export const InventoryTally: React.FC = () => {
                 <input
                   type="text"
                   value={outwardVehicleNo}
+                  placeholder="Enter vehicle registration #"
                   onChange={(e) => setOutwardVehicleNo(e.target.value)}
                   className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
                 />
@@ -1712,7 +1791,7 @@ export const InventoryTally: React.FC = () => {
                   type="submit"
                   className={THEME_CLASSES.buttonPrimary}
                 >
-                  <Send size={16} /> Save Outward & Capture Receiver Proof
+                  <Send size={16} /> Confirm Outward
                 </button>
               )}
             </div>
@@ -1831,7 +1910,7 @@ export const InventoryTally: React.FC = () => {
                           <td className="py-3 px-4 font-mono font-bold text-fg-emphasized">
                             {st.reference_doc_id}
                             <div className="text-[10px] text-fg-subtle font-sans tabular-nums">
-                              {new Date(st.timestamp).toLocaleDateString('en-IN')}
+                              {formatISTDateTime(st.timestamp)}
                             </div>
                           </td>
 
@@ -1844,7 +1923,7 @@ export const InventoryTally: React.FC = () => {
                               }
                             >
                               {isInward ? <ArrowDownRight size={12} /> : <ArrowUpRight size={12} />}
-                              {st.entry_type}
+                              {formatHumanStatus(st.entry_type)}
                             </span>
                           </td>
 
@@ -2054,7 +2133,7 @@ export const InventoryTally: React.FC = () => {
                   type="text"
                   value={receiverNameInput}
                   onChange={(e) => setReceiverNameInput(e.target.value)}
-                  placeholder="e.g. Commission Agent Amit Kumar / Authorized Rep"
+                  placeholder="Enter receiver name or authorized rep"
                   className={`${THEME_CLASSES.input} w-full`}
                   required
                 />
@@ -2179,273 +2258,587 @@ export const InventoryTally: React.FC = () => {
       {/* ============================================================= */}
       {/* MODAL 3: INWARD PRINCIPLE PURCHASE ORDER AT DOCK */}
       {/* ============================================================= */}
-      {inwardingPO && (
-        <div className={THEME_CLASSES.modalBackdrop}>
-          <div className={`${THEME_CLASSES.modalPanel} border-success-border max-w-2xl max-h-[90vh] overflow-y-auto p-6 space-y-5`}>
-            <div className="flex items-center justify-between pb-3 border-b border-border">
-              <div className="flex items-center gap-3">
-                <CompanyLogo
-                  logoUrl={companies.find((c) => c.id === inwardingPO.company_id)?.logo_url}
-                  name={inwardingPO.company_name}
-                  code={inwardingPO.company_code}
-                  size="md"
-                />
-                <div>
-                  <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
-                    Dock Inward Factory Shipment — {inwardingPO.po_number}
-                  </h3>
-                  <p className="text-xs text-fg-muted mt-0.5">
-                    Principal Supplier: <strong className="text-fg-emphasized">{inwardingPO.company_name}</strong> | Location: <strong className="text-success-fg">{currentDepot.name}</strong>
-                  </p>
+      {inwardingPO && (() => {
+        const receivingDp = dispatchPoints.find((dp) => dp.id === poDockDpId) || currentDepot;
+        const poItems = inwardingPO.items || [];
+        const totalExpected = poItems.reduce((s: number, it: any) => s + (Number(it.total_quantity ?? it.demanded_quantity) || 0), 0);
+        const totalActual = poItems.reduce((s: number, it: any) => {
+          const exp = Number(it.total_quantity ?? it.demanded_quantity) || 0;
+          const act = poSkuActuals[it.sku_id] !== undefined ? poSkuActuals[it.sku_id] : exp;
+          return s + Math.max(0, Number(act) || 0);
+        }, 0);
+        const hasAnyVariance = poItems.some((it: any) => {
+          const exp = Number(it.total_quantity ?? it.demanded_quantity) || 0;
+          const act = poSkuActuals[it.sku_id] !== undefined ? poSkuActuals[it.sku_id] : exp;
+          return Math.round(Number(act) || 0) !== exp;
+        });
+
+        return (
+          <div className={THEME_CLASSES.modalBackdrop}>
+            <div className={`${THEME_CLASSES.modalPanel} border-border-strong max-w-3xl max-h-[90vh] overflow-y-auto p-6 space-y-5`}>
+              <div className="flex items-center justify-between pb-3 border-b border-border">
+                <div className="flex items-center gap-3">
+                  <CompanyLogo
+                    logoUrl={companies.find((c) => c.id === inwardingPO.company_id)?.logo_url}
+                    name={inwardingPO.company_name}
+                    code={inwardingPO.company_code}
+                    size="md"
+                  />
+                  <div>
+                    <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
+                      Dock Inward Factory Shipment — {inwardingPO.po_number}
+                    </h3>
+                    <p className="text-xs text-fg-muted mt-0.5">
+                      Principal Supplier: <strong className="text-fg-emphasized">{inwardingPO.company_name}</strong> · Receiving Location:{' '}
+                      <strong className="text-fg-emphasized">{receivingDp?.name || 'Select Dispatch Point'}</strong>
+                    </p>
+                  </div>
                 </div>
-              </div>
-              <button
-                onClick={() => setInwardingPO(null)}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                ✕
-              </button>
-            </div>
-
-            {/* SKU Breakdown Table */}
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-fg">
-                Factory Consignment Line Items ({inwardingPO.items.length} SKUs):
-              </div>
-              <div className={THEME_CLASSES.tableWrapper}>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className={THEME_CLASSES.tableHeadRow}>
-                        <th className="py-2.5 px-3">SKU Code</th>
-                        <th className="py-2.5 px-3">Product Name</th>
-                        <th className="py-2.5 px-3 text-right">Inward Qty</th>
-                        <th className="py-2.5 px-3 text-right">Landing Rate</th>
-                        <th className="py-2.5 px-3 text-right">Line Total</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border text-fg">
-                      {inwardingPO.items.map((it: any, idx: number) => (
-                        <tr key={idx} className={`${THEME_CLASSES.tableRow} text-[11px] font-mono`}>
-                          <td className="py-2 px-3 font-bold text-brand-fg">{it.sku_code}</td>
-                          <td className="py-2 px-3 font-sans font-semibold text-fg-emphasized">{it.sku_name}</td>
-                          <td className="py-2 px-3 text-right font-bold text-warning-fg tabular-nums">{it.demanded_quantity.toLocaleString()} pcs</td>
-                          <td className="py-2 px-3 text-right text-fg-muted tabular-nums">₹{it.master_landing_price}</td>
-                          <td className="py-2 px-3 text-right font-bold text-success-fg tabular-nums">₹{it.total_amount.toLocaleString('en-IN')}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            {/* Dock Receipt Details */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <div>
-                <label className="block text-fg-muted mb-1 font-semibold">Factory Delivery Challan / LR #</label>
-                <input
-                  type="text"
-                  value={poDockChallan}
-                  onChange={(e) => setPoDockChallan(e.target.value)}
-                  className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
-                  required
-                />
-              </div>
-              <div>
-                <label className="block text-fg-muted mb-1 font-semibold">Transporter Truck / Vehicle #</label>
-                <input
-                  type="text"
-                  value={poDockVehicle}
-                  onChange={(e) => setPoDockVehicle(e.target.value)}
-                  className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
-                  required
-                />
-              </div>
-            </div>
-
-            <div className="text-xs">
-              <label className="block text-fg-muted mb-1 font-semibold">Dock Inspection & Seal Verification Notes</label>
-              <textarea
-                rows={2}
-                value={poDockNotes}
-                onChange={(e) => setPoDockNotes(e.target.value)}
-                className={`${THEME_CLASSES.input} w-full p-2.5`}
-              />
-            </div>
-
-            <div className="p-3 bg-muted border border-border rounded-xl flex items-center justify-between text-xs tabular-nums">
-              <div>
-                <span className="text-fg-muted">Total Inward Units: </span>
-                <strong className="text-warning-fg font-mono text-sm">{inwardingPO.total_quantity.toLocaleString()} pcs</strong>
-              </div>
-              <div>
-                <span className="text-fg-muted">Total Depot Stock Asset Value: </span>
-                <strong className="text-success-fg font-mono text-sm">₹{inwardingPO.total_amount.toLocaleString('en-IN')}</strong>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-3 pt-2 border-t border-border">
-              <button
-                type="button"
-                onClick={() => setInwardingPO(null)}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                Cancel
-              </button>
-              {isOrderPuncher ? (
-                <span className={THEME_CLASSES.badgeInfo}>
-                  <Lock size={12} /> Stage 3 PO-Only — Depot Inward Locked
-                </span>
-              ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    inwardPOStock(
-                      inwardingPO.id,
-                      selectedDpId,
-                      poDockChallan || `CH-${inwardingPO.company_code}-DOCK`,
-                      poDockVehicle || 'TRUCK-INWARD',
-                      poDockNotes || 'Dock inward verified and inspected.'
-                    );
-                    setDeliveryBanner({
-                      type: 'success',
-                      text: `Purchase Order ${inwardingPO.po_number} inwarded: ${inwardingPO.items.length} SKUs (${inwardingPO.total_quantity.toLocaleString()} units) credited to Depot ${currentDepot.name}.`,
-                    });
-                    setInwardingPO(null);
-                    setActiveSubTab('SNAPSHOT');
-                  }}
-                  className={THEME_CLASSES.buttonSuccess}
+                  onClick={() => setInwardingPO(null)}
+                  className={THEME_CLASSES.buttonSecondary}
                 >
-                  <CheckCircle2 size={15} /> Confirm Physical Inward & Update Depot Ledger
+                  ✕
                 </button>
+              </div>
+
+              {poDockError && (
+                <div className="p-3 rounded-lg bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs flex items-center gap-2">
+                  <AlertTriangle size={14} className="shrink-0" />
+                  <span>{poDockError}</span>
+                </div>
               )}
+
+              {/* Receiving Dispatch Point Selector */}
+              <div className="p-3 rounded-xl bg-muted border border-border flex flex-wrap items-center justify-between gap-3 text-xs">
+                <label className="font-semibold text-fg-emphasized flex items-center gap-1.5">
+                  <MapPin size={14} className="text-brand-fg" /> Receiving Dispatch Point
+                </label>
+                <select
+                  value={poDockDpId}
+                  onChange={(e) => setPoDockDpId(e.target.value)}
+                  className={`${THEME_CLASSES.select} font-semibold min-w-[220px]`}
+                >
+                  {dispatchPoints.map((dp) => (
+                    <option key={dp.id} value={dp.id}>
+                      {dp.name} ({dp.code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* SKU Breakdown Table with Editable Actual Received Qty & Live Variance */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-fg">
+                  Factory Consignment Line Items ({poItems.length} SKUs) — Verify Actual Received Qty:
+                </div>
+                <div className={THEME_CLASSES.tableWrapper}>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className={THEME_CLASSES.tableHeadRow}>
+                          <th className="py-2.5 px-3">SKU</th>
+                          <th className="py-2.5 px-3 text-right">Expected</th>
+                          <th className="py-2.5 px-3 text-right w-28">Actual Recv</th>
+                          <th className="py-2.5 px-3 text-center">Variance</th>
+                          <th className="py-2.5 px-3 text-right">Landing Rate</th>
+                          <th className="py-2.5 px-3 text-right">Line Total</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border text-fg">
+                        {poItems.map((it: any, idx: number) => {
+                          const expected = Number(it.total_quantity ?? it.demanded_quantity) || 0;
+                          const actual =
+                            poSkuActuals[it.sku_id] !== undefined
+                              ? Math.max(0, Math.round(Number(poSkuActuals[it.sku_id]) || 0))
+                              : expected;
+                          const variance = actual - expected;
+                          const rate = Number(it.master_landing_price ?? it.purchase_price) || 0;
+                          return (
+                            <tr key={idx} className={`${THEME_CLASSES.tableRow} text-[11px]`}>
+                              <td className="py-2 px-3">
+                                <div className="font-semibold text-fg-emphasized">{it.sku_name}</div>
+                                <div className="font-mono text-[10px] text-brand-fg">{it.sku_code}</div>
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-semibold text-fg-muted tabular-nums">
+                                {expected.toLocaleString('en-IN')} pcs
+                              </td>
+                              <td className="py-2 px-3 text-right">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={actual}
+                                  onChange={(e) => {
+                                    const nextVal = Math.max(0, Math.round(Number(e.target.value) || 0));
+                                    setPoSkuActuals((prev) => ({ ...prev, [it.sku_id]: nextVal }));
+                                  }}
+                                  className={`${THEME_CLASSES.input} w-24 text-right font-mono font-bold tabular-nums !py-1`}
+                                />
+                              </td>
+                              <td className="py-2 px-3 text-center whitespace-nowrap">
+                                {variance === 0 ? (
+                                  <span className={THEME_CLASSES.badgeSuccess}>Matched</span>
+                                ) : variance < 0 ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800 tabular-nums">
+                                    {variance} Short
+                                  </span>
+                                ) : (
+                                  <span className={THEME_CLASSES.badgeInfo}>+{variance} Excess</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono text-fg-muted tabular-nums">
+                                {formatINR(rate)}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-bold text-fg-emphasized tabular-nums">
+                                {formatINR(actual * rate)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              {hasAnyVariance && (
+                <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 text-xs space-y-1.5">
+                  <label className="block font-semibold text-amber-800 dark:text-amber-200">
+                    Variance Reason (Required because received qty differs from PO)
+                  </label>
+                  <input
+                    type="text"
+                    value={poDockVarianceReason}
+                    onChange={(e) => setPoDockVarianceReason(e.target.value)}
+                    placeholder="e.g., 2 cases damaged in transit, supplier short-loaded"
+                    className={`${THEME_CLASSES.input} w-full`}
+                  />
+                </div>
+              )}
+
+              {/* Dock Receipt Details — EMPTY defaults with clean placeholders */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                <div>
+                  <label className="block text-fg-muted mb-1 font-semibold">Factory Delivery Challan / LR #</label>
+                  <input
+                    type="text"
+                    value={poDockChallan}
+                    onChange={(e) => setPoDockChallan(e.target.value)}
+                    placeholder="e.g., CH-2026-XXXX"
+                    className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className="block text-fg-muted mb-1 font-semibold">Transporter Truck / Vehicle #</label>
+                  <input
+                    type="text"
+                    value={poDockVehicle}
+                    onChange={(e) => setPoDockVehicle(e.target.value)}
+                    placeholder="e.g., DL-01-AB-1234"
+                    className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                <div>
+                  <label className="block text-fg-muted mb-1 font-semibold">Delivery Challan / Seal Photo (Optional)</label>
+                  <label className="flex items-center gap-2 px-3 py-2.5 rounded-lg bg-muted border border-border-strong text-fg-muted hover:text-fg-emphasized cursor-pointer transition-colors">
+                    <Upload size={14} className="shrink-0" />
+                    <span className="truncate">
+                      {poDockChallanPhoto ? 'Challan photo attached (click to replace)' : 'Upload challan / seal photo'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                          if (typeof reader.result === 'string') setPoDockChallanPhoto(reader.result);
+                        };
+                        reader.readAsDataURL(file);
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                <div>
+                  <label className="block text-fg-muted mb-1 font-semibold">Dock Inspection Notes (Optional)</label>
+                  <input
+                    type="text"
+                    value={poDockNotes}
+                    onChange={(e) => setPoDockNotes(e.target.value)}
+                    placeholder="Seal intact / carton condition remarks..."
+                    className={`${THEME_CLASSES.input} w-full p-2.5`}
+                  />
+                </div>
+              </div>
+
+              <div className="p-3 bg-muted border border-border rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                <div>
+                  <span className="text-fg-muted">Expected / Actual Units: </span>
+                  <strong className="text-fg-emphasized font-mono text-sm">
+                    {totalExpected.toLocaleString('en-IN')} / {totalActual.toLocaleString('en-IN')} pcs
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-fg-muted">Total PO Landing Value: </span>
+                  <strong className="text-emerald-700 dark:text-emerald-400 font-mono text-sm">
+                    {formatINR(inwardingPO.total_amount)}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-2 border-t border-border">
+                <button
+                  type="button"
+                  onClick={() => setInwardingPO(null)}
+                  className={THEME_CLASSES.buttonSecondary}
+                >
+                  Cancel
+                </button>
+                {isOrderPuncher ? (
+                  <span className={THEME_CLASSES.badgeInfo}>
+                    <Lock size={12} /> Stage 3 PO-Only — Depot Inward Locked
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPoDockError(null);
+                      if (!poDockDpId) {
+                        setPoDockError('Select a Receiving Dispatch Point before confirming inward.');
+                        return;
+                      }
+                      if (hasAnyVariance && !poDockVarianceReason.trim()) {
+                        setPoDockError('Enter a Variance Reason because actual received qty differs from PO expected qty.');
+                        return;
+                      }
+                      const receivedByName = currentUser?.name || 'Depot Staff';
+                      inwardPOStock(
+                        inwardingPO.id,
+                        poDockDpId,
+                        poDockChallan.trim(),
+                        poDockVehicle.trim(),
+                        receivedByName,
+                        totalActual,
+                        poDockVarianceReason.trim() || poDockNotes.trim() || undefined,
+                        poSkuActuals,
+                        poSkuReasons,
+                        poDockChallanPhoto || undefined
+                      );
+                      setDeliveryBanner({
+                        type: 'success',
+                        text: `PO ${inwardingPO.po_number} inwarded (${totalActual.toLocaleString('en-IN')} / ${totalExpected.toLocaleString('en-IN')} units) to ${receivingDp?.name || 'selected depot'}.`,
+                      });
+                      setInwardingPO(null);
+                      setActiveSubTab('SNAPSHOT');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer"
+                  >
+                    <CheckCircle2 size={15} /> Confirm Physical Inward &amp; Update Depot Ledger
+                  </button>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ============================================================= */}
-      {/* MODAL 4: RECORD SINGLE ORDER DELIVERY (OFFLINE SHEET / PROOF) */}
+      {/* MODAL 4: RECORD SINGLE ORDER DELIVERY (FRAUD-PROOF PARTIAL)   */}
       {/* ============================================================= */}
-      {deliveryModalOrder && (
-        <div className={THEME_CLASSES.modalBackdrop}>
-          <div className={`${THEME_CLASSES.modalPanel} border-success-border max-w-md p-6 space-y-4`}>
-            <div className="flex items-center justify-between pb-3 border-b border-border">
-              <div>
-                <h3 className="text-sm font-bold text-fg-emphasized flex items-center gap-2">
-                  <Truck size={18} className="text-success-fg" />
-                  Confirm Delivery — {deliveryModalOrder.order_number}
-                </h3>
-                <p className="text-xs text-fg-muted mt-0.5 tabular-nums">
-                  {deliveryModalOrder.retailer_name_raw} • ₹{(deliveryModalOrder.total_amount || 0).toLocaleString('en-IN')}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDeliveryModalOrder(null)}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                ✕
-              </button>
-            </div>
+      {deliveryModalOrder && (() => {
+        const orderLines = deliveryModalOrder.lines || [];
+        const totalExpected = orderLines.reduce(
+          (s, l) => s + Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0),
+          0
+        );
+        const totalDelivered = orderLines.reduce((s, l) => {
+          const exp = Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0);
+          const val = modalLineDeliveredQty[l.id] !== undefined ? modalLineDeliveredQty[l.id] : exp;
+          return s + Math.min(exp, Math.max(0, Math.round(Number(val) || 0)));
+        }, 0);
+        const totalUndelivered = Math.max(0, totalExpected - totalDelivered);
+        const hasShortDelivery = totalUndelivered > 0;
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const res = markOrdersDelivered({
-                  orderIds: [deliveryModalOrder.id],
-                  deliveredByName: modalDeliveredBy || currentUser?.name || 'Billing Executive',
-                  proofRef: modalProofRef,
-                  notes: modalNotes,
-                  cratesIssued: modalCratesIssued,
-                  cratesReturned: modalCratesReturned,
-                  onRemoteConflict: (msg) => setDeliveryBanner({ type: 'error', text: msg }),
-                });
-                setDeliveryBanner({
-                  type: res.success ? 'success' : 'error',
-                  text: res.message,
-                });
-                setDeliveryModalOrder(null);
-              }}
-              className="space-y-3 text-xs"
-            >
-              <div className="grid grid-cols-2 gap-3">
+        return (
+          <div className={THEME_CLASSES.modalBackdrop}>
+            <div className={`${THEME_CLASSES.modalPanel} border-border-strong max-w-2xl max-h-[90vh] overflow-y-auto p-6 space-y-4`}>
+              <div className="flex items-center justify-between pb-3 border-b border-border">
                 <div>
-                  <label className="block text-fg-muted mb-1 font-semibold">Delivered / Verified By</label>
-                  <input
-                    type="text"
-                    value={modalDeliveredBy}
-                    onChange={(e) => setModalDeliveredBy(e.target.value)}
-                    className={`${THEME_CLASSES.input} w-full`}
-                    required
-                  />
+                  <h3 className="text-sm font-bold text-fg-emphasized flex items-center gap-2">
+                    <Truck size={18} className="text-emerald-700 dark:text-emerald-400" />
+                    Confirm Delivery — {deliveryModalOrder.order_number}
+                  </h3>
+                  <p className="text-xs text-fg-muted mt-0.5 tabular-nums">
+                    {deliveryModalOrder.retailer_name_raw || deliveryModalOrder.order_raiser_name || 'Party Order'} •{' '}
+                    {formatINR(deliveryModalOrder.total_amount)}
+                  </p>
                 </div>
-                <div>
-                  <label className="block text-fg-muted mb-1 font-semibold">Sheet / Gate Pass Ref #</label>
-                  <input
-                    type="text"
-                    value={modalProofRef}
-                    onChange={(e) => setModalProofRef(e.target.value)}
-                    placeholder="e.g. SHEET-102 / POD"
-                    className={`${THEME_CLASSES.input} w-full font-mono`}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-fg-muted mb-1 font-semibold">Crates Issued</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={modalCratesIssued}
-                    onChange={(e) => setModalCratesIssued(Number(e.target.value) || 0)}
-                    className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
-                  />
-                </div>
-                <div>
-                  <label className="block text-fg-muted mb-1 font-semibold">Empty Crates Returned</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={modalCratesReturned}
-                    onChange={(e) => setModalCratesReturned(Number(e.target.value) || 0)}
-                    className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-fg-muted mb-1 font-semibold">Delivery Notes / Receiver Name</label>
-                <textarea
-                  rows={2}
-                  value={modalNotes}
-                  onChange={(e) => setModalNotes(e.target.value)}
-                  placeholder="Optional delivery remarks or party receiver name..."
-                  className={`${THEME_CLASSES.input} w-full`}
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
                 <button
                   type="button"
                   onClick={() => setDeliveryModalOrder(null)}
                   className={THEME_CLASSES.buttonSecondary}
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className={THEME_CLASSES.buttonSuccess}
-                >
-                  <CheckCircle2 size={14} /> Mark Delivered &amp; Unlock Invoice
+                  ✕
                 </button>
               </div>
-            </form>
+
+              {modalDeliveryError && (
+                <div className="p-3 rounded-lg bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs flex items-center gap-2">
+                  <AlertTriangle size={14} className="shrink-0" />
+                  <span>{modalDeliveryError}</span>
+                </div>
+              )}
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setModalDeliveryError(null);
+                  if (hasShortDelivery && !modalShortDeliveryReason.trim()) {
+                    setModalDeliveryError('Select a Short-Delivery Reason because Delivered Qty is less than Expected Qty.');
+                    return;
+                  }
+                  const lineDeliveries: Record<string, { deliveredQty: number; reason?: string }> = {};
+                  orderLines.forEach((l) => {
+                    const exp = Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0);
+                    const del =
+                      modalLineDeliveredQty[l.id] !== undefined
+                        ? Math.min(exp, Math.max(0, Math.round(Number(modalLineDeliveredQty[l.id]) || 0)))
+                        : exp;
+                    lineDeliveries[l.id] = {
+                      deliveredQty: del,
+                      reason: del < exp ? modalShortDeliveryReason.trim() : undefined,
+                    };
+                  });
+
+                  const res = markOrdersDelivered({
+                    orderIds: [deliveryModalOrder.id],
+                    deliveredByName: modalDeliveredBy || currentUser?.name || 'Billing Executive',
+                    deliveredByCode: currentUser?.user_code,
+                    deliveredByRole: currentUser?.role || activeRole,
+                    proofRef: modalProofRef,
+                    proofPhotoUrl: modalProofPhotoUrl || undefined,
+                    shortDeliveryReason: hasShortDelivery ? modalShortDeliveryReason.trim() : undefined,
+                    notes: modalNotes,
+                    cratesIssued: modalCratesIssued,
+                    cratesReturned: modalCratesReturned,
+                    lineDeliveries,
+                    onRemoteConflict: (msg) => setDeliveryBanner({ type: 'error', text: msg }),
+                  });
+                  setDeliveryBanner({
+                    type: res.success ? 'success' : 'error',
+                    text: res.message,
+                  });
+                  setDeliveryModalOrder(null);
+                }}
+                className="space-y-4 text-xs"
+              >
+                {/* Line-by-line Expected vs Delivered vs Undelivered */}
+                <div className={THEME_CLASSES.tableWrapper}>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className={THEME_CLASSES.tableHeadRow}>
+                          <th className="py-2 px-3">SKU Product</th>
+                          <th className="py-2 px-3 text-right">Expected Qty</th>
+                          <th className="py-2 px-3 text-right w-32">Delivered Qty</th>
+                          <th className="py-2 px-3 text-right">Undelivered</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border text-fg">
+                        {orderLines.map((line) => {
+                          const expected = Math.max(0, Number(line.verified_quantity ?? line.quantity) || 0);
+                          const delivered =
+                            modalLineDeliveredQty[line.id] !== undefined
+                              ? Math.min(expected, Math.max(0, Math.round(Number(modalLineDeliveredQty[line.id]) || 0)))
+                              : expected;
+                          const undelivered = Math.max(0, expected - delivered);
+                          return (
+                            <tr key={line.id} className={THEME_CLASSES.tableRow}>
+                              <td className="py-2 px-3">
+                                <div className="font-semibold text-fg-emphasized">{line.sku_name}</div>
+                                <div className="text-[10px] font-mono text-fg-subtle">
+                                  {skus.find((s) => s.id === line.sku_id)?.code || line.sku_id}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-semibold text-fg-muted tabular-nums">
+                                {expected}
+                              </td>
+                              <td className="py-2 px-3 text-right">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={expected}
+                                  value={delivered}
+                                  onChange={(e) => {
+                                    const val = Math.min(expected, Math.max(0, Math.round(Number(e.target.value) || 0)));
+                                    setModalLineDeliveredQty((prev) => ({
+                                      ...prev,
+                                      [line.id]: val,
+                                    }));
+                                  }}
+                                  className={`${THEME_CLASSES.input} w-24 text-right font-mono font-bold tabular-nums !py-1`}
+                                />
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono font-bold tabular-nums">
+                                {undelivered > 0 ? (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800 text-[10px]">
+                                    -{undelivered}
+                                  </span>
+                                ) : (
+                                  <span className="text-fg-subtle">0</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Mandatory Reason & Proof Photo when reduced */}
+                {hasShortDelivery && (
+                  <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 space-y-3">
+                    <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                      <AlertTriangle size={14} />
+                      Modified at Delivery (-{totalUndelivered} units) — Original order qty stays preserved &amp; Admin/Accountant will be notified.
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-amber-900 dark:text-amber-200 mb-1 font-semibold">
+                          Short-Delivery Reason *
+                        </label>
+                        <select
+                          value={modalShortDeliveryReason}
+                          onChange={(e) => setModalShortDeliveryReason(e.target.value)}
+                          className={`${THEME_CLASSES.select} w-full`}
+                          required
+                        >
+                          <option value="">Select reason...</option>
+                          <option value="Store Closed">Store Closed</option>
+                          <option value="Customer Refused">Customer Refused</option>
+                          <option value="Damaged in Transit">Damaged in Transit</option>
+                          <option value="Short Loaded at Depot">Short Loaded at Depot</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-amber-900 dark:text-amber-200 mb-1 font-semibold">
+                          Signed Delivery Challan Photo (Optional)
+                        </label>
+                        <label className="flex items-center gap-2 px-3 py-2 rounded-lg bg-surface border border-amber-300 dark:border-amber-700 text-fg-muted hover:text-fg-emphasized cursor-pointer transition-colors">
+                          <Upload size={14} className="shrink-0" />
+                          <span className="truncate">
+                            {modalProofPhotoUrl ? 'Photo attached (click to replace)' : 'Attach signed challan photo'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              const reader = new FileReader();
+                              reader.onload = () => {
+                                if (typeof reader.result === 'string') setModalProofPhotoUrl(reader.result);
+                              };
+                              reader.readAsDataURL(file);
+                            }}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-fg-muted mb-1 font-semibold">Delivered / Verified By</label>
+                    <input
+                      type="text"
+                      value={modalDeliveredBy}
+                      onChange={(e) => setModalDeliveredBy(e.target.value)}
+                      className={`${THEME_CLASSES.input} w-full`}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-fg-muted mb-1 font-semibold">Sheet / Gate Pass Ref #</label>
+                    <input
+                      type="text"
+                      value={modalProofRef}
+                      onChange={(e) => setModalProofRef(e.target.value)}
+                      placeholder="e.g., SHEET-102 / POD"
+                      className={`${THEME_CLASSES.input} w-full font-mono`}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-fg-muted mb-1 font-semibold">Crates Issued</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={modalCratesIssued}
+                      onChange={(e) => setModalCratesIssued(Number(e.target.value) || 0)}
+                      className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-fg-muted mb-1 font-semibold">Empty Crates Returned</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={modalCratesReturned}
+                      onChange={(e) => setModalCratesReturned(Number(e.target.value) || 0)}
+                      className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-fg-muted mb-1 font-semibold">Delivery Notes / Receiver Name</label>
+                  <textarea
+                    rows={2}
+                    value={modalNotes}
+                    onChange={(e) => setModalNotes(e.target.value)}
+                    placeholder="Optional delivery remarks or party receiver name..."
+                    className={`${THEME_CLASSES.input} w-full`}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border">
+                  <div className="text-[11px] text-fg-muted font-mono tabular-nums">
+                    Expected {totalExpected} → Delivered {totalDelivered}
+                    {hasShortDelivery ? ` (${totalUndelivered} stay in depot)` : ''}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryModalOrder(null)}
+                      className={THEME_CLASSES.buttonSecondary}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer"
+                    >
+                      <CheckCircle2 size={14} /> Mark Delivered &amp; Unlock Invoice
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

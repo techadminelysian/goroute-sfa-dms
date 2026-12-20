@@ -18,6 +18,7 @@ import { AccessDenied } from './components/common/AccessDenied';
 import { TenantSettingsModal } from './components/settings/TenantSettingsModal';
 import { FirebaseConfigModal } from './components/settings/FirebaseConfigModal';
 import { AuthModal } from './components/auth/AuthModal';
+import { ChangePasswordModal } from './components/auth/ChangePasswordModal';
 import { isTenantSettingsAuthorized, isOnboardingAuthorized, isMobileOnlyRole, formatRoleDisplayName, getWebPortalBlockedMessage } from './utils/authClient';
 import { THEME_CLASSES } from './theme/tokens';
 import { Languages, ShieldAlert, Smartphone, LogOut } from 'lucide-react';
@@ -33,6 +34,7 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isFirebaseOpen, setIsFirebaseOpen] = useState(false);
   const [isAuthOpen, setIsAuthOpen] = useState(false);
+  const [isManagePasswordOpen, setIsManagePasswordOpen] = useState(false);
 
   // Enforce English language for web portal users
   useEffect(() => {
@@ -137,6 +139,8 @@ export default function App() {
         }}
         onOpenFirebaseModal={() => setIsFirebaseOpen(true)}
         onOpenAuth={() => setIsAuthOpen(true)}
+        onOpenManagePassword={() => setIsManagePasswordOpen(true)}
+        onNavigate={setActiveModule}
         activeModule={activeModule}
       />
 
@@ -269,7 +273,15 @@ export default function App() {
         />
       )}
 
-      {/* Onboarding Modal Overlay - Strictly restricted to user Yash Sharma */}
+      {/* Self-Service Manage Password Modal (Non-Admin Staff) */}
+      {isManagePasswordOpen && (
+        <ChangePasswordModal
+          isOpen={isManagePasswordOpen}
+          onClose={() => setIsManagePasswordOpen(false)}
+        />
+      )}
+
+      {/* Onboarding Modal Overlay - Restricted to authorized platform administrators */}
       {isOnboardingOpen && isOnboardingAllowed && (
         <div className="fixed inset-0 z-50 bg-[rgba(9,11,14,0.55)] backdrop-blur-sm overflow-y-auto p-4">
           <div className="relative max-w-4xl mx-auto">
@@ -289,7 +301,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Settings Modal Overlay - Only visible to backend user 7830260134 */}
+      {/* Settings Modal Overlay - Restricted to authorized platform administrators */}
       {isSettingsOpen && isTenantSettingsAllowed && (
         <TenantSettingsModal onClose={() => setIsSettingsOpen(false)} />
       )}

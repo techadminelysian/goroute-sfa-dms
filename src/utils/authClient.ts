@@ -87,31 +87,30 @@ export function isValidMobileNumber(mobile: string): boolean {
   return /^[6-9]\d{9}$/.test(sanitized);
 }
 
-/**
- * Checks if the user is authorized to access Tenant Settings.
- * Strictly limited to backend team user ID / mobile: 7830260134.
- */
-export function isTenantSettingsAuthorized(user: { id?: string; mobile_number?: string } | null | undefined): boolean {
-  if (!user) return false;
-  const cleanMobile = user.mobile_number ? sanitizeMobileNumber(user.mobile_number) : '';
-  const cleanId = user.id ? sanitizeMobileNumber(user.id) : '';
-  return user.id === '7830260134' || cleanMobile === '7830260134' || cleanId === '7830260134';
+export function sanitizeUserForClient<T extends Record<string, any> | null | undefined>(user: T): T {
+  if (!user || typeof user !== 'object') return user;
+  const { password_hash: _ph, salt: _s, password: _pw, ...safeUser } = user as any;
+  return safeUser as T;
 }
 
 /**
- * Checks if the user is authorized to access Onboarding Wizard / Tenant Setup.
- * Strictly limited to the user: Yash Sharma.
+ * Checks if the user is authorized to access Tenant Settings via explicit RBAC capability flags.
  */
-export function isOnboardingAuthorized(user: { id?: string; name?: string; email?: string; mobile_number?: string } | null | undefined): boolean {
+export function isTenantSettingsAuthorized(
+  user: { can_manage_tenant_settings?: boolean; is_platform_admin?: boolean } | null | undefined
+): boolean {
   if (!user) return false;
-  const name = (user.name || '').trim().toLowerCase();
-  const id = (user.id || '').trim().toLowerCase();
-  const email = (user.email || '').trim().toLowerCase();
-  return (
-    name.includes('yash') ||
-    id.includes('yash') ||
-    email.includes('yash')
-  );
+  return Boolean(user.can_manage_tenant_settings || user.is_platform_admin);
+}
+
+/**
+ * Checks if the user is authorized to access Onboarding Wizard / Tenant Setup via explicit RBAC capability flags.
+ */
+export function isOnboardingAuthorized(
+  user: { can_access_onboarding?: boolean; can_manage_tenant_settings?: boolean; is_platform_admin?: boolean } | null | undefined
+): boolean {
+  if (!user) return false;
+  return Boolean(user.can_access_onboarding || user.can_manage_tenant_settings || user.is_platform_admin);
 }
 
 // Password Complexity Requirement: Min 8 chars, at least 1 letter, 1 number
@@ -189,6 +188,9 @@ export function getSavedSession(): AuthSession | null {
       clearSession();
       return null;
     }
+    if (session?.user) {
+      session.user = sanitizeUserForClient(session.user);
+    }
     return session;
   } catch {
     clearSession();
@@ -197,7 +199,11 @@ export function getSavedSession(): AuthSession | null {
 }
 
 export function saveSession(session: AuthSession, rememberMe: boolean = true): void {
-  const json = JSON.stringify(session);
+  const safeSession: AuthSession = {
+    ...session,
+    user: sanitizeUserForClient(session.user),
+  };
+  const json = JSON.stringify(safeSession);
   if (rememberMe) {
     localStorage.setItem(AUTH_SESSION_KEY, json);
   } else {

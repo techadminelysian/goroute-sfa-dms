@@ -9,6 +9,7 @@ import {
   UNMAPPED_DISPATCH_POINT_LABEL,
 } from '../../utils/dispatchRouting';
 import { generateNextUserCode, resolveDisplayUserCode } from '../../utils/userCode';
+import { isCfsMarginRateConfigured } from '../../utils/cfsMarginLedger';
 import { CAMappingMatrix } from './CAMappingMatrix';
 import { BEAbsenceRemappingTool } from './BEAbsenceRemappingTool';
 import { CompanySKUAccessMatrix } from './CompanySKUAccessMatrix';
@@ -149,6 +150,12 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
   const [dpCode, setDpCode] = useState('');
   const [dpIsCentral, setDpIsCentral] = useState(false);
   const [dpIsCentralManual, setDpIsCentralManual] = useState(false);
+  const [dpTotalCrates, setDpTotalCrates] = useState<string>('250');
+  const [dpAvailableCrates, setDpAvailableCrates] = useState<string>('250');
+  const [dpAvailableManual, setDpAvailableManual] = useState(false);
+  const [editingCrateDpId, setEditingCrateDpId] = useState<string | null>(null);
+  const [editDpTotalCrates, setEditDpTotalCrates] = useState<string>('0');
+  const [editDpAvailableCrates, setEditDpAvailableCrates] = useState<string>('0');
   const [deletingDispatchPoint, setDeletingDispatchPoint] = useState<DispatchPoint | null>(null);
   const [dpError, setDpError] = useState<string | null>(null);
   const [dpSuccess, setDpSuccess] = useState<string | null>(null);
@@ -752,6 +759,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
     const resolvedHubFlag = dpIsCentralManual
       ? dpIsCentral
       : resolveDefaultIsCentralWarehouse(formattedCode, nameVal.formatted!);
+    const parsedTotalCrates = Math.max(0, Math.round(Number(dpTotalCrates) || 0));
+    const parsedAvailableCrates = dpAvailableManual
+      ? Math.max(0, Math.round(Number(dpAvailableCrates) || 0))
+      : parsedTotalCrates;
 
     addDispatchPoint({
       id: `dp_${Date.now()}`,
@@ -762,12 +773,17 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       supervisor_name: 'No Supervisor',
       phone: '+91 98111 00000',
       is_central_warehouse: resolvedHubFlag,
+      total_crates: parsedTotalCrates,
+      available_crates: parsedAvailableCrates,
     });
 
     setDpName('');
     setDpCode('');
     setDpIsCentral(false);
     setDpIsCentralManual(false);
+    setDpTotalCrates('250');
+    setDpAvailableCrates('250');
+    setDpAvailableManual(false);
     setDpSuccess(`Dispatch point "${nameVal.formatted}" added successfully!`);
     setTimeout(() => setDpSuccess(null), 4000);
   };
@@ -875,6 +891,13 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
           parsedCompanyMarginRates[compId] = Math.round(n * 100) / 100;
         }
       });
+      const hasPositiveOverride = Object.values(parsedCompanyMarginRates).some((r) => r > 0);
+      if (parsedCfsMarginRate <= 0 && !hasPositiveOverride) {
+        setFormError(
+          'CFS Margin Rate (%) must be greater than 0% (or set at least one positive per-company override) so CFS orders do not silently accrue ₹0 margin.'
+        );
+        return;
+      }
     }
 
     const newUser: User = {
@@ -1902,35 +1925,72 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
           )}
 
           {canManageCompany && (
-            <form onSubmit={handleAddDispatch} className={`p-3 ${THEME_CLASSES.card} grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs items-center`}>
-              <input
-                type="text"
-                placeholder="Warehouse / Depot Name"
-                value={dpName}
-                onChange={(e) => {
-                  const nextName = e.target.value;
-                  setDpName(nextName);
-                  if (!dpIsCentralManual) {
-                    setDpIsCentral(resolveDefaultIsCentralWarehouse(dpCode, nextName));
-                  }
-                }}
-                className={THEME_CLASSES.input}
-                required
-              />
-              <input
-                type="text"
-                placeholder="Code (e.g. OFC-01, KNP-02)"
-                value={dpCode}
-                onChange={(e) => {
-                  const nextCode = e.target.value;
-                  setDpCode(nextCode);
-                  if (!dpIsCentralManual) {
-                    setDpIsCentral(resolveDefaultIsCentralWarehouse(nextCode, dpName));
-                  }
-                }}
-                className={`${THEME_CLASSES.input} font-mono uppercase`}
-              />
-              <label className="flex items-center gap-2 px-3 py-2 rounded-lg bg-muted border border-border cursor-pointer select-none">
+            <form onSubmit={handleAddDispatch} className={`p-3 ${THEME_CLASSES.card} grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 text-xs items-end`}>
+              <div>
+                <label className="block text-[10px] font-semibold text-fg-muted mb-1">Warehouse / Depot Name</label>
+                <input
+                  type="text"
+                  placeholder="Warehouse / Depot Name"
+                  value={dpName}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    setDpName(nextName);
+                    if (!dpIsCentralManual) {
+                      setDpIsCentral(resolveDefaultIsCentralWarehouse(dpCode, nextName));
+                    }
+                  }}
+                  className={`${THEME_CLASSES.input} w-full`}
+                  required
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-fg-muted mb-1">Code</label>
+                <input
+                  type="text"
+                  placeholder="e.g. OFC-01, KNP-02"
+                  value={dpCode}
+                  onChange={(e) => {
+                    const nextCode = e.target.value;
+                    setDpCode(nextCode);
+                    if (!dpIsCentralManual) {
+                      setDpIsCentral(resolveDefaultIsCentralWarehouse(nextCode, dpName));
+                    }
+                  }}
+                  className={`${THEME_CLASSES.input} w-full font-mono uppercase`}
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-fg-muted mb-1">Total Crate Pool</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={dpTotalCrates}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setDpTotalCrates(nextVal);
+                    if (!dpAvailableManual) {
+                      setDpAvailableCrates(nextVal);
+                    }
+                  }}
+                  placeholder="Total crates"
+                  className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-fg-muted mb-1">Available at Depot</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={dpAvailableCrates}
+                  onChange={(e) => {
+                    setDpAvailableManual(true);
+                    setDpAvailableCrates(e.target.value);
+                  }}
+                  placeholder="Available crates"
+                  className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
+                />
+              </div>
+              <label className="flex items-center gap-2 px-3 py-2 rounded-lg bg-muted border border-border cursor-pointer select-none h-[34px]">
                 <input
                   type="checkbox"
                   checked={dpIsCentral}
@@ -1940,9 +2000,9 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   }}
                   className="rounded border-border text-brand-solid focus:ring-brand-solid"
                 />
-                <span className="text-fg font-medium">Central Warehouse Hub</span>
+                <span className="text-fg font-medium truncate">Central Warehouse Hub</span>
               </label>
-              <button type="submit" className={THEME_CLASSES.buttonSuccess}>
+              <button type="submit" className={`${THEME_CLASSES.buttonSuccess} h-[34px] justify-center`}>
                 <Plus size={14} /> Add Dispatch Point
               </button>
             </form>
@@ -1955,6 +2015,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   <th className="p-3">Hub Code</th>
                   <th className="p-3">Name</th>
                   <th className="p-3">Hub Topology</th>
+                  <th className="p-3">Crate Pool (Avail / Total)</th>
                   <th className="p-3">Supervisor</th>
                   <th className="p-3">Linked Principal Companies</th>
                   <th className="p-3 text-right">Actions</th>
@@ -1963,7 +2024,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               <tbody className="divide-y divide-border text-fg">
                 {dispatchPoints.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="p-6 text-center text-fg-muted">
+                    <td colSpan={7} className="p-6 text-center text-fg-muted">
                       No Dispatch Points found.
                     </td>
                   </tr>
@@ -1972,6 +2033,9 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     const linkedComps = companies.filter((c) => c.dispatch_point_id === dp.id);
                     const supervisorInfo = resolveDispatchPointSupervisor(dp, users);
                     const isHub = Boolean(dp.is_central_warehouse);
+                    const availCrates = Math.max(0, Number(dp.available_crates ?? dp.total_crates ?? 0));
+                    const totalCrates = Math.max(0, Number(dp.total_crates ?? dp.available_crates ?? 0));
+                    const isEditingCrates = editingCrateDpId === dp.id;
                     return (
                       <tr key={dp.id} className={THEME_CLASSES.tableRow}>
                         <td className="p-3 font-mono font-bold text-fg-emphasized">{dp.code}</td>
@@ -1999,6 +2063,79 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                               </button>
                             )}
                           </div>
+                        </td>
+                        <td className="p-3">
+                          {isEditingCrates ? (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <div className="flex flex-col">
+                                <span className="text-[9px] text-fg-subtle">Avail</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  aria-label={`Available crates for ${dp.name}`}
+                                  value={editDpAvailableCrates}
+                                  onChange={(e) => setEditDpAvailableCrates(e.target.value)}
+                                  className={`${THEME_CLASSES.input} w-20 !py-1 !px-1.5 font-mono tabular-nums`}
+                                />
+                              </div>
+                              <div className="flex flex-col">
+                                <span className="text-[9px] text-fg-subtle">Total Pool</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  aria-label={`Total crates for ${dp.name}`}
+                                  value={editDpTotalCrates}
+                                  onChange={(e) => setEditDpTotalCrates(e.target.value)}
+                                  className={`${THEME_CLASSES.input} w-20 !py-1 !px-1.5 font-mono tabular-nums`}
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextAvail = Math.max(0, Math.round(Number(editDpAvailableCrates) || 0));
+                                  const nextTotal = Math.max(0, Math.round(Number(editDpTotalCrates) || 0));
+                                  updateDispatchPoint(dp.id, {
+                                    available_crates: nextAvail,
+                                    total_crates: nextTotal,
+                                  });
+                                  setEditingCrateDpId(null);
+                                  setDpSuccess(
+                                    `${dp.name} (${dp.code}) crate pool updated to ${nextAvail} available / ${nextTotal} total.`
+                                  );
+                                  setTimeout(() => setDpSuccess(null), 3500);
+                                }}
+                                className={`${THEME_CLASSES.buttonSuccess} !px-2 !py-1 !text-[10px] mt-3`}
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingCrateDpId(null)}
+                                className={`${THEME_CLASSES.buttonSecondary} !px-2 !py-1 !text-[10px] mt-3`}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono tabular-nums font-bold text-fg-emphasized">
+                                <span className="text-brand-fg">{availCrates}</span> / {totalCrates}
+                              </span>
+                              {canManageCompany && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCrateDpId(dp.id);
+                                    setEditDpAvailableCrates(String(availCrates));
+                                    setEditDpTotalCrates(String(totalCrates));
+                                  }}
+                                  className="text-[11px] font-semibold text-brand-fg hover:underline cursor-pointer"
+                                >
+                                  Edit Crates
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="p-3">
                           {supervisorInfo.supervisorName === 'No Supervisor' ? (
@@ -2896,13 +3033,23 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                       )}
                                     </div>
                                     <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-border/60">
-                                      <span className={THEME_CLASSES.badgeSuccess}>
-                                        <Coins size={10} />
-                                        <span className="font-mono tabular-nums">
-                                          {Number(u.cfs_margin_rate_percent ?? 0).toFixed(2).replace(/\.00$/, '')}%
+                                      {isCfsMarginRateConfigured(u) ? (
+                                        <span className={THEME_CLASSES.badgeSuccess}>
+                                          <Coins size={10} />
+                                          <span className="font-mono tabular-nums">
+                                            {Number(u.cfs_margin_rate_percent ?? 0).toFixed(2).replace(/\.00$/, '')}%
+                                          </span>
+                                          <span>• {(u.cfs_payout_cycle || activeTenantSettings?.default_cfs_payout_cycle || 'WEEKLY').replace('_', '-')}</span>
                                         </span>
-                                        <span>• {(u.cfs_payout_cycle || activeTenantSettings?.default_cfs_payout_cycle || 'WEEKLY').replace('_', '-')}</span>
-                                      </span>
+                                      ) : (
+                                        <span
+                                          className={THEME_CLASSES.badgePending}
+                                          title="CFS margin rate is unconfigured (0%). Configure before invoicing CFS orders."
+                                        >
+                                          <AlertTriangle size={10} />
+                                          <span>Rate Unconfigured (0%)</span>
+                                        </span>
+                                      )}
                                       {u.cfs_company_margin_rates && Object.keys(u.cfs_company_margin_rates).length > 0 && (
                                         <span className="text-[10px] font-mono text-fg-muted">
                                           +{Object.keys(u.cfs_company_margin_rates).length} co.
@@ -3834,6 +3981,14 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     nextCompanyRates[cid] = Math.round(n * 100) / 100;
                   }
                 });
+                const hasPositiveOverride = Object.values(nextCompanyRates).some((r) => r > 0);
+                if (parsedRate <= 0 && !hasPositiveOverride) {
+                  setUserRosterBanner({
+                    type: 'error',
+                    text: `Please enter a positive CFS Margin Rate (> 0%) or a positive company override for ${editingCfsMarginUser.name}.`,
+                  });
+                  return;
+                }
                 updateUser(editingCfsMarginUser.id, {
                   cfs_margin_rate_percent: parsedRate,
                   cfs_payout_cycle: editCfsPayoutCycleInput,

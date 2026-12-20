@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { Invoice, InvoiceType, Payment, PaymentMode, Order, Retailer } from '../../types';
+import { PageHeader } from '../common/PageHeader';
+import { formatINR } from '../../utils/currency';
 import { resolveDisplayUserCode } from '../../utils/userCode';
 import {
   computeIssuedQtyBillingSummary,
@@ -25,17 +27,32 @@ import {
   UNMAPPED_DISPATCH_POINT_LABEL
 } from '../../utils/dispatchRouting';
 import {
+  getISTDateString,
   getTodayISTDateString,
   getTomorrowISTDateString,
   partitionDispatchOrdersForDate,
   getOrderEffectiveDispatchDate
 } from '../../utils/dispatchBatching';
 import {
+  formatBestISTDateTime,
+  formatCleanPaymentDescription,
+  formatHumanPaymentMode,
+  formatHumanRole,
+  formatHumanStatus,
+  formatISTDateOnly,
+  formatISTDateTime,
+  sortNewestFirst,
+} from '../../utils/dateFormat';
+import {
   buildPartyCreditRecords,
   canApproveCreditNoteDiscount,
   canVerifyB2BPayments,
   PartyCreditRecord,
 } from '../../utils/creditLedger';
+import {
+  isCfsMarginRateConfigured,
+  resolveCfsUserForInvoice,
+} from '../../utils/cfsMarginLedger';
 import { KPICard } from '../common/KPICard';
 import { CreditNoteApprovalsPanel } from '../common/CreditNoteApprovalsPanel';
 import { TablePagination, AllowedPageSize } from '../common/TablePagination';
@@ -112,9 +129,18 @@ export const BillingInvoicing: React.FC = () => {
     finalizeDispatchBatch,
   } = useAppStore();
 
+  const effectiveRoleForTab = activeRole || currentUser?.role;
+  const isAccountantOnlyRole = effectiveRoleForTab === 'ACCOUNTANT';
   const [activeTab, setActiveTab] = useState<
-    'VERIFY_ORDERS' | 'DISPATCH_SHEET' | 'READY_TO_INVOICE' | 'INVOICES' | 'PAYMENTS' | 'DISCOUNT_APPROVALS'
-  >('VERIFY_ORDERS');
+    | 'VERIFY_ORDERS'
+    | 'DISPATCH_SHEET'
+    | 'READY_TO_INVOICE'
+    | 'INVOICES'
+    | 'PAYMENTS'
+    | 'DISCOUNT_APPROVALS'
+    | 'APPROVED_CREDIT_NOTES'
+  >(() => (isAccountantOnlyRole ? 'PAYMENTS' : 'VERIFY_ORDERS'));
+  const [approvedCnSearch, setApprovedCnSearch] = useState<string>('');
   const [readyOrdersPage, setReadyOrdersPage] = useState<number>(1);
   const [readyOrdersPageSize, setReadyOrdersPageSize] = useState<AllowedPageSize>(20);
 
@@ -203,13 +229,110 @@ export const BillingInvoicing: React.FC = () => {
     }, 5500);
   };
 
-  // Checks for Role Rights (SUB_ADMIN & ACCOUNTANT share parity with ADMIN on B2B reconciliation/locking/pending payment edits)
-  const isAccountant = canVerifyB2BPayments(activeRole);
-  const isBillingExec = activeRole === 'BILLING' || activeRole === 'ADMIN' || activeRole === 'SUB_ADMIN';
-  const isCreditNoteApprover = canApproveCreditNoteDiscount(activeRole);
+  // Checks for Role Rights (SUB_ADMIN & ACCOUNTANT share parity with ADMIN on B2B payment reconciliation; invoice/CN/lock mutations require BILLING/ADMIN/SUB_ADMIN)
+  const effectiveRole = activeRole || currentUser?.role;
+  const isAccountantOnly = effectiveRole === 'ACCOUNTANT';
+  const isAccountant = canVerifyB2BPayments(effectiveRole);
+  const isBillingExec = effectiveRole === 'BILLING' || effectiveRole === 'ADMIN' || effectiveRole === 'SUB_ADMIN';
+  const isCreditNoteApprover = canApproveCreditNoteDiscount(effectiveRole);
   const pendingCreditNoteApprovalsCount =
     creditNoteRequests.filter((r) => r.status === 'PENDING_ADMIN_APPROVAL').length +
     stockCorrectionRequests.filter((r) => r.status === 'PENDING_ADMIN_APPROVAL').length;
+
+  useEffect(() => {
+    if (
+      isAccountantOnly &&
+      (activeTab === 'VERIFY_ORDERS' ||
+        activeTab === 'DISPATCH_SHEET' ||
+        activeTab === 'READY_TO_INVOICE' ||
+        activeTab === 'DISCOUNT_APPROVALS')
+    ) {
+      setActiveTab('PAYMENTS');
+    } else if (!isAccountantOnly && activeTab === 'APPROVED_CREDIT_NOTES') {
+      setActiveTab(isCreditNoteApprover ? 'DISCOUNT_APPROVALS' : 'VERIFY_ORDERS');
+    }
+  }, [isAccountantOnly, isCreditNoteApprover, activeTab]);
+
+  // Approved Credit Notes read-only accounting register (deduplicated across creditNoteRequests + legacy approved invoices)
+  const approvedCreditNoteRows = (() => {
+    const seenKeys = new Set<string>();
+    const rows: {
+      id: string;
+      creditNoteNumber: string;
+      partyName: string;
+      invoiceNumber: string;
+      grossAmount: number;
+      creditNoteAmount: number;
+      netPayable: number;
+      approvedBy: string;
+      reason: string;
+      timestamp: string;
+      fallbackTimestamps: (string | null | undefined)[];
+    }[] = [];
+
+    creditNoteRequests
+      .filter((r) => r.status === 'APPROVED')
+      .forEach((req) => {
+        const cnNum = (req.credit_note_number || '').trim();
+        if (cnNum) seenKeys.add(cnNum.toUpperCase());
+        if (req.invoice_id) seenKeys.add(`INV:${req.invoice_id}`);
+        const gross = Number(req.gross_amount) || 0;
+        const cnAmt = Number(req.requested_discount_amount ?? req.discount_amount) || 0;
+        const net =
+          typeof req.proposed_net_amount === 'number' && !isNaN(req.proposed_net_amount)
+            ? Math.max(0, req.proposed_net_amount)
+            : Math.max(0, gross - cnAmt);
+        rows.push({
+          id: req.id,
+          creditNoteNumber: cnNum || `CN-${req.id.slice(-6)}`,
+          partyName: req.party_name || 'Direct Party',
+          invoiceNumber: req.invoice_number || req.invoice_id || '—',
+          grossAmount: gross,
+          creditNoteAmount: cnAmt,
+          netPayable: net,
+          approvedBy: req.reviewed_by_name || req.reviewed_by_role || 'Admin / Sub-Admin',
+          reason: req.reason || '',
+          timestamp: req.reviewed_at || req.updated_at || req.created_at || req.requested_at || '',
+          fallbackTimestamps: [req.reviewed_at, req.updated_at, req.created_at, req.requested_at],
+        });
+      });
+
+    invoices
+      .filter(
+        (inv) =>
+          inv.is_credit_note_discount &&
+          inv.discount_approval_status !== 'PENDING_ADMIN_APPROVAL' &&
+          inv.discount_approval_status !== 'REJECTED' &&
+          (Number(inv.credit_note_discount_amount) || 0) > 0
+      )
+      .forEach((inv) => {
+        const cnNum = (inv.credit_note_number || '').trim();
+        if ((cnNum && seenKeys.has(cnNum.toUpperCase())) || seenKeys.has(`INV:${inv.id}`)) {
+          return;
+        }
+        const cnAmt = Number(inv.credit_note_discount_amount) || 0;
+        const net = Math.max(0, Number(inv.total_amount) || 0);
+        const gross =
+          typeof inv.gross_amount === 'number' && inv.gross_amount >= net
+            ? inv.gross_amount
+            : net + cnAmt;
+        rows.push({
+          id: `inv_cn_${inv.id}`,
+          creditNoteNumber: cnNum || `CN-${inv.invoice_number}`,
+          partyName: inv.retailer_name || 'Direct Party',
+          invoiceNumber: inv.invoice_number,
+          grossAmount: gross,
+          creditNoteAmount: cnAmt,
+          netPayable: net,
+          approvedBy: inv.discount_approved_by_name || inv.verified_by || 'Admin / Sub-Admin',
+          reason: inv.credit_note_reason || '',
+          timestamp: inv.discount_approved_at || inv.verified_at || inv.invoice_date || '',
+          fallbackTimestamps: [inv.discount_approved_at, inv.verified_at, inv.invoice_date],
+        });
+      });
+
+    return sortNewestFirst(rows);
+  })();
 
   // Effective Billing Executive ID
   const effectiveBEId =
@@ -240,13 +363,15 @@ export const BillingInvoicing: React.FC = () => {
   );
 
   // Orders ready for Final Invoicing (Strictly locked until status === 'DELIVERED')
-  const readyToInvoiceOrders = orders.filter((o) => {
-    if (o.status !== 'DELIVERED') return false;
-    if (activeRole === 'BILLING' || currentUser?.role === 'BILLING') {
-      return isOrderAssignedToBE(o, effectiveBEId, users, distributors);
-    }
-    return true;
-  });
+  const readyToInvoiceOrders = sortNewestFirst(
+    orders.filter((o) => {
+      if (o.status !== 'DELIVERED') return false;
+      if (activeRole === 'BILLING' || currentUser?.role === 'BILLING') {
+        return isOrderAssignedToBE(o, effectiveBEId, users, distributors);
+      }
+      return true;
+    })
+  );
 
   const totalReadyPages = Math.max(1, Math.ceil(readyToInvoiceOrders.length / readyOrdersPageSize));
   const safeReadyPage = Math.min(readyOrdersPage, totalReadyPages);
@@ -570,56 +695,61 @@ export const BillingInvoicing: React.FC = () => {
   ).sort();
 
   // Filtered Invoices (All Invoices Permanent Register)
-  const filteredInvoices = invoices.filter((inv) => {
-    const payInfo = getInvoicePaymentInfo(inv);
-    const displayPartyName = resolvePartyDisplayName(inv.retailer_id, inv.retailer_name);
+  const filteredInvoices = sortNewestFirst(
+    invoices.filter((inv) => {
+      const payInfo = getInvoicePaymentInfo(inv);
+      const displayPartyName = resolvePartyDisplayName(inv.retailer_id, inv.retailer_name);
 
-    if (filterType === 'REGISTERED_GST' && inv.invoice_type !== 'REGISTERED_GST') return false;
-    if (filterType === 'CASH_NON_GST' && inv.invoice_type !== 'CASH_NON_GST') return false;
-    if (filterType === 'CASH' && payInfo.category !== 'CASH') return false;
-    if (filterType === 'ONLINE' && payInfo.category !== 'ONLINE' && payInfo.category !== 'MIXED') return false;
-    if (filterType === 'UNPAID' && inv.status === 'PAID') return false;
-    if (filterType === 'WITH_CREDIT_NOTE' && !inv.is_credit_note_discount) return false;
-    if (filterType === 'ZOHO_PENDING' && inv.zoho_synced) return false;
+      if (filterType === 'REGISTERED_GST' && inv.invoice_type !== 'REGISTERED_GST') return false;
+      if (filterType === 'CASH_NON_GST' && inv.invoice_type !== 'CASH_NON_GST') return false;
+      if (filterType === 'CASH' && payInfo.category !== 'CASH') return false;
+      if (filterType === 'ONLINE' && payInfo.category !== 'ONLINE' && payInfo.category !== 'MIXED') return false;
+      if (filterType === 'UNPAID' && inv.status === 'PAID') return false;
+      if (filterType === 'WITH_CREDIT_NOTE' && !inv.is_credit_note_discount) return false;
+      if (filterType === 'ZOHO_PENDING' && inv.zoho_synced) return false;
 
-    if (filterStatus !== 'ALL' && inv.status !== filterStatus) return false;
-    if (filterParty !== 'ALL' && displayPartyName !== filterParty) return false;
-    if (filterInvoiceDp !== 'ALL' && inv.dispatch_point_id !== filterInvoiceDp) return false;
-    if (filterDateFrom && inv.invoice_date < filterDateFrom) return false;
-    if (filterDateTo && inv.invoice_date > filterDateTo) return false;
+      if (filterStatus !== 'ALL' && inv.status !== filterStatus) return false;
+      if (filterParty !== 'ALL' && displayPartyName !== filterParty) return false;
+      if (filterInvoiceDp !== 'ALL' && inv.dispatch_point_id !== filterInvoiceDp) return false;
+      const invYmd = getISTDateString(inv.invoice_date || inv.verified_at);
+      if (filterDateFrom && invYmd < filterDateFrom) return false;
+      if (filterDateTo && invYmd > filterDateTo) return false;
 
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      return (
-        (inv.invoice_number || '').toLowerCase().includes(q) ||
-        displayPartyName.toLowerCase().includes(q) ||
-        (inv.credit_note_number || '').toLowerCase().includes(q) ||
-        (inv.e_way_bill_no || '').toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        return (
+          (inv.invoice_number || '').toLowerCase().includes(q) ||
+          displayPartyName.toLowerCase().includes(q) ||
+          (inv.credit_note_number || '').toLowerCase().includes(q) ||
+          (inv.e_way_bill_no || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    })
+  );
 
   // Filtered Payments (Tab 3 Recon)
-  const filteredPayments = reconPayments.filter((p) => {
-    if (paymentFilterStatus === 'PENDING') {
-      if (!isPendingPaymentStatus(p.status)) return false;
-    } else if (paymentFilterStatus !== 'ALL' && p.status !== paymentFilterStatus) {
-      return false;
-    }
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const displayParty = resolvePartyDisplayName(p.retailer_id, p.retailer_name);
-      return (
-        (p.payment_number || '').toLowerCase().includes(q) ||
-        displayParty.toLowerCase().includes(q) ||
-        (p.remitted_by_name ? p.remitted_by_name.toLowerCase().includes(q) : false) ||
-        (p.reference_number || '').toLowerCase().includes(q) ||
-        (p.collector_name ? p.collector_name.toLowerCase().includes(q) : false)
-      );
-    }
-    return true;
-  });
+  const filteredPayments = sortNewestFirst(
+    reconPayments.filter((p) => {
+      if (paymentFilterStatus === 'PENDING') {
+        if (!isPendingPaymentStatus(p.status)) return false;
+      } else if (paymentFilterStatus !== 'ALL' && p.status !== paymentFilterStatus) {
+        return false;
+      }
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        const displayParty = resolvePartyDisplayName(p.retailer_id, p.retailer_name);
+        return (
+          (p.payment_number || '').toLowerCase().includes(q) ||
+          displayParty.toLowerCase().includes(q) ||
+          (p.remitted_by_name ? p.remitted_by_name.toLowerCase().includes(q) : false) ||
+          (p.reference_number || '').toLowerCase().includes(q) ||
+          (p.collector_name ? p.collector_name.toLowerCase().includes(q) : false)
+        );
+      }
+      return true;
+    })
+  );
 
   // Live Party Credit Gate records across Retailers, Distributors & CFS
   const partyCreditRecords = buildPartyCreditRecords({
@@ -752,6 +882,10 @@ export const BillingInvoicing: React.FC = () => {
 
   // Open Invoice Modal for a DELIVERED Order
   const handleOpenInvoiceModal = (ord: Order) => {
+    if (!isBillingExec) {
+      showBillingBanner('error', 'Only Billing Executive, Sub-Admin, or Admin can generate invoices.');
+      return;
+    }
     if (ord.status !== 'DELIVERED') {
       showBillingBanner(
         'error',
@@ -786,6 +920,20 @@ export const BillingInvoicing: React.FC = () => {
       return;
     }
 
+    const cfsUser = resolveCfsUserForInvoice(
+      { order_id: ord.id, company_id: ord.company_id } as Partial<Invoice>,
+      ord,
+      users,
+      distributors
+    );
+    if (cfsUser && !isCfsMarginRateConfigured(cfsUser, ord.company_id)) {
+      showBillingBanner(
+        'error',
+        `Invoicing Blocked: CFS Partner ${cfsUser.name} (${resolveDisplayUserCode(cfsUser)}) has no configured margin rate (0%). Please set cfs_margin_rate_percent in Setup > Users first.`
+      );
+      return;
+    }
+
     const billSummary = computeIssuedQtyBillingSummary(ord, skus);
     const grossTotal = billSummary.finalBillableAmount || Math.round((Number(ord.total_amount) || 0) * 100) / 100;
     const tax = type === 'REGISTERED_GST' ? billSummary.gstAmount : 0;
@@ -805,6 +953,14 @@ export const BillingInvoicing: React.FC = () => {
       ? discountOpts?.creditNoteNumber?.trim() || `CN-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
       : null;
 
+    const resolvedOrderRole = resolveEffectiveOrderSourceRole(ord, users, distributors);
+    const resolvedPartyId =
+      ord.retailer_id ||
+      cfsUser?.id ||
+      ord.commission_agent_id ||
+      (resolvedOrderRole === 'DISTRIBUTOR' ? ord.created_by_user_id : '') ||
+      '';
+
     const newInv: Invoice = {
       id: `inv_${Date.now()}`,
       tenant_id: activeTenant.id,
@@ -815,8 +971,9 @@ export const BillingInvoicing: React.FC = () => {
       invoice_type: type,
       order_id: ord.id,
       company_id: ord.company_id,
-      retailer_id: ord.retailer_id || '',
-      retailer_name: resolvePartyDisplayName(ord.retailer_id, ord.retailer_name_raw),
+      retailer_id: resolvedPartyId,
+      retailer_name: resolvePartyDisplayName(resolvedPartyId || ord.created_by_user_id, ord.retailer_name_raw),
+      cfs_user_id: cfsUser?.id ?? null,
       dispatch_point_id: ord.dispatch_point_id,
       subtotal,
       cgst: type === 'REGISTERED_GST' ? billSummary.cgst : 0,
@@ -828,8 +985,8 @@ export const BillingInvoicing: React.FC = () => {
       total_amount: netTotal,
       paid_amount: 0,
       status: netTotal === 0 ? 'PAID' : 'UNPAID',
-      invoice_date: new Date().toISOString().split('T')[0],
-      due_date: new Date(Date.now() + activeTenantSettings.credit_days_threshold * 86400000).toISOString().split('T')[0],
+      invoice_date: new Date().toISOString(),
+      due_date: new Date(Date.now() + activeTenantSettings.credit_days_threshold * 86400000).toISOString(),
       e_way_bill_no: type === 'REGISTERED_GST' ? `EWB-2710-${Math.floor(100000 + Math.random() * 900000)}` : undefined,
       irn_no: type === 'REGISTERED_GST' ? `irn_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}` : undefined,
       is_locked: false,
@@ -923,9 +1080,9 @@ export const BillingInvoicing: React.FC = () => {
       amount_variance: isAutoSettle ? 0 : null,
       discrepancy_status: isAutoSettle ? 'NONE' : 'NONE',
       payment_mode: payMode,
-      reference_number: payMode === 'CASH' ? (cleanRef || `CASH-${Date.now().toString().slice(-6)}`) : cleanRef,
+      reference_number: payMode === 'CASH' ? cleanRef : cleanRef,
       bank_name: null,
-      payment_date: new Date().toISOString().split('T')[0],
+      payment_date: new Date().toISOString(),
       matched_invoice_id: matchedInv ? matchedInv.id : null,
       status: isAutoSettle ? 'VERIFIED' : 'PENDING',
       collector_name: currentUser?.name || activeRole || 'Billing Staff',
@@ -1013,10 +1170,10 @@ export const BillingInvoicing: React.FC = () => {
     setEditingInvoicePartial(null);
   };
 
-  // Toggle Lock Invoice (Accountant / Sub-Admin / Admin)
+  // Toggle Lock Invoice (Billing Executive / Sub-Admin / Admin)
   const handleToggleLockInvoice = (inv: Invoice) => {
-    if (!isAccountant) {
-      showBillingBanner('error', 'Only Accountant, Sub-Admin, or Admin can lock/unlock reconciled invoices.');
+    if (!isBillingExec) {
+      showBillingBanner('error', 'Only Billing Executive, Sub-Admin, or Admin can lock/unlock invoices.');
       return;
     }
     if (inv.is_locked && inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL') {
@@ -1222,8 +1379,8 @@ export const BillingInvoicing: React.FC = () => {
       commission_agent_name: resolvedParty.commission_agent_id
         ? (users?.find((u) => u.id === resolvedParty.commission_agent_id)?.name || 'Commission Agent')
         : (users?.find((u) => u.role === 'COMMISSION_AGENT')?.name || 'Commission Agent'),
-      order_date: new Date().toISOString().split('T')[0],
-      delivery_date: new Date(Date.now() + 86400000).toISOString().split('T')[0],
+      order_date: new Date().toISOString(),
+      delivery_date: new Date(Date.now() + 86400000).toISOString(),
       status: 'PUNCHED',
       total_amount: inclusive.totalAmount,
       total_payable: inclusive.totalAmount,
@@ -1263,56 +1420,50 @@ export const BillingInvoicing: React.FC = () => {
           </button>
         </div>
       )}
-      {/* Module Title Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-bold text-fg-emphasized flex items-center gap-2">
-            <Receipt className="text-brand-fg" size={24} />
-            Billing, Invoicing & Financial Accounting Console
-          </h1>
-          <p className="text-xs text-fg-muted">
-            GST Billing Engine, Agent Collections Audit Queue, Ledger Reconciliation, and Zoho/Tally Finance Integration.
-          </p>
-        </div>
-
-        {/* Action Buttons */}
-        <div className="flex items-center gap-2">
-          <button
-            onClick={handleExportZohoSalesRegister}
-            className={`${THEME_CLASSES.buttonSecondary} text-xs flex items-center gap-1.5`}
-            title="Export GST Sales Register CSV formatted for Zoho Books or Tally ERP 9"
-          >
-            <FileSpreadsheet size={15} className="text-success-fg" /> Sales Register (Zoho/Tally)
-          </button>
-          <button
-            onClick={handleExportZohoPayments}
-            className={`${THEME_CLASSES.buttonPrimary} text-xs flex items-center gap-1.5`}
-            title="Export Payment Receipts CSV formatted for Zoho Finance"
-          >
-            <Download size={15} /> Export Payments (Zoho)
-          </button>
-        </div>
-      </div>
+      {/* Unified Module Header */}
+      <PageHeader
+        icon={Receipt}
+        title="Billing, Invoicing & Financial Accounting Console"
+        subtitle="GST billing engine, collections audit queue, ledger reconciliation, and Zoho/Tally finance integration."
+        actions={
+          <>
+            <button
+              onClick={handleExportZohoSalesRegister}
+              className={`${THEME_CLASSES.buttonSecondary} text-xs flex items-center gap-1.5`}
+              title="Export GST Sales Register CSV formatted for Zoho Books or Tally ERP 9"
+            >
+              <FileSpreadsheet size={15} className="text-success-fg" /> Sales Register (Zoho/Tally)
+            </button>
+            <button
+              onClick={handleExportZohoPayments}
+              className={`${THEME_CLASSES.buttonPrimary} text-xs flex items-center gap-1.5`}
+              title="Export Payment Receipts CSV formatted for Zoho Finance"
+            >
+              <Download size={15} /> Export Payments (Zoho)
+            </button>
+          </>
+        }
+      />
 
       {/* Financial KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KPICard
           title="Total Invoiced Value"
-          value={`₹${(totalInvoicedValue || 0).toLocaleString('en-IN')}`}
+          value={formatINR(totalInvoicedValue)}
           subtitle={`${gstInvoicesCount} GST | ${cashInvoicesCount} Cash Invoices`}
           icon={FileText}
           status="info"
         />
         <KPICard
           title="Reconciled Bank Collections"
-          value={`₹${(totalCollectedValue || 0).toLocaleString('en-IN')}`}
+          value={formatINR(totalCollectedValue)}
           subtitle={`${verifiedPaymentsCount} Verified | ${pendingPaymentsCount} Pending Reconciliation`}
           icon={CheckCircle2}
           status="success"
         />
         <KPICard
           title="Accounts Receivable (Outstanding)"
-          value={`₹${(totalOutstandingValue || 0).toLocaleString('en-IN')}`}
+          value={formatINR(totalOutstandingValue)}
           subtitle={`${creditExceededParties.length} Parties with Fund Shortage`}
           icon={DollarSign}
           status={totalOutstandingValue > 100000 ? 'warning' : 'neutral'}
@@ -1328,46 +1479,52 @@ export const BillingInvoicing: React.FC = () => {
 
       {/* Tab Navigation Bar */}
       <div className="flex border-b border-border gap-1 overflow-x-auto text-xs">
-        <button
-          onClick={() => setActiveTab('VERIFY_ORDERS')}
-          className={`px-4 py-2.5 font-semibold flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
-            activeTab === 'VERIFY_ORDERS'
-              ? 'border-brand-solid text-brand-fg bg-brand-subtle'
-              : 'border-transparent text-fg-muted hover:text-fg-emphasized'
-          }`}
-        >
-          <CheckCircle2 size={15} /> Verify Orders ({pendingVerificationOrders.length})
-        </button>
-        <button
-          onClick={() => setActiveTab('DISPATCH_SHEET')}
-          className={`px-4 py-2.5 font-semibold flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
-            activeTab === 'DISPATCH_SHEET'
-              ? 'border-brand-solid text-brand-fg bg-brand-subtle'
-              : 'border-transparent text-fg-muted hover:text-fg-emphasized'
-          }`}
-        >
-          <Truck size={15} /> Dispatch Sheet ({confirmedOrders.length})
-          {confirmedOrders.length > 0 && (
-            <span className="bg-info-solid text-white text-[10px] px-1.5 py-0.5 rounded-md font-bold tabular-nums">
-              {confirmedOrders.length}
-            </span>
-          )}
-        </button>
-        <button
-          onClick={() => setActiveTab('READY_TO_INVOICE')}
-          className={`px-4 py-2.5 font-semibold flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
-            activeTab === 'READY_TO_INVOICE'
-              ? 'border-brand-solid text-brand-fg bg-brand-subtle'
-              : 'border-transparent text-fg-muted hover:text-fg-emphasized'
-          }`}
-        >
-          <Receipt size={15} /> Ready to Invoice ({readyToInvoiceOrders.length})
-          {readyToInvoiceOrders.length > 0 && (
-            <span className="bg-warning-solid text-white text-[10px] px-1.5 py-0.5 rounded-md font-bold tabular-nums">
-              {readyToInvoiceOrders.length}
-            </span>
-          )}
-        </button>
+        {!isAccountantOnly && (
+          <button
+            onClick={() => setActiveTab('VERIFY_ORDERS')}
+            className={`px-4 py-2.5 font-semibold flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
+              activeTab === 'VERIFY_ORDERS'
+                ? 'border-brand-solid text-brand-fg bg-brand-subtle'
+                : 'border-transparent text-fg-muted hover:text-fg-emphasized'
+            }`}
+          >
+            <CheckCircle2 size={15} /> Verify Orders ({pendingVerificationOrders.length})
+          </button>
+        )}
+        {!isAccountantOnly && (
+          <button
+            onClick={() => setActiveTab('DISPATCH_SHEET')}
+            className={`px-4 py-2.5 font-semibold flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
+              activeTab === 'DISPATCH_SHEET'
+                ? 'border-brand-solid text-brand-fg bg-brand-subtle'
+                : 'border-transparent text-fg-muted hover:text-fg-emphasized'
+            }`}
+          >
+            <Truck size={15} /> Dispatch Sheet ({confirmedOrders.length})
+            {confirmedOrders.length > 0 && (
+              <span className="bg-info-solid text-white text-[10px] px-1.5 py-0.5 rounded-md font-bold tabular-nums">
+                {confirmedOrders.length}
+              </span>
+            )}
+          </button>
+        )}
+        {!isAccountantOnly && (
+          <button
+            onClick={() => setActiveTab('READY_TO_INVOICE')}
+            className={`px-4 py-2.5 font-semibold flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
+              activeTab === 'READY_TO_INVOICE'
+                ? 'border-brand-solid text-brand-fg bg-brand-subtle'
+                : 'border-transparent text-fg-muted hover:text-fg-emphasized'
+            }`}
+          >
+            <Receipt size={15} /> Ready to Invoice ({readyToInvoiceOrders.length})
+            {readyToInvoiceOrders.length > 0 && (
+              <span className="bg-warning-solid text-white text-[10px] px-1.5 py-0.5 rounded-md font-bold tabular-nums">
+                {readyToInvoiceOrders.length}
+              </span>
+            )}
+          </button>
+        )}
         <button
           onClick={() => setActiveTab('INVOICES')}
           className={`px-4 py-2.5 font-semibold flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
@@ -1393,6 +1550,18 @@ export const BillingInvoicing: React.FC = () => {
             </span>
           )}
         </button>
+        {isAccountantOnly && (
+          <button
+            onClick={() => setActiveTab('APPROVED_CREDIT_NOTES')}
+            className={`px-4 py-2.5 font-semibold flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap ${
+              activeTab === 'APPROVED_CREDIT_NOTES'
+                ? 'border-brand-solid text-brand-fg bg-brand-subtle'
+                : 'border-transparent text-fg-muted hover:text-fg-emphasized'
+            }`}
+          >
+            <ShieldCheck size={15} /> Approved Credit Notes ({approvedCreditNoteRows.length})
+          </button>
+        )}
         {isCreditNoteApprover && (
           <button
             onClick={() => setActiveTab('DISCOUNT_APPROVALS')}
@@ -1413,7 +1582,7 @@ export const BillingInvoicing: React.FC = () => {
       </div>
 
       {/* TAB 1: ORDER VERIFICATION QUEUE (BILLING EXECUTIVE PRIMARY) */}
-      {activeTab === 'VERIFY_ORDERS' && (
+      {activeTab === 'VERIFY_ORDERS' && !isAccountantOnly && (
         <div className="space-y-6">
           <BEVerificationDashboard />
         </div>
@@ -1423,8 +1592,177 @@ export const BillingInvoicing: React.FC = () => {
         <CreditNoteApprovalsPanel onActionComplete={showBillingBanner} />
       )}
 
+      {/* READ-ONLY APPROVED CREDIT NOTES ACCOUNTING TAB (ACCOUNTANT) */}
+      {activeTab === 'APPROVED_CREDIT_NOTES' && isAccountantOnly && (() => {
+        const q = approvedCnSearch.trim().toLowerCase();
+        const filteredRows = approvedCreditNoteRows.filter((row) => {
+          if (!q) return true;
+          return (
+            row.creditNoteNumber.toLowerCase().includes(q) ||
+            row.partyName.toLowerCase().includes(q) ||
+            row.invoiceNumber.toLowerCase().includes(q) ||
+            row.approvedBy.toLowerCase().includes(q) ||
+            row.reason.toLowerCase().includes(q)
+          );
+        });
+        const totalGross = filteredRows.reduce((s, r) => s + r.grossAmount, 0);
+        const totalCnAmt = filteredRows.reduce((s, r) => s + r.creditNoteAmount, 0);
+        const totalNet = filteredRows.reduce((s, r) => s + r.netPayable, 0);
+
+        const handleExportApprovedCreditNotesCsv = () => {
+          const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+          const headers = [
+            'Credit Note #',
+            'Party Name',
+            'Invoice #',
+            'Gross Amount (INR)',
+            'Credit Note Amount (INR)',
+            'Net Payable (INR)',
+            'Approved By',
+            'Approved At (IST)',
+            'Reason',
+          ];
+          const csvRows = filteredRows.map((r) =>
+            [
+              esc(r.creditNoteNumber),
+              esc(r.partyName),
+              esc(r.invoiceNumber),
+              r.grossAmount.toFixed(2),
+              r.creditNoteAmount.toFixed(2),
+              r.netPayable.toFixed(2),
+              esc(r.approvedBy),
+              esc(formatBestISTDateTime(r.fallbackTimestamps)),
+              esc(r.reason),
+            ].join(',')
+          );
+          downloadCsvFile(
+            [headers.join(','), ...csvRows].join('\n'),
+            `Approved_Credit_Notes_${getISTDateString()}.csv`
+          );
+        };
+
+        return (
+          <div className="space-y-4">
+            <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-3`}>
+              <div>
+                <h2 className="text-sm font-bold text-fg-emphasized flex items-center gap-2">
+                  <ShieldCheck size={17} className="text-success-fg" />
+                  Approved Credit Notes — Read-Only Accounting Register ({filteredRows.length})
+                </h2>
+                <p className="text-xs text-fg-muted mt-0.5">
+                  Reconcile Admin / Sub-Admin approved credit note deductions against gross invoice values. Approval and issuance remain locked to Admin / Sub-Admin &amp; Billing Executive roles.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search size={13} className="absolute left-2.5 top-2.5 text-fg-subtle" />
+                  <input
+                    type="text"
+                    value={approvedCnSearch}
+                    onChange={(e) => setApprovedCnSearch(e.target.value)}
+                    placeholder="Search CN #, party, invoice..."
+                    className={`${THEME_CLASSES.input} pl-8 pr-3 py-1.5 text-xs w-60`}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportApprovedCreditNotesCsv}
+                  disabled={filteredRows.length === 0}
+                  className={`${THEME_CLASSES.buttonSecondary} text-xs inline-flex items-center gap-1.5 disabled:opacity-50`}
+                >
+                  <FileSpreadsheet size={13} className="text-success-fg" /> Export Credit Notes (CSV)
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className={`${THEME_CLASSES.card} p-3`}>
+                <div className="text-[11px] uppercase tracking-wider text-fg-muted font-medium">Gross Invoice Value</div>
+                <div className="text-base font-bold font-mono tabular-nums text-fg-emphasized mt-1">
+                  ₹{totalGross.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+              <div className="bg-warning-subtle border border-warning-border p-3 rounded-xl">
+                <div className="text-[11px] uppercase tracking-wider text-warning-fg font-medium">Total Credit Note Adjustment</div>
+                <div className="text-base font-bold font-mono tabular-nums text-warning-fg mt-1">
+                  -₹{totalCnAmt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+              <div className="bg-success-subtle border border-success-border p-3 rounded-xl">
+                <div className="text-[11px] uppercase tracking-wider text-success-fg font-medium">Net Payable Total</div>
+                <div className="text-base font-bold font-mono tabular-nums text-success-fg mt-1">
+                  ₹{totalNet.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+            </div>
+
+            <div className={THEME_CLASSES.tableWrapper}>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs text-fg">
+                  <thead>
+                    <tr className={THEME_CLASSES.tableHeadRow}>
+                      <th className="py-3 px-4">Credit Note #</th>
+                      <th className="py-3 px-4">Party Name</th>
+                      <th className="py-3 px-4">Invoice #</th>
+                      <th className="py-3 px-4 text-right">Gross Amount</th>
+                      <th className="py-3 px-4 text-right">Credit Note Amount</th>
+                      <th className="py-3 px-4 text-right">Net Payable</th>
+                      <th className="py-3 px-4">Approved By</th>
+                      <th className="py-3 px-4">IST Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-10 text-center text-xs text-fg-muted">
+                          No approved credit notes match the current filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredRows.map((row) => (
+                        <tr key={row.id} className={THEME_CLASSES.tableRow}>
+                          <td className="py-3 px-4 font-mono font-bold text-brand-fg whitespace-nowrap">
+                            {row.creditNoteNumber}
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-fg-emphasized">
+                            {row.partyName}
+                            {row.reason && (
+                              <div className="text-[10px] text-fg-muted font-normal mt-0.5 max-w-xs truncate" title={row.reason}>
+                                {row.reason}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-fg whitespace-nowrap">
+                            {row.invoiceNumber}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-fg-muted">
+                            ₹{row.grossAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-warning-fg">
+                            -₹{row.creditNoteAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-success-fg">
+                            ₹{row.netPayable.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </td>
+                          <td className="py-3 px-4 text-fg-emphasized whitespace-nowrap">
+                            <span className={THEME_CLASSES.badgeSuccess}>{row.approvedBy}</span>
+                          </td>
+                          <td className="py-3 px-4 font-mono text-[11px] text-fg-muted tabular-nums whitespace-nowrap">
+                            {formatBestISTDateTime(row.fallbackTimestamps)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* TAB: READY TO INVOICE (STRICTLY DELIVERED ORDERS ONLY) */}
-      {activeTab === 'READY_TO_INVOICE' && (
+      {activeTab === 'READY_TO_INVOICE' && !isAccountantOnly && (
         <div className="space-y-4">
           <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-3`}>
             <div>
@@ -1432,9 +1770,6 @@ export const BillingInvoicing: React.FC = () => {
                 <Receipt size={17} className="text-warning-fg" />
                 Ready to Invoice — Delivered Orders Only ({readyToInvoiceOrders.length})
               </h2>
-              <p className="text-xs text-fg-muted mt-0.5">
-                Orders unlock here only after physical delivery is recorded. Final billable totals automatically lock to <strong className="text-fg-emphasized">Dispatcher Issued Qty × Admin SKU Master PTR</strong> (excess/short supply auto-adjusted; manual qty/rate edits locked). Any discount enters Admin / Sub-Admin Approval.
-              </p>
             </div>
             <button
               type="button"
@@ -1479,13 +1814,13 @@ export const BillingInvoicing: React.FC = () => {
                           <td className="py-3 px-4">
                             <div className="font-mono font-bold text-fg-emphasized">{ord.order_number}</div>
                             <div className="text-[11px] text-success-fg tabular-nums">
-                              Delivered: {ord.delivered_at ? ord.delivered_at.split('T')[0] : ord.order_date}
+                              Delivered: {formatBestISTDateTime([ord.delivered_at, ord.dispatched_at, ord.created_at, ord.order_date])}
                             </div>
                           </td>
                           <td className="py-3 px-4">
                             <div className="font-semibold text-fg-emphasized">{ord.retailer_name_raw}</div>
                             <div className="text-[11px] text-fg-muted">
-                              {ord.channel} • {(ord.lines || []).length} SKUs • {billSummary.issuedQty} issued / {billSummary.orderedQty} ord pcs
+                              {formatHumanRole(ord.channel)} • {(ord.lines || []).length} SKUs • {billSummary.issuedQty} issued / {billSummary.orderedQty} ord pcs
                             </div>
                           </td>
                           <td className="py-3 px-4">
@@ -1505,6 +1840,31 @@ export const BillingInvoicing: React.FC = () => {
                             {ord.delivery_proof_ref && (
                               <div className="text-[11px] font-mono text-fg-muted">Ref: {ord.delivery_proof_ref}</div>
                             )}
+                            {(ord.delivery_modified || (ord.undelivered_total_qty || 0) > 0) && (() => {
+                              const expSum = (ord.lines || []).reduce(
+                                (s, l) => s + Number(l.expected_qty ?? l.verified_quantity ?? l.quantity ?? 0),
+                                0
+                              );
+                              const delSum = (ord.lines || []).reduce(
+                                (s, l) => s + Number(l.delivered_qty ?? l.issued_qty ?? l.verified_quantity ?? l.quantity ?? 0),
+                                0
+                              );
+                              const undel = ord.undelivered_total_qty ?? Math.max(0, expSum - delSum);
+                              return (
+                                <div className="mt-1.5 inline-flex flex-col gap-0.5 px-2 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800 text-[10px]">
+                                  <span className="font-semibold">
+                                    Modified at Delivery (-{undel} units)
+                                  </span>
+                                  <span>
+                                    Expected {expSum} → Delivered {delSum} · By {ord.delivery_modified_by || ord.delivered_by || 'Staff'} at{' '}
+                                    {formatBestISTDateTime([ord.delivery_modified_at, ord.delivered_at])}
+                                  </span>
+                                  {ord.short_delivery_reason && (
+                                    <span className="opacity-90">Reason: {ord.short_delivery_reason}</span>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td className="py-3 px-4 text-center">
                             <span className={isCash ? THEME_CLASSES.badgePending : THEME_CLASSES.badgeInfo}>
@@ -1513,11 +1873,11 @@ export const BillingInvoicing: React.FC = () => {
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums">
                             <div className="font-bold text-success-fg">
-                              ₹{billSummary.finalBillableAmount.toLocaleString('en-IN')}
+                              {formatINR(billSummary.finalBillableAmount)}
                             </div>
                             {billSummary.hasSupplyVariance && (
                               <div className="text-[10px] space-x-1 mt-0.5">
-                                <span className="text-fg-subtle">Ord: ₹{billSummary.orderedTotal.toLocaleString('en-IN')}</span>
+                                <span className="text-fg-subtle">Ord: {formatINR(billSummary.orderedTotal)}</span>
                                 {billSummary.excessUnits > 0 && (
                                   <span className="text-warning-fg font-semibold">+{billSummary.excessUnits} Excess</span>
                                 )}
@@ -1528,13 +1888,19 @@ export const BillingInvoicing: React.FC = () => {
                             )}
                           </td>
                           <td className="py-3 px-4 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenInvoiceModal(ord)}
-                              className={`${THEME_CLASSES.buttonPrimary} text-xs inline-flex items-center gap-1.5`}
-                            >
-                              <Receipt size={13} /> Generate Invoice
-                            </button>
+                            {isBillingExec ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenInvoiceModal(ord)}
+                                className={`${THEME_CLASSES.buttonPrimary} text-xs inline-flex items-center gap-1.5`}
+                              >
+                                <Receipt size={13} /> Generate Invoice
+                              </button>
+                            ) : (
+                              <span className={THEME_CLASSES.badgeNeutral}>
+                                <Lock size={11} /> Billing Exec Only
+                              </span>
+                            )}
                           </td>
                         </tr>
                       );
@@ -1559,7 +1925,7 @@ export const BillingInvoicing: React.FC = () => {
       )}
 
       {/* TAB: MORNING DISPATCHER CONSIGNMENTS & SKU-vs-PARTY MATRIX */}
-      {activeTab === 'DISPATCH_SHEET' && (
+      {activeTab === 'DISPATCH_SHEET' && !isAccountantOnly && (
         <div className="space-y-6">
           {/* Header Banner */}
           <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
@@ -1572,10 +1938,10 @@ export const BillingInvoicing: React.FC = () => {
                   Daily Fresh Dispatch Batch ({dispatchDateFilter})
                 </div>
                 <h3 className="text-sm font-bold text-fg-emphasized mt-0.5">
-                  Dispatch Point Segregated SKU-vs-Party Matrix & Consolidated Load Sheet
+                  Dispatch Point Consolidated Load Sheet
                 </h3>
                 <p className="text-[11px] text-fg-muted mt-0.5">
-                  Orders verified &amp; confirmed today (00:00–23:59 IST) automatically queue for Tomorrow ({tomorrowIST}). Prior un-dispatched orders stay isolated below.
+                  Orders verified &amp; confirmed today (00:00–23:59 IST) 
                 </p>
               </div>
             </div>
@@ -2383,7 +2749,7 @@ export const BillingInvoicing: React.FC = () => {
             <div className={`${THEME_CLASSES.card} p-3`}>
               <div className="text-[11px] text-fg-muted font-medium uppercase tracking-wider">Total Invoices</div>
               <div className="text-base font-bold text-fg-emphasized font-mono mt-1 tabular-nums">
-                ₹{(totalInvoicedValue || 0).toLocaleString('en-IN')}
+                {formatINR(totalInvoicedValue)}
               </div>
               <div className="text-[11px] text-fg-subtle font-medium mt-0.5 tabular-nums">{invoices.length} total generated</div>
             </div>
@@ -2394,7 +2760,7 @@ export const BillingInvoicing: React.FC = () => {
                 <span className={THEME_CLASSES.badgeSuccess}>CASH</span>
               </div>
               <div className="text-base font-bold text-success-fg font-mono mt-1 tabular-nums">
-                ₹{(cashInvoicedValue || 0).toLocaleString('en-IN')}
+                {formatINR(cashInvoicedValue)}
               </div>
               <div className="text-[11px] text-success-fg font-medium mt-0.5 tabular-nums">{cashSettledInvoices.length} cash invoices</div>
             </div>
@@ -2405,7 +2771,7 @@ export const BillingInvoicing: React.FC = () => {
                 <span className={THEME_CLASSES.badgeInfo}>UPI/NEFT</span>
               </div>
               <div className="text-base font-bold text-info-fg font-mono mt-1 tabular-nums">
-                ₹{(onlineInvoicedValue || 0).toLocaleString('en-IN')}
+                {formatINR(onlineInvoicedValue)}
               </div>
               <div className="text-[11px] text-info-fg font-medium mt-0.5 tabular-nums">{onlineSettledInvoices.length} bank invoices</div>
             </div>
@@ -2413,7 +2779,7 @@ export const BillingInvoicing: React.FC = () => {
             <div className="bg-warning-subtle border border-warning-border p-3 rounded-xl">
               <div className="text-[11px] text-warning-fg font-medium uppercase tracking-wider">Total Balance Due</div>
               <div className="text-base font-bold text-warning-fg font-mono mt-1 tabular-nums">
-                ₹{(totalOutstandingValue || 0).toLocaleString('en-IN')}
+                {formatINR(totalOutstandingValue)}
               </div>
               <div className="text-[11px] text-warning-fg font-medium mt-0.5">Uncollected credit</div>
             </div>
@@ -2601,11 +2967,36 @@ export const BillingInvoicing: React.FC = () => {
                         <tr key={inv.id} className={THEME_CLASSES.tableRow}>
                           <td className="py-3 px-4">
                             <div className="font-bold text-fg-emphasized">{inv.invoice_number}</div>
-                            <div className="text-[11px] text-fg-subtle tabular-nums">{inv.invoice_date}</div>
+                            <div className="text-[11px] text-fg-subtle tabular-nums">{formatBestISTDateTime([inv.verified_at, inv.invoice_date])}</div>
                           </td>
                           <td className="py-3 px-4 font-sans">
                             <div className="font-semibold text-fg-emphasized">{resolvePartyDisplayName(inv.retailer_id, inv.retailer_name)}</div>
                             <div className="text-[11px] text-fg-muted">{dpObj?.name || 'Dispatch Point'}</div>
+                            {(() => {
+                              const linkedOrder = inv.order_id
+                                ? orders.find((o) => o.id === inv.order_id)
+                                : undefined;
+                              if (!linkedOrder || (!linkedOrder.delivery_modified && (linkedOrder.undelivered_total_qty || 0) <= 0)) {
+                                return null;
+                              }
+                              const expSum = (linkedOrder.lines || []).reduce(
+                                (s, l) => s + Number(l.expected_qty ?? l.verified_quantity ?? l.quantity ?? 0),
+                                0
+                              );
+                              const delSum = (linkedOrder.lines || []).reduce(
+                                (s, l) => s + Number(l.delivered_qty ?? l.issued_qty ?? l.verified_quantity ?? l.quantity ?? 0),
+                                0
+                              );
+                              const undel = linkedOrder.undelivered_total_qty ?? Math.max(0, expSum - delSum);
+                              return (
+                                <div className="mt-1 inline-flex flex-col gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-800 text-[10px]">
+                                  <span className="font-semibold">Modified at Delivery (-{undel} units)</span>
+                                  <span>
+                                    Expected {expSum} → Delivered {delSum} · {linkedOrder.short_delivery_reason || 'Short delivery'}
+                                  </span>
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td className="py-3 px-4 font-sans">
                             <span className={inv.invoice_type === 'REGISTERED_GST' ? THEME_CLASSES.badgeInfo : THEME_CLASSES.badgeNeutral}>
@@ -2614,7 +3005,7 @@ export const BillingInvoicing: React.FC = () => {
                             {discountAmt > 0 && (
                               <div className="mt-1">
                                 <span className={`${THEME_CLASSES.badgeInfo} font-mono tabular-nums`}>
-                                  {inv.credit_note_number || 'CN'} (-₹{discountAmt.toLocaleString('en-IN')})
+                                  {inv.credit_note_number || 'CN'} (-{formatINR(discountAmt)})
                                 </span>
                               </div>
                             )}
@@ -2649,15 +3040,15 @@ export const BillingInvoicing: React.FC = () => {
                           </td>
 
                           <td className="py-3 px-4 text-right tabular-nums">
-                            <div className="font-bold text-fg-emphasized">₹{netTotal.toLocaleString('en-IN')}</div>
+                            <div className="font-bold text-fg-emphasized">{formatINR(netTotal)}</div>
                             {discountAmt > 0 && (
                               <div className="text-[10px] text-fg-muted">
-                                Gross ₹{grossTotal.toLocaleString('en-IN')}
+                                Gross {formatINR(grossTotal)}
                               </div>
                             )}
                           </td>
                           <td className="py-3 px-4 text-right text-success-fg font-bold tabular-nums">
-                            ₹{(inv.paid_amount || 0).toLocaleString('en-IN')}
+                            {formatINR(inv.paid_amount)}
                           </td>
                           <td className="py-3 px-4 text-center font-sans">
                             <span className={getStatusBadgeClasses(inv.status)}>
@@ -2665,29 +3056,42 @@ export const BillingInvoicing: React.FC = () => {
                             </span>
                             {remaining > 0 && inv.status !== 'UNPAID' && (
                               <div className="text-[10px] text-destructive-fg mt-0.5 font-mono tabular-nums">
-                                Due: ₹{remaining.toLocaleString('en-IN')}
+                                Due: {formatINR(remaining)}
                               </div>
                             )}
                           </td>
 
                           <td className="py-3 px-4 text-center font-sans">
                             {inv.is_locked ? (
-                              <button
-                                onClick={() => handleToggleLockInvoice(inv)}
-                                className={`px-2 py-1 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 border cursor-pointer ${
-                                  inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'
-                                    ? 'bg-warning-subtle text-warning-fg border-warning-border cursor-not-allowed'
-                                    : 'bg-success-subtle text-success-fg border-success-border hover:bg-success-muted'
-                                }`}
-                                title={
-                                  inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'
-                                    ? 'Locked awaiting Admin / Sub-Admin approval of Credit Note / discount'
-                                    : 'Locked & Reconciled. Click to unlock.'
-                                }
-                              >
-                                <Lock size={12} /> {inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL' ? 'Pending CN' : 'Locked'}
-                              </button>
-                            ) : (
+                              isBillingExec ? (
+                                <button
+                                  onClick={() => handleToggleLockInvoice(inv)}
+                                  className={`px-2 py-1 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 border cursor-pointer ${
+                                    inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'
+                                      ? 'bg-warning-subtle text-warning-fg border-warning-border cursor-not-allowed'
+                                      : 'bg-success-subtle text-success-fg border-success-border hover:bg-success-muted'
+                                  }`}
+                                  title={
+                                    inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'
+                                      ? 'Locked awaiting Admin / Sub-Admin approval of Credit Note / discount'
+                                      : 'Locked & Reconciled. Click to unlock.'
+                                  }
+                                >
+                                  <Lock size={12} /> {inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL' ? 'Pending CN' : 'Locked'}
+                                </button>
+                              ) : (
+                                <span
+                                  className={`px-2 py-1 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 border ${
+                                    inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'
+                                      ? 'bg-warning-subtle text-warning-fg border-warning-border'
+                                      : 'bg-success-subtle text-success-fg border-success-border'
+                                  }`}
+                                  title="Read-only lock status: Only Billing Executive, Sub-Admin, or Admin can lock/unlock invoices."
+                                >
+                                  <Lock size={12} /> {inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL' ? 'Pending CN' : 'Locked'}
+                                </span>
+                              )
+                            ) : isBillingExec ? (
                               <button
                                 onClick={() => handleToggleLockInvoice(inv)}
                                 className="px-2 py-1 rounded-md bg-muted text-fg-muted border border-border text-[11px] font-semibold inline-flex items-center gap-1 hover:text-fg-emphasized cursor-pointer"
@@ -2695,6 +3099,13 @@ export const BillingInvoicing: React.FC = () => {
                               >
                                 <Unlock size={12} /> Open
                               </button>
+                            ) : (
+                              <span
+                                className="px-2 py-1 rounded-md bg-muted text-fg-muted border border-border text-[11px] font-semibold inline-flex items-center gap-1"
+                                title="Read-only lock status: Only Billing Executive, Sub-Admin, or Admin can lock/unlock invoices."
+                              >
+                                <Unlock size={12} /> Open
+                              </span>
                             )}
                           </td>
 
@@ -2723,23 +3134,25 @@ export const BillingInvoicing: React.FC = () => {
 
                             {inv.status !== 'PAID' && (
                               <>
-                                <button
-                                  disabled={inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'}
-                                  onClick={() => {
-                                    setCreditNoteInvoice(inv);
-                                    setCreditNoteAmt('');
-                                    setCreditNoteNum(`CN-${Date.now().toString().slice(-5)}`);
-                                    setCreditNoteReason('');
-                                  }}
-                                  className="px-2 py-1 rounded-md bg-warning-subtle hover:bg-warning-muted disabled:opacity-40 disabled:cursor-not-allowed text-warning-fg border border-warning-border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                  title={
-                                    inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'
-                                      ? 'Credit Note already awaiting Admin / Sub-Admin approval'
-                                      : 'Issue additional Credit Note discount'
-                                  }
-                                >
-                                  Credit Note
-                                </button>
+                                {isBillingExec && (
+                                  <button
+                                    disabled={inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'}
+                                    onClick={() => {
+                                      setCreditNoteInvoice(inv);
+                                      setCreditNoteAmt('');
+                                      setCreditNoteNum(`CN-${Date.now().toString().slice(-5)}`);
+                                      setCreditNoteReason('');
+                                    }}
+                                    className="px-2 py-1 rounded-md bg-warning-subtle hover:bg-warning-muted disabled:opacity-40 disabled:cursor-not-allowed text-warning-fg border border-warning-border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                    title={
+                                      inv.discount_approval_status === 'PENDING_ADMIN_APPROVAL'
+                                        ? 'Credit Note already awaiting Admin / Sub-Admin approval'
+                                        : 'Issue additional Credit Note discount'
+                                    }
+                                  >
+                                    Credit Note
+                                  </button>
+                                )}
                                 <button
                                   onClick={() => {
                                     const matchedParty = partyCreditRecords.find(
@@ -2775,7 +3188,7 @@ export const BillingInvoicing: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
               <span className="text-fg-emphasized flex items-center gap-2">
                 <DollarSign size={16} className="text-success-fg" />
-                Payment Status Register &amp; Zoho Finance Export (Read-Only)
+                Payment Status Register &amp; Export (Read-Only)
               </span>
               <div className="flex items-center gap-3 text-fg-muted font-mono tabular-nums">
                 <span>{pendingPaymentsCount} Pending Verification</span>
@@ -2784,10 +3197,6 @@ export const BillingInvoicing: React.FC = () => {
                 )}
               </div>
             </div>
-            <p className="text-xs text-fg-muted">
-              Overview of customer payment receipts and field remittances for Zoho Finance export. To review, verify, flag, or approve amount mismatches, open{' '}
-              <strong className="text-fg-emphasized">Credit &amp; Payments &rarr; B2B Payment Verification Inbox</strong>.
-            </p>
           </div>
 
           {/* Controls Bar (Read-Only Filter + Zoho CSV Export Only) */}
@@ -2859,7 +3268,7 @@ export const BillingInvoicing: React.FC = () => {
                         <tr key={pmt.id} className={THEME_CLASSES.tableRow}>
                           <td className="py-3 px-4">
                             <div className="font-bold text-fg-emphasized">{pmt.payment_number}</div>
-                            <div className="text-[11px] text-fg-subtle tabular-nums">{pmt.payment_date}</div>
+                            <div className="text-[11px] text-fg-subtle tabular-nums">{formatBestISTDateTime([pmt.verified_at, pmt.created_at, pmt.payment_date])}</div>
                           </td>
                           <td className="py-3 px-4 font-sans">
                             <div className="font-semibold text-fg-emphasized">
@@ -2881,9 +3290,14 @@ export const BillingInvoicing: React.FC = () => {
                             )}
                           </td>
                           <td className="py-3 px-4">
-                            <span className={THEME_CLASSES.badgeNeutral}>{pmt.payment_mode}</span>
+                            <span className={THEME_CLASSES.badgeNeutral}>{formatHumanPaymentMode(pmt.payment_mode)}</span>
                             <div className="text-[11px] text-fg-muted mt-0.5">
-                              {pmt.reference_number || pmt.utr_number || '—'}
+                              {formatCleanPaymentDescription({
+                                paymentMode: pmt.payment_mode,
+                                referenceNumber: pmt.reference_number || pmt.utr_number,
+                                submittedAmount: pmt.submitted_amount ?? pmt.amount,
+                                verifiedAmount: pmt.verified_amount,
+                              })}
                             </div>
                             {pmt.payment_mode !== 'CASH' && pmt.bank_name && (
                               <div className="text-[10px] text-fg-subtle">{pmt.bank_name}</div>
@@ -2969,8 +3383,8 @@ export const BillingInvoicing: React.FC = () => {
                 </div>
                 <div className="text-right font-mono tabular-nums">
                   <div className="text-sm font-bold text-blue-700">{selectedInvoiceForPrint.invoice_number}</div>
-                  <div className="text-gray-600">Date: {selectedInvoiceForPrint.invoice_date}</div>
-                  <div className="text-gray-600">Due: {selectedInvoiceForPrint.due_date}</div>
+                  <div className="text-gray-600">Date: {formatBestISTDateTime([selectedInvoiceForPrint.verified_at, selectedInvoiceForPrint.invoice_date])}</div>
+                  <div className="text-gray-600">Due: {formatISTDateOnly(selectedInvoiceForPrint.due_date)}</div>
                   {selectedInvoiceForPrint.e_way_bill_no && (
                     <div className="text-emerald-700 font-bold mt-1">E-Way Bill #: {selectedInvoiceForPrint.e_way_bill_no}</div>
                   )}
@@ -3531,7 +3945,7 @@ export const BillingInvoicing: React.FC = () => {
                     </span>
                   </div>
                   <p className="text-xs text-fg-muted mt-1 tabular-nums">
-                    Invoice Date: <strong className="text-fg-emphasized">{inv.invoice_date}</strong> | Payment Due Date: <strong className="text-fg-emphasized">{inv.due_date}</strong>
+                    Invoice Date: <strong className="text-fg-emphasized">{formatBestISTDateTime([inv.verified_at, inv.invoice_date])}</strong> | Payment Due Date: <strong className="text-fg-emphasized">{formatISTDateOnly(inv.due_date)}</strong>
                   </p>
                 </div>
 
@@ -3627,12 +4041,12 @@ export const BillingInvoicing: React.FC = () => {
                           <div key={p.id} className="flex items-center justify-between bg-surface p-1.5 rounded border border-border text-[11px] font-mono">
                             <div>
                               <span className="font-bold text-fg-emphasized">{p.payment_number}</span>
-                              <span className="text-fg-muted text-[10px] ml-1.5">({p.payment_mode})</span>
-                              <div className="text-[10px] text-fg-subtle">Ref: {p.reference_number || 'N/A'} | {p.payment_date}</div>
+                              <span className="text-fg-muted text-[10px] ml-1.5">({formatHumanPaymentMode(p.payment_mode)})</span>
+                              <div className="text-[10px] text-fg-subtle">{p.reference_number ? `Ref: ${p.reference_number} · ` : ''}{formatBestISTDateTime([p.verified_at, p.created_at, p.payment_date])}</div>
                             </div>
                             <div className="text-right tabular-nums">
                               <span className="font-bold text-success-fg">₹{(p.amount || 0).toLocaleString('en-IN')}</span>
-                              <div className="text-[10px] text-fg-muted">{p.status}</div>
+                              <div className="text-[10px] text-fg-muted">{formatHumanStatus(p.status)}</div>
                             </div>
                           </div>
                         ))}
@@ -4155,30 +4569,50 @@ export const BillingInvoicing: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Optional Discount / Automatic Credit Note */}
-                <div className="p-3.5 bg-muted border border-border rounded-xl space-y-3">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="font-bold text-brand-fg">Optional Invoice Discount &amp; Auto Credit Note</span>
-                    <div className="flex items-center gap-1 bg-surface p-0.5 rounded-lg border border-border">
-                      {(['NONE', 'FLAT', 'PERCENT'] as const).map((mode) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          onClick={() => {
-                            setInvDiscountType(mode);
-                            if (mode === 'NONE') setInvDiscountValue('');
-                          }}
-                          className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors cursor-pointer ${
-                            invDiscountType === mode
-                              ? 'bg-brand-solid text-white'
-                              : 'text-fg-muted hover:text-fg-emphasized'
-                          }`}
-                        >
-                          {mode === 'NONE' ? 'No Discount' : mode === 'FLAT' ? 'Flat (₹)' : 'Percent (%)'}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                {/* Optional Invoice Trade Discount / Credit Note (Strictly separate from CFS Partner Margin %) */}
+                {(() => {
+                  const cfsForModal = resolveCfsUserForInvoice(
+                    { order_id: invoiceModalOrder.id, company_id: invoiceModalOrder.company_id } as Partial<Invoice>,
+                    invoiceModalOrder,
+                    users,
+                    distributors
+                  );
+                  return (
+                    <div className="p-3.5 bg-muted border border-border rounded-xl space-y-3">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                          <span className="font-bold text-brand-fg block">
+                            Occasional Invoice Trade Discount / Credit Note
+                          </span>
+                          <span className="text-[10px] text-fg-muted">
+                            Adjusts Customer Goods Invoice Only — Separate from CFS Partner Margin %
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 bg-surface p-0.5 rounded-lg border border-border">
+                          {(['NONE', 'FLAT', 'PERCENT'] as const).map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => {
+                                setInvDiscountType(mode);
+                                if (mode === 'NONE') setInvDiscountValue('');
+                              }}
+                              className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors cursor-pointer ${
+                                invDiscountType === mode
+                                  ? 'bg-brand-solid text-white'
+                                  : 'text-fg-muted hover:text-fg-emphasized'
+                              }`}
+                            >
+                              {mode === 'NONE' ? 'No Discount' : mode === 'FLAT' ? 'Flat (₹)' : 'Percent (%)'}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      {cfsForModal && (
+                        <div className="p-2 rounded-lg bg-info-subtle/70 border border-info-border text-[11px] text-info-fg">
+                          <strong>CFS Partner Order ({cfsForModal.name}):</strong> Admin-configured partner margin accrues automatically into <em>CFS Margin Payable</em> on invoice creation. Leave <strong>No Discount</strong> selected unless granting an additional occasional trade discount (requires Admin approval &amp; creates a separate Credit Note).
+                        </div>
+                      )}
 
                   {invDiscountType !== 'NONE' && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -4219,9 +4653,11 @@ export const BillingInvoicing: React.FC = () => {
                           required
                         />
                       </div>
+                      </div>
+                    )}
                     </div>
-                  )}
-                </div>
+                  );
+                })()}
 
                 {/* Live Calculation Breakdown */}
                 <div className="p-3.5 bg-muted border border-border rounded-xl font-mono space-y-1.5 text-xs tabular-nums">

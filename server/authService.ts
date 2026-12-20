@@ -36,10 +36,16 @@ const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 minutes lockout after 3 consec
 const RESET_TOKEN_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes single-use
 const SESSION_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-// Stable server signing key for session tokens (survives dev restarts when SESSION_SECRET or default app key is used)
+// Session signing secret: mandatory in production; ephemeral random fallback in non-production dev/test only
+const configuredSessionSecret = process.env.SESSION_SECRET?.trim();
+if (process.env.NODE_ENV === 'production' && !configuredSessionSecret) {
+  throw new Error(
+    '[FATAL SECURITY ERROR] SESSION_SECRET environment variable must be configured in production.'
+  );
+}
 const SESSION_SIGNING_KEY = crypto
   .createHash('sha256')
-  .update(process.env.SESSION_SECRET || 'decode-fmcg-goroute-sfa-dms-session-signing-key-v1')
+  .update(configuredSessionSecret || crypto.randomBytes(32).toString('hex'))
   .digest();
 
 // Store in memory for Node server
