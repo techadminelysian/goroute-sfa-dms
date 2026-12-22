@@ -23,6 +23,7 @@ import {
   buildSalesRepRemittanceSummaries,
 } from '../../utils/salesRepMetrics';
 import { resolveDisplayUserCode } from '../../utils/userCode';
+import { evaluateLineExpectedClaim } from '../../utils/claimAccrual';
 import { formatBestISTDateTime, sortNewestFirst } from '../../utils/dateFormat';
 import { formatINR } from '../../utils/currency';
 import { TestRunnerModal } from '../common/TestRunnerModal';
@@ -375,6 +376,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
     const landingPrice = Number(targetSku.landing_price) || 0;
     const taxRate = Number(targetSku.tax_rate) || 0;
 
+    const claimEval = evaluateLineExpectedClaim(targetSku, 1, unitPrice);
     const newLine: OrderLine = {
       id: `line_${activeAmendingOrder.id}_${targetSku.id}_${Date.now()}`,
       tenant_id: activeAmendingOrder.tenant_id,
@@ -390,8 +392,8 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
       total: Math.round(unitPrice * 100) / 100,
       discount_percentage: 0,
       discount_amount: 0,
-      is_below_cost: unitPrice < landingPrice,
-      expected_claim_total: 0,
+      is_below_cost: claimEval.isBelowCost,
+      expected_claim_total: claimEval.totalClaim,
       tax_rate: taxRate,
       gst_percent: taxRate,
       is_tax_inclusive: true,
@@ -411,11 +413,15 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
       prev.map((l) => {
         if (l.sku_id !== skuId) return l;
         const lockedPtr = resolveMasterInclusivePtr(l, skus);
+        const skuObj = skus.find((s) => s.id === l.sku_id);
+        const claimEval = evaluateLineExpectedClaim(skuObj, safeQty, lockedPtr);
         return {
           ...l,
           unit_price: lockedPtr,
           verified_quantity: safeQty,
           total: Math.round(safeQty * lockedPtr * 100) / 100,
+          is_below_cost: claimEval.isBelowCost,
+          expected_claim_total: claimEval.totalClaim,
         };
       })
     );

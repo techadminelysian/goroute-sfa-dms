@@ -7,119 +7,231 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Default rule: Allow read and write for authenticated users or development mode
-    // (Provides seamless operation during local development & enterprise multi-tenant access)
+    function callerTenantId() {
+      return request.auth.token.tenant_id != null
+        ? request.auth.token.tenant_id
+        : get(/databases/$(database)/documents/users/$(request.auth.uid)).data.tenant_id;
+    }
+
+    function matchesTenant(data) {
+      return isAuthenticated() &&
+        data.tenant_id != null &&
+        data.tenant_id == callerTenantId();
+    }
+
+    // Default deny: block all unauthenticated and unmatched reads/writes
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
 
-    // Specific collection rules for production hardening:
-    match /tenants/{tenantId} {
-      allow read, write: if true;
-    }
-
-    match /tenant_settings/{tenantId} {
-      allow read, write: if true;
-    }
-
-    match /companies/{companyId} {
-      allow read, write: if true;
-    }
-
-    match /dispatch_points/{dispatchPointId} {
-      allow read, write: if true;
-    }
-
-    match /skus/{skuId} {
-      allow read, write: if true;
-    }
-
-    match /retailers/{retailerId} {
-      allow read, write: if true;
-    }
-
-    match /distributors/{distributorId} {
-      allow read, write: if true;
-    }
-
-    match /beats/{beatId} {
-      allow read, write: if true;
-    }
-
-    match /orders/{orderId} {
-      allow read, write: if true;
-    }
-
-    match /inward_receipts/{receiptId} {
-      allow read, write: if true;
-    }
-
-    match /dispatch_allocations/{allocationId} {
-      allow read, write: if true;
-    }
-
-    match /stock_transfers/{transferId} {
-      allow read, write: if true;
+    // Strict tenant-isolated rules for Claims & Inventory Ledger collections
+    match /claims/{claimId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
     }
 
     match /stock_ledger/{entryId} {
-      allow read, write: if true;
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
     }
 
-    match /stock_correction_requests/{requestId} {
-      allow read, write: if true;
-    }
-
-    match /returnable_asset_ledger/{entryId} {
-      allow read, write: if true;
-    }
-
-    match /invoices/{invoiceId} {
-      allow read, write: if true;
-    }
-
-    match /claims/{claimId} {
-      allow read, write: if true;
-    }
-
-    match /payments/{paymentId} {
-      allow read, write: if true;
-    }
-
-    match /party_ledger/{entryId} {
-      allow read, write: if true;
-    }
-
-    match /cfs_margin_ledger/{entryId} {
-      allow read, write: if true;
-    }
-
-    match /margin_payout_requests/{requestId} {
-      allow read, write: if true;
-    }
-
-    match /credit_note_requests/{requestId} {
-      allow read, write: if true;
-    }
-
-    match /sales_rep_remittance_ledger/{entryId} {
-      allow read, write: if true;
+    match /inward_receipts/{receiptId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
     }
 
     match /workflow_notifications/{notificationId} {
-      allow read, write: if true;
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    // Remaining tenant-scoped collections: require authentication + matching tenant
+    match /tenants/{tenantId} {
+      allow read: if isAuthenticated() && tenantId == callerTenantId();
+      allow write: if isAuthenticated() && tenantId == callerTenantId();
+    }
+
+    match /tenant_settings/{tenantId} {
+      allow read: if isAuthenticated() && tenantId == callerTenantId();
+      allow write: if isAuthenticated() && tenantId == callerTenantId();
+    }
+
+    match /companies/{companyId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /dispatch_points/{dispatchPointId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /skus/{skuId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /retailers/{retailerId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /distributors/{distributorId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /beats/{beatId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /orders/{orderId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /dispatch_allocations/{allocationId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /stock_transfers/{transferId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /stock_correction_requests/{requestId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /returnable_asset_ledger/{entryId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /invoices/{invoiceId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /payments/{paymentId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /party_ledger/{entryId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /cfs_margin_ledger/{entryId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /margin_payout_requests/{requestId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /credit_note_requests/{requestId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
+    }
+
+    match /sales_rep_remittance_ledger/{entryId} {
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if matchesTenant(resource.data) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
     }
 
     match /payment_audit_logs/{logId} {
-      allow read, write: if true;
+      allow read: if matchesTenant(resource.data);
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if false;
+      allow delete: if false;
     }
 
     match /users/{userId} {
-      allow read, write: if true;
+      allow read: if isAuthenticated() &&
+        (userId == request.auth.uid || matchesTenant(resource.data));
+      allow create: if matchesTenant(request.resource.data);
+      allow update: if isAuthenticated() &&
+        (userId == request.auth.uid || matchesTenant(resource.data)) &&
+        request.resource.data.tenant_id == resource.data.tenant_id;
+      allow delete: if false;
     }
 
     match /_metadata/{metaId} {
-      allow read, write: if true;
+      allow read: if isAuthenticated();
+      allow write: if false;
     }
   }
 }

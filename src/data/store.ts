@@ -84,6 +84,10 @@ import {
   resolveOrderCreditExposure
 } from '../utils/creditLedger';
 import {
+  evaluateLineExpectedClaim,
+  isClaimLeakageFlagged,
+} from '../utils/claimAccrual';
+import {
   computeIssuedQtyBillingSummary,
   isFieldScopedRole,
   recalculateOrderInclusiveTax,
@@ -2524,6 +2528,167 @@ const upsertInwardReceiptFromPO = (
   return receipt;
 };
 
+const CLAIM_MANAGE_ROLES: UserRole[] = ['ADMIN', 'SUB_ADMIN', 'BILLING'];
+const CLAIM_CREATE_ROLES: UserRole[] = ['ADMIN', 'SUB_ADMIN', 'BILLING', 'DISPATCHER'];
+
+const getAuthorizedClaimActor = (
+  allowedRoles: UserRole[],
+  requestedTenantId?: string
+): { ok: true; actor: User; tenantId: string; error?: string } | { ok: false; actor?: User; tenantId?: string; error: string } => {
+  if (!memoryStore.currentUserId) {
+    return { ok: false, error: 'Authentication required to modify or export claims.' };
+  }
+  const actor = (memoryStore.users || []).find((u) => u.id === memoryStore.currentUserId);
+  if (!actor) {
+    return { ok: false, error: 'Authenticated user profile not found.' };
+  }
+  const activeTenantId = memoryStore.activeTenantId;
+  if (!activeTenantId || !actor.tenant_id || actor.tenant_id !== activeTenantId) {
+    return { ok: false, error: 'Tenant mismatch: action denied.' };
+  }
+  if (requestedTenantId && requestedTenantId !== actor.tenant_id) {
+    return { ok: false, error: 'Cross-tenant claim operation denied.' };
+  }
+  if (!allowedRoles.includes(actor.role)) {
+    return { ok: false, error: `Role ${actor.role} is not authorized for this claim action.` };
+  }
+  return { ok: true, actor, tenantId: actor.tenant_id };
+};
+
+const formatClaimDateStamp = (isoDate: string): string => {
+  const d = new Date(isoDate);
+  if (isNaN(d.getTime())) {
+    const now = new Date();
+    const dd = String(now.getDate()).padStart(2, '0');
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const yy = String(now.getFullYear()).slice(-2);
+    return `${dd}${mm}${yy}`;
+  }
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yy = String(d.getFullYear()).slice(-2);
+  return `${dd}${mm}${yy}`;
+};
+
+const accrueBackendMarginClaimsForInvoice = (
+  invoice: Invoice,
+  orderOverride?: Order | null
+): Claim[] => {
+  if (!invoice || !invoice.id) return [];
+
+  const linkedOrder =
+    orderOverride ??
+    (invoice.order_id
+      ? (memoryStore.orders || []).find((o) => o.id === invoice.order_id) || null
+      : null);
+
+  const rawLines =
+    ((invoice as any).lines as OrderLine[] | undefined) ||
+    ((invoice as any).items as OrderLine[] | undefined) ||
+    linkedOrder?.lines ||
+    [];
+
+  if (!Array.isArray(rawLines) || rawLines.length === 0) return [];
+
+  const existingClaims = memoryStore.claims || [];
+  const createdClaims: Claim[] = [];
+  const nowIso = new Date().toISOString();
+  const dateStamp = formatClaimDateStamp(invoice.invoice_date || nowIso);
+  const seqBase = existingClaims.length + 1;
+
+  rawLines.forEach((line, idx) => {
+    const skuId = line.sku_id;
+    if (!skuId) return;
+
+    // Idempotency: prevent duplicate claim for the same invoice.id + sku_id
+    const alreadyExists = existingClaims.concat(createdClaims).some((c) => {
+      const refMatches =
+        c.invoice_id === invoice.id ||
+        (Boolean(invoice.invoice_number) && (c.invoice_id === invoice.invoice_number || (c.source_reference_ids || []).includes(invoice.invoice_number)));
+      const skuMatches =
+        c.sku_id === skuId ||
+        (c.lines || []).some((cl) => cl.sku_id === skuId);
+      return refMatches && skuMatches;
+    });
+    if (alreadyExists) return;
+
+    const sku = (memoryStore.skus || []).find((s) => s.id === skuId);
+    const qty = Math.max(0, Number(line.verified_quantity ?? (line as any).delivered_qty ?? line.quantity ?? 0));
+    if (qty <= 0) return;
+
+    const sellingRate = Number(line.unit_price ?? sku?.selling_price ?? 0);
+    const landingPrice = Number(sku?.landing_price ?? line.landing_price ?? 0);
+    const evaluation = evaluateLineExpectedClaim(sku, qty, sellingRate, undefined, invoice.invoice_date);
+
+    const eligibleByFlags = Boolean(
+      sku?.is_claim_eligible ||
+      line.is_below_cost ||
+      sku?.claim_scheme_id ||
+      (sku?.backend_margin_rate !== undefined && sku.backend_margin_rate !== null && sellingRate > Number(sku.backend_margin_rate)) ||
+      (sku?.backend_margin_per_unit !== undefined && sku.backend_margin_per_unit !== null && Number(sku.backend_margin_per_unit) > 0) ||
+      (landingPrice > 0 && sellingRate < landingPrice)
+    );
+
+    if (!eligibleByFlags || evaluation.ratePerUnit <= 0 || evaluation.totalClaim <= 0) return;
+
+    const compId = line.company_id || sku?.company_id || invoice.company_id;
+    const comp = (memoryStore.companies || []).find((c) => c.id === compId);
+    const seqNum = String(seqBase + idx).padStart(4, '0');
+    const claimNumber = `CLM-${dateStamp}-${seqNum}`;
+    const claimId = `clm_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 6)}`;
+
+    const newClaim: Claim = {
+      id: claimId,
+      tenant_id: invoice.tenant_id || memoryStore.activeTenantId,
+      claim_number: claimNumber,
+      company_id: compId,
+      company_name: comp?.name || line.company_name || 'Principal Company',
+      sku_id: skuId,
+      sku_name: line.sku_name || sku?.name || skuId,
+      invoice_id: invoice.id,
+      claim_type: 'SCHEME_MARGIN',
+      quantity: qty,
+      rate_per_unit: evaluation.ratePerUnit,
+      claim_amount: evaluation.totalClaim,
+      status: 'RAISED',
+      raised_date: invoice.invoice_date || nowIso,
+      submitted_date: null,
+      settled_date: null,
+      is_leakage_flagged: false,
+      source_type: 'INVOICE',
+      source_reference_ids: [invoice.invoice_number].filter(Boolean),
+      dispatch_point_id: invoice.dispatch_point_id || linkedOrder?.dispatch_point_id || undefined,
+      lines: [
+        {
+          sku_id: skuId,
+          sku_code: sku?.code,
+          sku_name: line.sku_name || sku?.name || skuId,
+          quantity: qty,
+          landing_price: landingPrice,
+          selling_rate: sellingRate,
+          ...(sku?.backend_margin_rate !== undefined ? { backend_margin_rate: sku.backend_margin_rate } : {}),
+          rate_per_unit: evaluation.ratePerUnit,
+          line_claim_amount: evaluation.totalClaim,
+          reason: evaluation.formulaMode,
+        },
+      ],
+    };
+
+    createdClaims.push(newClaim);
+  });
+
+  if (createdClaims.length > 0) {
+    memoryStore.claims = [...createdClaims, ...(memoryStore.claims || [])];
+    if (isFirebaseConfigured()) {
+      createdClaims.forEach((clm) => {
+        saveRecordToFirestore(COLLECTIONS.CLAIMS, clm.id, clm);
+      });
+    }
+  }
+
+  return createdClaims;
+};
+
 const syncDispatchAllocationForOrder = (ord: Order): DispatchAllocation | null => {
   if (!ord) return null;
   const existing = (memoryStore.dispatchAllocations || []).find(
@@ -2816,7 +2981,16 @@ function getMemoizedTenantView(activeTenantId: string): CachedTenantView {
     (scr) => !scr.tenant_id || scr.tenant_id === activeTenantId
   );
   const tenantInvoices = (memoryStore.invoices || []).filter((inv) => inv.tenant_id === activeTenantId);
-  const tenantClaims = (memoryStore.claims || []).filter((c) => c.tenant_id === activeTenantId);
+  const claimWindowDays = Math.max(1, Number(activeTenantSettings.claim_recoverable_days) || 45);
+  const tenantClaims = (memoryStore.claims || [])
+    .filter((c) => c.tenant_id === activeTenantId)
+    .map((c) => ({
+      ...c,
+      is_leakage_flagged:
+        c.status !== 'SETTLED' &&
+        c.status !== 'REJECTED' &&
+        (Boolean(c.is_leakage_flagged) || isClaimLeakageFlagged(c, claimWindowDays)),
+    }));
   const tenantPayments = (memoryStore.payments || []).filter((p) => !p.tenant_id || p.tenant_id === activeTenantId);
   const tenantPartyLedger = (memoryStore.partyLedger || []).filter((pl) => !pl.tenant_id || pl.tenant_id === activeTenantId);
   const tenantCfsMarginLedger = deduplicateCfsMarginLedger(
@@ -4103,37 +4277,6 @@ export const useAppStore = () => {
           saveRecordToFirestore(COLLECTIONS.ORDERS, splitOrd.id, splitOrd);
         }
         syncDispatchAllocationForOrder(splitOrd);
-
-        // Check below-cost lines per split order and raise claim entries if configured
-        (splitOrd.lines || []).forEach((line) => {
-          if (line.is_below_cost) {
-            const sku = memoryStore.skus.find((s) => s.id === line.sku_id);
-            const comp = memoryStore.companies.find((c) => c.id === (line.company_id || sku?.company_id));
-            const newClaim: Claim = {
-              id: `clm_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-              tenant_id: splitOrd.tenant_id,
-              claim_number: `CLM-${comp?.code || 'AUTO'}-${Math.floor(1000 + Math.random() * 9000)}`,
-              company_id: line.company_id || sku?.company_id || splitOrd.company_id,
-              company_name: comp?.name || 'Principal Company',
-              sku_id: line.sku_id,
-              sku_name: line.sku_name,
-              invoice_id: `INV-AUTO-${splitOrd.order_number}`,
-              claim_type: 'SCHEME_MARGIN',
-              quantity: line.quantity,
-              rate_per_unit: (line.landing_price - line.unit_price) > 0 ? (line.landing_price - line.unit_price) : (sku?.expected_claim_per_unit || 1),
-              claim_amount: line.expected_claim_total || (line.quantity * 2),
-              status: 'RAISED',
-              raised_date: new Date().toISOString(),
-              submitted_date: null,
-              settled_date: null,
-              is_leakage_flagged: false,
-            };
-            memoryStore.claims = [newClaim, ...memoryStore.claims];
-            if (isFirebaseConfigured()) {
-              saveRecordToFirestore(COLLECTIONS.CLAIMS, newClaim.id, newClaim);
-            }
-          }
-        });
       });
 
       persist();
@@ -5005,6 +5148,12 @@ export const useAppStore = () => {
           });
         }
         syncDispatchAllocationForOrder(ord);
+        const linkedInvoice = (memoryStore.invoices || []).find(
+          (inv) => inv.order_id === ord.id || (ord.invoice_id && inv.id === ord.invoice_id)
+        );
+        if (linkedInvoice) {
+          accrueBackendMarginClaimsForInvoice(linkedInvoice, ord);
+        }
       });
 
       return {
@@ -6743,6 +6892,10 @@ export const useAppStore = () => {
         publishAccountSummaryForUserIds([resolvedCfsUserForInv.id], normalizedInvoice.tenant_id, now);
       }
 
+      // Accrue backend margin / below-landing claims idempotently on invoiced secondary sales
+      const accruedClaims = accrueBackendMarginClaimsForInvoice(normalizedInvoice, updatedOrder || targetOrder || null);
+      void accruedClaims;
+
       persist();
 
       if (normalizedInvoice.order_id) {
@@ -6807,13 +6960,440 @@ export const useAppStore = () => {
       }
     },
 
-    // Claim Updates
+    // Accrue claims helper exposed on store actions for manual/repair triggers
+    accrueBackendMarginClaimsForInvoice: (invoice: Invoice, orderOverride?: Order | null): Claim[] =>
+      accrueBackendMarginClaimsForInvoice(invoice, orderOverride),
+
+    // Create consolidated Multi-SKU Claim (with optional atomic ADJUSTMENT_DAMAGE stock deduction)
+    createMultiSkuClaim: (params: {
+      tenantId?: string;
+      companyId: string;
+      companyName?: string;
+      dispatchPointId?: string;
+      claimType: 'DAMAGE_EXPIRY' | 'PRICE_DIFFERENCE' | 'PROMOTIONAL';
+      sourceType: 'DAMAGE_STOCK' | 'INWARD_VARIANCE' | 'MANUAL';
+      sourceReferenceIds?: string[];
+      proofImageUrls?: string[];
+      notes?: string;
+      deductFromDepotStock: boolean;
+      performedByUserId?: string;
+      lines: Array<{
+        sku_id: string;
+        quantity: number;
+        rate_per_unit: number;
+        reason?: string;
+      }>;
+    }): { success: boolean; claim?: Claim; error?: string } => {
+      const authCheck = getAuthorizedClaimActor(CLAIM_CREATE_ROLES, params.tenantId);
+      if (!authCheck.ok) {
+        return { success: false, error: authCheck.error };
+      }
+      const { actor, tenantId } = authCheck;
+
+      // Dispatchers are strictly restricted to damage claim logging only
+      if (actor.role === 'DISPATCHER' && params.claimType !== 'DAMAGE_EXPIRY') {
+        return {
+          success: false,
+          error: 'Dispatchers are authorized to log Damage / Expiry claims only.',
+        };
+      }
+
+      if (!params.companyId) {
+        return { success: false, error: 'Principal Company is required.' };
+      }
+      const comp = (memoryStore.companies || []).find(
+        (c) => c.id === params.companyId && c.tenant_id === tenantId
+      );
+      if (!comp) {
+        return { success: false, error: 'Principal Company not found in active tenant.' };
+      }
+
+      if (!Array.isArray(params.lines) || params.lines.length === 0) {
+        return { success: false, error: 'Add at least one SKU line item.' };
+      }
+
+      const seenSkuIds = new Set<string>();
+      const builtLines: NonNullable<Claim['lines']> = [];
+      let totalQty = 0;
+      let totalAmount = 0;
+
+      for (const rawLine of params.lines) {
+        if (!rawLine.sku_id) continue;
+        if (seenSkuIds.has(rawLine.sku_id)) {
+          return { success: false, error: 'Duplicate SKU lines are not allowed in the same claim.' };
+        }
+        seenSkuIds.add(rawLine.sku_id);
+
+        const qty = Math.max(0, Number(rawLine.quantity) || 0);
+        const rate = Math.max(0, Number(rawLine.rate_per_unit) || 0);
+        if (qty <= 0) {
+          return { success: false, error: 'All SKU claim quantities must be greater than 0.' };
+        }
+        if (rate <= 0) {
+          return { success: false, error: 'All SKU claim rates must be greater than ₹0.' };
+        }
+
+        const sku = (memoryStore.skus || []).find(
+          (s) => s.id === rawLine.sku_id && s.tenant_id === tenantId
+        );
+        if (!sku) {
+          return { success: false, error: 'One or more selected SKUs were not found in your tenant.' };
+        }
+
+        const lineClaimAmount = Math.round(qty * rate * 100) / 100;
+        builtLines.push({
+          sku_id: sku.id,
+          sku_code: sku.code,
+          sku_name: sku.name,
+          quantity: qty,
+          landing_price: Number(sku.landing_price ?? sku.pts ?? 0),
+          selling_rate: Number(sku.selling_price ?? sku.ptr ?? 0),
+          ...(sku.backend_margin_rate !== undefined ? { backend_margin_rate: sku.backend_margin_rate } : {}),
+          rate_per_unit: Math.round(rate * 100) / 100,
+          line_claim_amount: lineClaimAmount,
+          reason: rawLine.reason?.trim() || undefined,
+        });
+        totalQty += qty;
+        totalAmount += lineClaimAmount;
+      }
+
+      if (builtLines.length === 0) {
+        return { success: false, error: 'No valid SKU claim lines provided.' };
+      }
+
+      totalAmount = Math.round(totalAmount * 100) / 100;
+      const shouldDeductStock = Boolean(params.deductFromDepotStock && params.claimType === 'DAMAGE_EXPIRY');
+      if (shouldDeductStock && !params.dispatchPointId) {
+        return {
+          success: false,
+          error: 'Select a Dispatch Point / Depot before deducting damaged stock.',
+        };
+      }
+      if (params.dispatchPointId) {
+        const dpExists = (memoryStore.dispatchPoints || []).some(
+          (dp) => dp.id === params.dispatchPointId && dp.tenant_id === tenantId
+        );
+        if (!dpExists) {
+          return { success: false, error: 'Selected Dispatch Point not found in active tenant.' };
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const dateStamp = formatClaimDateStamp(nowIso);
+      const tenantExistingClaims = (memoryStore.claims || []).filter((c) => c.tenant_id === tenantId);
+      const seqNum = String(tenantExistingClaims.length + 1).padStart(4, '0');
+      const claimNumber = `CLM-${dateStamp}-${seqNum}`;
+      const claimId = `clm_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const cleanRefs = (params.sourceReferenceIds || []).map((r) => r.trim()).filter(Boolean);
+      const safeProofUrls = (params.proofImageUrls || []).filter(
+        (u) => typeof u === 'string' && (u.startsWith('data:image/') || u.startsWith('https://') || u.startsWith('http://'))
+      );
+      const firstLine = builtLines[0];
+      const summarySkuName =
+        builtLines.length > 1 ? `${firstLine.sku_name} +${builtLines.length - 1} more` : firstLine.sku_name;
+      const avgRate = totalQty > 0 ? Math.round((totalAmount / totalQty) * 100) / 100 : firstLine.rate_per_unit;
+
+      const newClaim: Claim = {
+        id: claimId,
+        tenant_id: tenantId,
+        claim_number: claimNumber,
+        company_id: comp.id,
+        company_name: params.companyName?.trim() || comp.name,
+        sku_id: firstLine.sku_id,
+        sku_name: summarySkuName,
+        invoice_id: cleanRefs[0] || claimNumber,
+        claim_type: params.claimType,
+        quantity: totalQty,
+        rate_per_unit: avgRate,
+        claim_amount: totalAmount,
+        status: 'RAISED',
+        raised_date: nowIso,
+        submitted_date: null,
+        settled_date: null,
+        is_leakage_flagged: false,
+        source_type: params.sourceType,
+        source_reference_ids: cleanRefs.length > 0 ? cleanRefs : [claimNumber],
+        dispatch_point_id: params.dispatchPointId || undefined,
+        lines: builtLines,
+        proof_image_urls: safeProofUrls.length > 0 ? safeProofUrls : undefined,
+        notes: params.notes?.trim() || undefined,
+      };
+
+      const stockEntries: StockLedgerEntry[] = [];
+      if (shouldDeductStock && params.dispatchPointId) {
+        builtLines.forEach((line, idx) => {
+          const entry: StockLedgerEntry = {
+            id: `stk_dmg_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+            tenant_id: tenantId,
+            dispatch_point_id: params.dispatchPointId!,
+            company_id: comp.id,
+            sku_id: line.sku_id,
+            entry_type: 'ADJUSTMENT_DAMAGE',
+            quantity: line.quantity,
+            reference_doc_type: 'STOCK_CORRECTION',
+            reference_doc_id: claimNumber,
+            timestamp: nowIso,
+            performed_by_user_id: actor.id,
+            dispatcher_name: actor.name,
+            notes: `Damage/Expiry claim #${claimNumber}${line.reason ? ` — ${line.reason}` : ''}`,
+            ack_status: 'RECEIVED',
+            ack_type: 'PAPER_PHOTO',
+            ack_timestamp: nowIso,
+            proof_image_url: safeProofUrls[0] || undefined,
+          };
+          stockEntries.push(entry);
+        });
+      }
+
+      const notif: WorkflowNotification = {
+        id: `notif_clm_raised_${claimId}`,
+        timestamp: nowIso,
+        created_at: nowIso,
+        tenant_id: tenantId,
+        title: `New Claim Raised — ${claimNumber}`,
+        message: `${actor.name} (${actor.role}) raised a ${params.claimType.replace(/_/g, ' ')} claim for ${comp.name} (${builtLines.length} SKU(s), ₹${totalAmount.toLocaleString('en-IN')})${shouldDeductStock ? ' with depot stock deducted.' : '.'}`,
+        type: 'CLAIM_RAISED',
+        target_roles: ['ADMIN', 'SUB_ADMIN', 'BILLING'],
+        related_entity_id: claimId,
+        related_entity_type: 'CLAIM',
+        company_name: comp.name,
+        dispatch_point_id: params.dispatchPointId || null,
+        is_read: false,
+        metadata: {
+          claim_number: claimNumber,
+          sku_count: builtLines.length,
+          claim_amount: totalAmount,
+          stock_deducted: shouldDeductStock,
+          performed_by_user_id: actor.id,
+        },
+      };
+
+      memoryStore.claims = [newClaim, ...(memoryStore.claims || [])];
+      if (stockEntries.length > 0) {
+        memoryStore.stockLedger = [...stockEntries, ...(memoryStore.stockLedger || [])];
+      }
+      memoryStore.workflowNotifications = [notif, ...(memoryStore.workflowNotifications || [])];
+      persist();
+
+      if (isFirebaseConfigured()) {
+        saveRecordToFirestore(COLLECTIONS.CLAIMS, newClaim.id, newClaim);
+        stockEntries.forEach((entry) => {
+          saveRecordToFirestore(COLLECTIONS.STOCK_LEDGER, entry.id, entry);
+        });
+        saveWorkflowNotificationsToFirestore([notif]);
+      }
+
+      return { success: true, claim: newClaim };
+    },
+
+    // Settlement & lifecycle transition action with strict RBAC and validation
+    settleOrUpdateClaim: (params: {
+      claimId: string;
+      status: Claim['status'];
+      credit_note_number?: string;
+      credit_note_date?: string;
+      approved_amount?: number;
+      settled_amount?: number;
+      short_claim_reason?: string;
+      rejection_reason?: string;
+      notes?: string;
+    }): { success: boolean; claim?: Claim; error?: string } => {
+      const authCheck = getAuthorizedClaimActor(CLAIM_MANAGE_ROLES);
+      if (!authCheck.ok) {
+        return { success: false, error: authCheck.error };
+      }
+      const { actor, tenantId } = authCheck;
+
+      const existing = (memoryStore.claims || []).find(
+        (c) => c.id === params.claimId && c.tenant_id === tenantId
+      );
+      if (!existing) {
+        return { success: false, error: 'Claim record not found in your tenant.' };
+      }
+
+      const allowedTransitions: Record<Claim['status'], Claim['status'][]> = {
+        RAISED: ['SUBMITTED', 'UNDER_REVIEW', 'SETTLED', 'REJECTED'],
+        SUBMITTED: ['UNDER_REVIEW', 'SETTLED', 'REJECTED'],
+        UNDER_REVIEW: ['SETTLED', 'REJECTED'],
+        SETTLED: [],
+        REJECTED: [],
+      };
+
+      if (!allowedTransitions[existing.status]?.includes(params.status)) {
+        return {
+          success: false,
+          error: `Invalid claim status transition from ${existing.status} to ${params.status}.`,
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      let updatedClaim: Claim = {
+        ...existing,
+        status: params.status,
+        submitted_date:
+          params.status === 'SUBMITTED' || params.status === 'UNDER_REVIEW'
+            ? (existing.submitted_date || nowIso)
+            : existing.submitted_date,
+        ...(params.notes !== undefined ? { notes: params.notes.trim() || existing.notes } : {}),
+      };
+
+      if (params.status === 'SETTLED') {
+        const cnNumber = (params.credit_note_number || '').trim();
+        const cnDate = (params.credit_note_date || '').trim();
+        const settledAmt = Number(params.settled_amount);
+        const approvedAmt =
+          params.approved_amount !== undefined && Number.isFinite(Number(params.approved_amount))
+            ? Math.max(0, Number(params.approved_amount))
+            : Math.max(0, settledAmt);
+
+        if (!cnNumber) {
+          return { success: false, error: 'Principal Credit Note Number is required to settle a claim.' };
+        }
+        if (!cnDate) {
+          return { success: false, error: 'Credit Note Date is required to settle a claim.' };
+        }
+        if (!Number.isFinite(settledAmt) || settledAmt < 0) {
+          return { success: false, error: 'Enter a valid settled amount (₹).' };
+        }
+        if (settledAmt < existing.claim_amount && !(params.short_claim_reason || '').trim()) {
+          return {
+            success: false,
+            error: 'Short-claim reason is required when settled amount is less than claimed amount.',
+          };
+        }
+
+        updatedClaim = {
+          ...updatedClaim,
+          settled_date: nowIso,
+          credit_note_number: cnNumber,
+          credit_note_date: cnDate,
+          approved_amount: Math.round(approvedAmt * 100) / 100,
+          settled_amount: Math.round(settledAmt * 100) / 100,
+          ...(settledAmt < existing.claim_amount
+            ? { short_claim_reason: (params.short_claim_reason || '').trim() }
+            : { short_claim_reason: undefined }),
+          is_leakage_flagged: false,
+        };
+      } else if (params.status === 'REJECTED') {
+        const rejReason = (params.rejection_reason || '').trim();
+        if (!rejReason) {
+          return { success: false, error: 'Rejection reason is required when rejecting a claim.' };
+        }
+        updatedClaim = {
+          ...updatedClaim,
+          rejection_reason: rejReason,
+          is_leakage_flagged: false,
+        };
+      }
+
+      memoryStore.claims = (memoryStore.claims || []).map((c) =>
+        c.id === existing.id ? updatedClaim : c
+      );
+
+      let auditNotif: WorkflowNotification | null = null;
+      if (params.status === 'SETTLED' || params.status === 'REJECTED') {
+        auditNotif = {
+          id: `notif_clm_${params.status.toLowerCase()}_${existing.id}_${Date.now()}`,
+          timestamp: nowIso,
+          created_at: nowIso,
+          tenant_id: tenantId,
+          title:
+            params.status === 'SETTLED'
+              ? `Claim Settled — ${existing.claim_number}`
+              : `Claim Rejected — ${existing.claim_number}`,
+          message:
+            params.status === 'SETTLED'
+              ? `${actor.name} settled ${existing.claim_number} (${existing.company_name}) via CN #${updatedClaim.credit_note_number} for ₹${(updatedClaim.settled_amount ?? 0).toLocaleString('en-IN')}.`
+              : `${actor.name} rejected ${existing.claim_number} (${existing.company_name}). Reason: ${updatedClaim.rejection_reason}.`,
+          type: params.status === 'SETTLED' ? 'CLAIM_SETTLED' : 'CLAIM_REJECTED',
+          target_roles: ['ADMIN', 'SUB_ADMIN', 'BILLING'],
+          related_entity_id: existing.id,
+          related_entity_type: 'CLAIM',
+          company_name: existing.company_name,
+          is_read: false,
+          metadata: {
+            claim_number: existing.claim_number,
+            acted_by_user_id: actor.id,
+            credit_note_number: updatedClaim.credit_note_number || null,
+            settled_amount: updatedClaim.settled_amount ?? null,
+            rejection_reason: updatedClaim.rejection_reason || null,
+          },
+        };
+        memoryStore.workflowNotifications = [auditNotif, ...(memoryStore.workflowNotifications || [])];
+      }
+
+      persist();
+
+      if (isFirebaseConfigured()) {
+        saveRecordToFirestore(COLLECTIONS.CLAIMS, updatedClaim.id, updatedClaim);
+        if (auditNotif) {
+          saveWorkflowNotificationsToFirestore([auditNotif]);
+        }
+      }
+
+      return { success: true, claim: updatedClaim };
+    },
+
+    // Audit trail for Principal Company Claim annexure exports
+    logClaimExportAudit: (params: {
+      companyId: string;
+      claimCount: number;
+      claimNumbers?: string[];
+    }): { success: boolean; error?: string } => {
+      const authCheck = getAuthorizedClaimActor(CLAIM_MANAGE_ROLES);
+      if (!authCheck.ok) {
+        return { success: false, error: authCheck.error };
+      }
+      const { actor, tenantId } = authCheck;
+      const nowIso = new Date().toISOString();
+      const compName =
+        params.companyId === 'ALL'
+          ? 'All Principal Companies'
+          : (memoryStore.companies || []).find((c) => c.id === params.companyId && c.tenant_id === tenantId)?.name ||
+            params.companyId;
+
+      const auditEntry: WorkflowNotification = {
+        id: `notif_clm_export_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: nowIso,
+        created_at: nowIso,
+        tenant_id: tenantId,
+        title: `Claim Annexure Exported — ${compName}`,
+        message: `${actor.name} (${actor.role}) exported ${params.claimCount} claim(s) for ${compName}.`,
+        type: 'CLAIM_EXPORTED',
+        target_roles: ['ADMIN', 'SUB_ADMIN'],
+        related_entity_type: 'CLAIM',
+        company_name: compName,
+        is_read: false,
+        metadata: {
+          exported_by_user_id: actor.id,
+          exported_by_name: actor.name,
+          exported_at: nowIso,
+          company_id: params.companyId,
+          claim_count: params.claimCount,
+          claim_numbers: (params.claimNumbers || []).slice(0, 50),
+        },
+      };
+
+      memoryStore.workflowNotifications = [auditEntry, ...(memoryStore.workflowNotifications || [])];
+      persist();
+      if (isFirebaseConfigured()) {
+        saveWorkflowNotificationsToFirestore([auditEntry]);
+      }
+      return { success: true };
+    },
+
+    // Backward-compatible claim status wrapper with strict RBAC + tenant guard
     updateClaimStatus: (claimId: string, status: Claim['status']) => {
+      const authCheck = getAuthorizedClaimActor(CLAIM_MANAGE_ROLES);
+      if (!authCheck.ok) {
+        console.warn('[CLAIMS RBAC]', authCheck.error);
+        return;
+      }
       const today = new Date().toISOString();
       let updatedClaim: Claim | undefined;
 
-      memoryStore.claims = memoryStore.claims.map((c) => {
-        if (c.id === claimId) {
+      memoryStore.claims = (memoryStore.claims || []).map((c) => {
+        if (c.id === claimId && c.tenant_id === authCheck.tenantId) {
           updatedClaim = {
             ...c,
             status,
@@ -6824,9 +7404,10 @@ export const useAppStore = () => {
         }
         return c;
       });
+      if (!updatedClaim) return;
       persist();
 
-      if (isFirebaseConfigured() && updatedClaim) {
+      if (isFirebaseConfigured()) {
         saveRecordToFirestore(COLLECTIONS.CLAIMS, claimId, updatedClaim);
       }
     },
@@ -10014,6 +10595,7 @@ export const useAppStore = () => {
             amendment_reason: cleanReason,
           });
 
+          const claimEval = evaluateLineExpectedClaim(skuObj, verifiedQty, masterPtr);
           return {
             id: `line_${order.id}_${item.sku_id}_${Date.now()}_${idx}`,
             tenant_id: order.tenant_id,
@@ -10029,8 +10611,8 @@ export const useAppStore = () => {
             total: Math.round(verifiedQty * masterPtr * 100) / 100,
             discount_percentage: 0,
             discount_amount: 0,
-            is_below_cost: masterPtr < landingPrice,
-            expected_claim_total: 0,
+            is_below_cost: claimEval.isBelowCost,
+            expected_claim_total: claimEval.totalClaim,
             tax_rate: taxRate,
             gst_percent: taxRate,
             is_tax_inclusive: true,

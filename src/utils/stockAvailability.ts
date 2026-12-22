@@ -550,11 +550,13 @@ export function detectInwardGrnVariances(params: {
   stockLedger: StockLedgerEntry[];
   dispatchPoints: DispatchPoint[];
   companies: Company[];
+  skus?: SKU[];
 }): InwardGrnVarianceAlert[] {
   const alerts: InwardGrnVarianceAlert[] = [];
   const seenKeys = new Set<string>();
   const dpNameById = new Map((params.dispatchPoints || []).map((d) => [d.id, d.name]));
   const compNameById = new Map((params.companies || []).map((c) => [c.id, c.name]));
+  const skuNameById = new Map((params.skus || []).map((s) => [s.id, s.name]));
 
   for (const receipt of params.inwardReceipts || []) {
     if (receipt.status !== 'INWARDED') continue;
@@ -585,7 +587,7 @@ export function detectInwardGrnVariances(params: {
         dispatchPointId: receipt.dispatch_point_id,
         dispatchPointName: dpName,
         skuId: item.sku_id,
-        skuName: item.sku_name,
+        skuName: item.sku_name || skuNameById.get(item.sku_id) || item.sku_id,
         expectedQty: exp,
         receivedQty: rec,
         varianceQty: diff,
@@ -617,7 +619,7 @@ export function detectInwardGrnVariances(params: {
       dispatchPointId: st.dispatch_point_id,
       dispatchPointName: dpNameById.get(st.dispatch_point_id) || st.dispatch_point_id,
       skuId: st.sku_id,
-      skuName: st.sku_id,
+      skuName: skuNameById.get(st.sku_id) || st.sku_id,
       expectedQty: exp,
       receivedQty: rec,
       varianceQty: diff,

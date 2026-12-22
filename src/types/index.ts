@@ -62,6 +62,12 @@ export interface DispatchPoint {
 
 export type SKUType = 'SELLABLE' | 'RETURNABLE_ASSET';
 
+export type ClaimFormulaMode =
+  | 'SELLING_MINUS_BACKEND_RATE'
+  | 'BELOW_LANDING'
+  | 'FIXED_BACKEND_MARGIN'
+  | 'SCHEME_ONLY';
+
 export interface SKU {
   id: string;
   tenant_id: string;
@@ -75,6 +81,9 @@ export interface SKU {
   selling_price: number;
   pts?: number; // Price to Stockist / Distributor Purchase Price
   ptr?: number; // Price to Retailer / Base Selling Price
+  backend_margin_rate?: number; // Pre-agreed post-sale backend support rate (e.g. ₹70 where selling ₹80 - ₹70 = ₹10 claim)
+  backend_margin_per_unit?: number; // Optional fixed per-unit backend margin support
+  claim_formula_mode?: ClaimFormulaMode;
   below_cost_flag: boolean;
   expected_claim_per_unit: number;
   pack_size: string;
@@ -97,6 +106,9 @@ export interface SKUMaster {
   productName: string;
   pts: number; // Price to Stockist / Distributor Purchase Price
   ptr: number; // Price to Retailer / Base Selling Price
+  backendMarginRate?: number;
+  backendMarginPerUnit?: number;
+  claimFormulaMode?: ClaimFormulaMode;
   isClaimEligible: boolean; // Flag to determine claim participation
   claimSchemeId?: string | null; // Foreign key referencing trade scheme
   effectiveFrom: string; // ISO 8601 Date / Timestamp (e.g. 'YYYY-MM-DD')
@@ -454,7 +466,11 @@ export type NotificationType =
   | 'MARGIN_PAYOUT_PAID'
   | 'PARTIAL_DELIVERY_LOGGED'
   | 'INWARD_VARIANCE_LOGGED'
-  | 'DELIVERY_QTY_ADJUSTED';
+  | 'DELIVERY_QTY_ADJUSTED'
+  | 'CLAIM_RAISED'
+  | 'CLAIM_SETTLED'
+  | 'CLAIM_REJECTED'
+  | 'CLAIM_EXPORTED';
 
 export interface WorkflowNotification {
   id: string;
@@ -467,7 +483,7 @@ export interface WorkflowNotification {
   target_roles: (UserRole | 'ALL')[];
   target_user_id?: string; // Target specific CA / Sales Rep / user for push alerts
   related_entity_id?: string;
-  related_entity_type?: 'ORDER' | 'PURCHASE_ORDER' | 'STOCK_LEDGER' | 'REMITTANCE' | 'CREDIT_NOTE_REQUEST' | 'PAYMENT' | 'STOCK_CORRECTION_REQUEST' | 'MARGIN_PAYOUT_REQUEST';
+  related_entity_type?: 'ORDER' | 'PURCHASE_ORDER' | 'STOCK_LEDGER' | 'REMITTANCE' | 'CREDIT_NOTE_REQUEST' | 'PAYMENT' | 'STOCK_CORRECTION_REQUEST' | 'MARGIN_PAYOUT_REQUEST' | 'CLAIM';
   order_id?: string;
   order_number?: string;
   retailer_name?: string;
@@ -928,6 +944,20 @@ export interface CreditNoteRequest {
 
 export type ClaimType = 'SCHEME_MARGIN' | 'DAMAGE_EXPIRY' | 'PRICE_DIFFERENCE' | 'PROMOTIONAL';
 export type ClaimStatus = 'RAISED' | 'SUBMITTED' | 'UNDER_REVIEW' | 'SETTLED' | 'REJECTED';
+export type ClaimSourceType = 'INVOICE' | 'ORDER' | 'INWARD_VARIANCE' | 'DAMAGE_STOCK' | 'MANUAL';
+
+export interface ClaimLine {
+  sku_id: string;
+  sku_code?: string;
+  sku_name: string;
+  quantity: number;
+  landing_price?: number;
+  selling_rate?: number;
+  backend_margin_rate?: number;
+  rate_per_unit: number;
+  line_claim_amount: number;
+  reason?: string;
+}
 
 export interface Claim {
   id: string;
@@ -946,7 +976,19 @@ export interface Claim {
   raised_date: string;
   submitted_date: string | null;
   settled_date: string | null;
-  is_leakage_flagged: boolean; // Auto flagged if selling price < landing price with no matching claim within window
+  is_leakage_flagged: boolean; // Auto flagged if selling price < landing price with no matching claim or overdue within window
+  source_type?: ClaimSourceType;
+  source_reference_ids?: string[];
+  dispatch_point_id?: string;
+  lines?: ClaimLine[];
+  approved_amount?: number;
+  settled_amount?: number;
+  credit_note_number?: string;
+  credit_note_date?: string;
+  short_claim_reason?: string;
+  rejection_reason?: string;
+  proof_image_urls?: string[];
+  notes?: string;
 }
 
 export type PaymentMode = 'UPI' | 'NEFT_RTGS' | 'CHEQUE' | 'CASH';

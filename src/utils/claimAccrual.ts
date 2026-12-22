@@ -6,6 +6,10 @@ import {
   ClaimsLedgerEntry,
   ClaimAccrualResult,
   AccruedLineItemResult,
+  Claim,
+  ClaimFormulaMode,
+  Invoice,
+  Order,
 } from '../types';
 import { INITIAL_TRADE_SCHEMES } from '../data/tradeSchemes';
 
@@ -19,6 +23,21 @@ let inMemoryTradeSchemes: Map<string, TradeScheme> = new Map(
 );
 let inMemoryClaimsLedger: Map<string, ClaimsLedgerEntry> = new Map();
 
+export interface ClaimSkuPricingInput {
+  pts?: number;
+  ptr?: number;
+  landing_price?: number;
+  selling_price?: number;
+  backend_margin_rate?: number;
+  backendMarginRate?: number;
+  backend_margin_per_unit?: number;
+  backendMarginPerUnit?: number;
+  claim_formula_mode?: ClaimFormulaMode;
+  claimFormulaMode?: ClaimFormulaMode;
+}
+
+const round2 = (value: number): number => Math.round((Number(value) || 0) * 100) / 100;
+
 /**
  * Helper to seed or update the SKU master store for testing / runtime
  */
@@ -27,6 +46,9 @@ export function registerSKUMaster(skus: (SKUMaster | SKU)[]): void {
     const skuId = (sku as SKUMaster).skuId || (sku as SKU).id;
     const pts = Number((sku as SKUMaster).pts ?? (sku as SKU).landing_price ?? 0);
     const ptr = Number((sku as SKUMaster).ptr ?? (sku as SKU).selling_price ?? 0);
+    const backendMarginRate = (sku as SKUMaster).backendMarginRate ?? (sku as SKU).backend_margin_rate;
+    const backendMarginPerUnit = (sku as SKUMaster).backendMarginPerUnit ?? (sku as SKU).backend_margin_per_unit;
+    const claimFormulaMode = (sku as SKUMaster).claimFormulaMode ?? (sku as SKU).claim_formula_mode;
     const isClaimEligible = Boolean((sku as SKUMaster).isClaimEligible ?? (sku as SKU).is_claim_eligible ?? false);
     const claimSchemeId = (sku as SKUMaster).claimSchemeId ?? (sku as SKU).claim_scheme_id ?? null;
 
@@ -35,6 +57,9 @@ export function registerSKUMaster(skus: (SKUMaster | SKU)[]): void {
       productName: (sku as SKUMaster).productName || (sku as SKU).name || 'Unknown SKU',
       pts,
       ptr,
+      ...(backendMarginRate !== undefined ? { backendMarginRate } : {}),
+      ...(backendMarginPerUnit !== undefined ? { backendMarginPerUnit } : {}),
+      ...(claimFormulaMode !== undefined ? { claimFormulaMode } : {}),
       isClaimEligible,
       claimSchemeId,
       effectiveFrom: (sku as SKUMaster).effectiveFrom || (sku as SKU).effective_from || new Date().toISOString(),
@@ -213,15 +238,100 @@ export function getPeriodDateRange(invoiceDateStr: string): { periodStart: strin
  * // calculateExpectedClaimPerUnit(sku, scheme) throws Error("Trade scheme 'SCH-01' is INACTIVE.")
  * ```
  */
-export function calculateExpectedClaimPerUnit(
-  sku: { pts?: number; ptr?: number; landing_price?: number; selling_price?: number },
-  scheme: TradeScheme,
+export function resolveClaimFormulaMode(
+  sku: ClaimSkuPricingInput,
+  hasScheme: boolean
+): ClaimFormulaMode {
+  const explicitMode = sku.claim_formula_mode ?? sku.claimFormulaMode;
+  if (explicitMode) return explicitMode;
+
+  const backendMarginRate = sku.backend_margin_rate ?? sku.backendMarginRate;
+  if (backendMarginRate !== undefined && backendMarginRate !== null && Number.isFinite(Number(backendMarginRate)) && Number(backendMarginRate) > 0) {
+    return 'SELLING_MINUS_BACKEND_RATE';
+  }
+
+  const backendMarginPerUnit = sku.backend_margin_per_unit ?? sku.backendMarginPerUnit;
+  if (backendMarginPerUnit !== undefined && backendMarginPerUnit !== null && Number.isFinite(Number(backendMarginPerUnit)) && Number(backendMarginPerUnit) > 0) {
+    return 'FIXED_BACKEND_MARGIN';
+  }
+
+  const landingPrice = Number(sku.landing_price ?? sku.pts ?? 0);
+  const sellingPrice = Number(sku.selling_price ?? sku.ptr ?? 0);
+  if (sellingPrice < landingPrice) {
+    return 'BELOW_LANDING';
+  }
+
+  if (hasScheme) {
+    return 'SCHEME_ONLY';
+  }
+
+  return 'BELOW_LANDING';
+}
+
+function computeBaseClaimComponent(sku: ClaimSkuPricingInput, hasScheme: boolean): {
+  formulaMode: ClaimFormulaMode;
+  landingPrice: number;
+  sellingPrice: number;
+  backendMarginRate: number | null;
+  backendMarginPerUnit: number | null;
+  baseClaim: number;
+} {
+  const landingPrice = Number(sku.landing_price ?? sku.pts ?? 0);
+  const sellingPrice = Number(sku.selling_price ?? sku.ptr ?? 0);
+  const rawBackendRate = sku.backend_margin_rate ?? sku.backendMarginRate;
+  const backendMarginRate =
+    rawBackendRate !== undefined && rawBackendRate !== null && rawBackendRate !== ('' as unknown as number) && Number.isFinite(Number(rawBackendRate))
+      ? Number(rawBackendRate)
+      : null;
+  const rawBackendPerUnit = sku.backend_margin_per_unit ?? sku.backendMarginPerUnit;
+  const backendMarginPerUnit =
+    rawBackendPerUnit !== undefined && rawBackendPerUnit !== null && rawBackendPerUnit !== ('' as unknown as number) && Number.isFinite(Number(rawBackendPerUnit))
+      ? Number(rawBackendPerUnit)
+      : null;
+
+  if (isNaN(landingPrice) || landingPrice < 0) {
+    throw new Error(`Invalid SKU landing price / PTS: '${landingPrice}'. Value must be a non-negative number.`);
+  }
+  if (isNaN(sellingPrice) || sellingPrice < 0) {
+    throw new Error(`Invalid SKU selling price / PTR: '${sellingPrice}'. Value must be a non-negative number.`);
+  }
+
+  const formulaMode = resolveClaimFormulaMode(sku, hasScheme);
+  let baseClaim = 0;
+
+  switch (formulaMode) {
+    case 'SELLING_MINUS_BACKEND_RATE':
+      baseClaim = backendMarginRate !== null && backendMarginRate >= 0
+        ? Math.max(0, sellingPrice - backendMarginRate)
+        : 0;
+      break;
+    case 'BELOW_LANDING':
+      baseClaim = Math.max(0, landingPrice - sellingPrice);
+      break;
+    case 'FIXED_BACKEND_MARGIN':
+      baseClaim = backendMarginPerUnit !== null ? Math.max(0, backendMarginPerUnit) : 0;
+      break;
+    case 'SCHEME_ONLY':
+      baseClaim = 0;
+      break;
+  }
+
+  return {
+    formulaMode,
+    landingPrice,
+    sellingPrice,
+    backendMarginRate,
+    backendMarginPerUnit,
+    baseClaim: round2(baseClaim),
+  };
+}
+
+function computeSchemeBonusComponent(
+  scheme: TradeScheme | null | undefined,
+  landingPrice: number,
   referenceDate?: string | Date
 ): number {
-  // 1. Validate Scheme Status
-  if (!scheme) {
-    throw new Error('Trade scheme is required for claim calculation.');
-  }
+  if (!scheme) return 0;
 
   if (scheme.status !== 'ACTIVE') {
     throw new Error(
@@ -229,7 +339,6 @@ export function calculateExpectedClaimPerUnit(
     );
   }
 
-  // 2. Validate Scheme Validity Dates
   if (!scheme.validFrom || !scheme.validTo) {
     throw new Error(`Trade scheme '${scheme.schemeId}' missing validFrom or validTo date range.`);
   }
@@ -247,14 +356,11 @@ export function calculateExpectedClaimPerUnit(
     );
   }
 
-  // Check reference date against scheme date window
   if (referenceDate) {
     const refTime = typeof referenceDate === 'string' ? new Date(referenceDate).getTime() : referenceDate.getTime();
     if (!isNaN(refTime)) {
-      // Allow inclusive boundaries up to end of the validTo day
       const startOfDay = new Date(scheme.validFrom).setHours(0, 0, 0, 0);
       const endOfDay = new Date(scheme.validTo).setHours(23, 59, 59, 999);
-
       if (refTime < startOfDay || refTime > endOfDay) {
         throw new Error(
           `Reference date (${new Date(refTime).toISOString().split('T')[0]}) is outside the trade scheme validity window [${scheme.validFrom} to ${scheme.validTo}].`
@@ -263,92 +369,272 @@ export function calculateExpectedClaimPerUnit(
     }
   }
 
-  // 3. Extract & Validate SKU Pricing Rates
-  const pts = Number(sku.pts ?? sku.landing_price);
-  const ptr = Number(sku.ptr ?? sku.selling_price);
-
-  if (isNaN(pts) || pts < 0) {
-    throw new Error(`Invalid SKU PTS (Price to Stockist): '${sku.pts}'. Value must be a non-negative number.`);
-  }
-
-  if (isNaN(ptr) || ptr < 0) {
-    throw new Error(`Invalid SKU PTR (Price to Retailer): '${sku.ptr}'. Value must be a non-negative number.`);
-  }
-
-  // Base price gap (reimburses distributor if mandated selling price is below purchase rate)
-  const baseRateDifference = pts - ptr;
   const logic = scheme.calculationLogic || {};
-
   let schemeBonus = 0;
 
   switch (scheme.schemeType) {
-    case 'PRICE_DIFF': {
-      // Standard price difference margin gap
-      schemeBonus = Number(logic.priceDifferenceMargin || 0);
-      return baseRateDifference + schemeBonus;
-    }
-
-    case 'TRADE_DISCOUNT': {
-      // If flat discount is configured, use it; otherwise calculate percentage of PTS
+    case 'PRICE_DIFF':
+      schemeBonus = Math.max(0, Number(logic.priceDifferenceMargin || 0));
+      break;
+    case 'TRADE_DISCOUNT':
       if (logic.tradeDiscountFlat !== undefined && logic.tradeDiscountFlat !== null && Number(logic.tradeDiscountFlat) > 0) {
         schemeBonus = Number(logic.tradeDiscountFlat);
       } else if (logic.tradeDiscountPercent !== undefined && logic.tradeDiscountPercent !== null) {
-        const percent = Number(logic.tradeDiscountPercent);
-        schemeBonus = (pts * percent) / 100;
+        const percent = Math.max(0, Number(logic.tradeDiscountPercent));
+        schemeBonus = (landingPrice * percent) / 100;
       }
-      return baseRateDifference + schemeBonus;
-    }
-
-    case 'QPS': {
-      // Quantity Purchase Scheme: volume incentive bonus per unit
-      schemeBonus = Number(logic.quantityBonus ?? logic.tradeDiscountFlat ?? logic.priceDifferenceMargin ?? 0);
-      return baseRateDifference + schemeBonus;
-    }
-
+      break;
+    case 'QPS':
+      schemeBonus = Math.max(0, Number(logic.quantityBonus ?? logic.tradeDiscountFlat ?? logic.priceDifferenceMargin ?? 0));
+      break;
     case 'FOC': {
-      // Free Of Cost: e.g. Buy X Get Y Free -> (freeQuantity * pts) / buyQuantity
       const buyQty = Number(logic.buyQuantity || 0);
       const freeQty = Number(logic.freeQuantity || 0);
-
       if (buyQty > 0 && freeQty > 0) {
-        schemeBonus = (freeQty * pts) / buyQty;
+        schemeBonus = (freeQty * landingPrice) / buyQty;
       }
-      return baseRateDifference + schemeBonus;
+      break;
     }
-
-    default: {
+    default:
       throw new Error(`Unsupported trade scheme type: '${(scheme as any).schemeType}'.`);
-    }
   }
+
+  return round2(Math.max(0, schemeBonus));
 }
 
-/**
- * Helper breakdown returning structured components of the calculation
- */
 export function getClaimCalculationBreakdown(
-  sku: { pts?: number; ptr?: number; landing_price?: number; selling_price?: number },
-  scheme: TradeScheme,
+  sku: ClaimSkuPricingInput,
+  scheme?: TradeScheme | null,
   referenceDate?: string | Date
 ): {
   pts: number;
   ptr: number;
+  landingPrice: number;
+  sellingPrice: number;
+  backendMarginRate: number | null;
+  formulaMode: ClaimFormulaMode;
   priceDifference: number;
   schemeBonus: number;
   expectedClaimPerUnit: number;
 } {
-  const pts = Number(sku.pts ?? sku.landing_price ?? 0);
-  const ptr = Number(sku.ptr ?? sku.selling_price ?? 0);
-  const priceDifference = Math.max(0, pts - ptr);
-  const expectedClaimPerUnit = calculateExpectedClaimPerUnit(sku, scheme, referenceDate);
-  const schemeBonus = expectedClaimPerUnit - (pts - ptr);
+  const base = computeBaseClaimComponent(sku, Boolean(scheme));
+  const schemeBonus = computeSchemeBonusComponent(scheme, base.landingPrice, referenceDate);
+  const expectedClaimPerUnit = round2(base.baseClaim + schemeBonus);
 
   return {
-    pts,
-    ptr,
-    priceDifference,
+    pts: base.landingPrice,
+    ptr: base.sellingPrice,
+    landingPrice: base.landingPrice,
+    sellingPrice: base.sellingPrice,
+    backendMarginRate: base.backendMarginRate,
+    formulaMode: base.formulaMode,
+    priceDifference: base.baseClaim,
     schemeBonus,
     expectedClaimPerUnit,
   };
+}
+
+export function calculateExpectedClaimPerUnit(
+  sku: ClaimSkuPricingInput,
+  scheme?: TradeScheme | null,
+  referenceDate?: string | Date
+): number {
+  return getClaimCalculationBreakdown(sku, scheme, referenceDate).expectedClaimPerUnit;
+}
+
+/**
+ * Computes deterministic expected claim per unit & line total for an order/invoice line.
+ * Safe against scheme date errors (falls back cleanly to base claim mode without negative subtraction).
+ */
+export function evaluateLineExpectedClaim(
+  sku: SKU | undefined | null,
+  quantity: number,
+  unitPriceOverride?: number,
+  scheme?: TradeScheme | null,
+  referenceDate?: string | Date
+): {
+  formulaMode: ClaimFormulaMode;
+  ratePerUnit: number;
+  totalClaim: number;
+  isBelowCost: boolean;
+  isClaimEligible: boolean;
+} {
+  const qty = Math.max(0, Number(quantity) || 0);
+  if (!sku) {
+    return { formulaMode: 'BELOW_LANDING', ratePerUnit: 0, totalClaim: 0, isBelowCost: false, isClaimEligible: false };
+  }
+
+  const landingPrice = Number(sku.landing_price ?? sku.pts ?? 0);
+  const sellingPrice = Number(
+    unitPriceOverride !== undefined && unitPriceOverride !== null && Number.isFinite(Number(unitPriceOverride))
+      ? unitPriceOverride
+      : (sku.selling_price ?? sku.ptr ?? 0)
+  );
+  const isBelowCost = landingPrice > 0 && sellingPrice < landingPrice;
+  const resolvedScheme =
+    scheme !== undefined
+      ? scheme
+      : sku.claim_scheme_id
+      ? INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === sku.claim_scheme_id) || null
+      : null;
+
+  const hasBackendRate =
+    sku.backend_margin_rate !== undefined &&
+    sku.backend_margin_rate !== null &&
+    Number.isFinite(Number(sku.backend_margin_rate)) &&
+    Number(sku.backend_margin_rate) > 0;
+  const hasFixedBackend =
+    sku.backend_margin_per_unit !== undefined &&
+    sku.backend_margin_per_unit !== null &&
+    Number.isFinite(Number(sku.backend_margin_per_unit)) &&
+    Number(sku.backend_margin_per_unit) > 0;
+
+  const isClaimEligible = Boolean(
+    sku.is_claim_eligible ||
+    isBelowCost ||
+    hasBackendRate ||
+    hasFixedBackend ||
+    Boolean(resolvedScheme)
+  );
+
+  if (!isClaimEligible) {
+    return {
+      formulaMode: resolveClaimFormulaMode({ ...sku, landing_price: landingPrice, selling_price: sellingPrice }, false),
+      ratePerUnit: 0,
+      totalClaim: 0,
+      isBelowCost,
+      isClaimEligible: false,
+    };
+  }
+
+  const input: ClaimSkuPricingInput = {
+    landing_price: landingPrice,
+    selling_price: sellingPrice,
+    backend_margin_rate: sku.backend_margin_rate,
+    backend_margin_per_unit: sku.backend_margin_per_unit,
+    claim_formula_mode: sku.claim_formula_mode,
+  };
+
+  let breakdown;
+  try {
+    breakdown = getClaimCalculationBreakdown(input, resolvedScheme, referenceDate);
+  } catch {
+    breakdown = getClaimCalculationBreakdown(input, null, referenceDate);
+  }
+
+  const ratePerUnit = breakdown.expectedClaimPerUnit > 0
+    ? breakdown.expectedClaimPerUnit
+    : (!hasBackendRate && !hasFixedBackend && !resolvedScheme ? 0 : breakdown.expectedClaimPerUnit);
+
+  return {
+    formulaMode: breakdown.formulaMode,
+    ratePerUnit: round2(ratePerUnit),
+    totalClaim: round2(ratePerUnit * qty),
+    isBelowCost,
+    isClaimEligible: ratePerUnit > 0 || Boolean(sku.is_claim_eligible),
+  };
+}
+
+/**
+ * Evaluates whether a claim has breached the tenant's recoverable aging window.
+ */
+export function isClaimLeakageFlagged(
+  claim: Pick<Claim, 'status' | 'raised_date' | 'submitted_date' | 'is_leakage_flagged'>,
+  claimRecoverableDays: number = 45,
+  nowMs: number = Date.now()
+): boolean {
+  if (claim.status === 'SETTLED' || claim.status === 'REJECTED') return false;
+  const windowDays = Math.max(1, Number(claimRecoverableDays) || 45);
+  const refDate = claim.raised_date || claim.submitted_date;
+  if (!refDate) return Boolean(claim.is_leakage_flagged);
+  const refMs = new Date(refDate).getTime();
+  if (isNaN(refMs)) return Boolean(claim.is_leakage_flagged);
+  const elapsedDays = Math.floor((nowMs - refMs) / 86400000);
+  return elapsedDays > windowDays;
+}
+
+export interface UnclaimedMarginLeakageItem {
+  invoice_id: string;
+  invoice_number: string;
+  invoice_date: string;
+  order_id: string;
+  company_id: string;
+  sku_id: string;
+  sku_name: string;
+  quantity: number;
+  rate_per_unit: number;
+  expected_claim_amount: number;
+  formula_mode: ClaimFormulaMode;
+}
+
+/**
+ * Finds invoiced secondary sale lines that qualify for backend margin / below-landing claims
+ * but have no matching Claim record linked to the invoice + SKU.
+ */
+export function findUnclaimedEligibleInvoiceLines(
+  invoices: Invoice[],
+  orders: Order[],
+  skus: SKU[],
+  claims: Claim[]
+): UnclaimedMarginLeakageItem[] {
+  const orderById = new Map<string, Order>();
+  orders.forEach((o) => orderById.set(o.id, o));
+  const skuById = new Map<string, SKU>();
+  skus.forEach((s) => skuById.set(s.id, s));
+
+  const claimedKeys = new Set<string>();
+  claims.forEach((c) => {
+    const refs = new Set<string>([c.invoice_id, ...(c.source_reference_ids || [])].filter(Boolean));
+    const skuIds = new Set<string>([c.sku_id, ...((c.lines || []).map((l) => l.sku_id))].filter(Boolean));
+    refs.forEach((ref) => {
+      skuIds.forEach((sid) => {
+        claimedKeys.add(`${ref}::${sid}`);
+      });
+    });
+  });
+
+  const unclaimed: UnclaimedMarginLeakageItem[] = [];
+
+  for (const inv of invoices) {
+    const order = inv.order_id ? orderById.get(inv.order_id) : undefined;
+    const rawLines = (inv as any).lines || (inv as any).items || order?.lines || [];
+    if (!Array.isArray(rawLines) || rawLines.length === 0) continue;
+
+    for (const line of rawLines) {
+      const skuId = line.sku_id;
+      if (!skuId) continue;
+      if (
+        claimedKeys.has(`${inv.id}::${skuId}`) ||
+        claimedKeys.has(`${inv.invoice_number}::${skuId}`)
+      ) {
+        continue;
+      }
+
+      const sku = skuById.get(skuId);
+      const qty = Math.max(0, Number(line.verified_quantity ?? line.delivered_qty ?? line.quantity ?? 0));
+      if (qty <= 0) continue;
+
+      const sellRate = Number(line.unit_price ?? sku?.selling_price ?? 0);
+      const evaluation = evaluateLineExpectedClaim(sku, qty, sellRate, undefined, inv.invoice_date);
+      if (evaluation.isClaimEligible && evaluation.totalClaim > 0) {
+        unclaimed.push({
+          invoice_id: inv.id,
+          invoice_number: inv.invoice_number,
+          invoice_date: inv.invoice_date,
+          order_id: inv.order_id,
+          company_id: line.company_id || sku?.company_id || inv.company_id,
+          sku_id: skuId,
+          sku_name: line.sku_name || sku?.name || skuId,
+          quantity: qty,
+          rate_per_unit: evaluation.ratePerUnit,
+          expected_claim_amount: evaluation.totalClaim,
+          formula_mode: evaluation.formulaMode,
+        });
+      }
+    }
+  }
+
+  return unclaimed;
 }
 
 /**
@@ -530,14 +816,20 @@ export async function processSalesInvoice(invoice: SalesInvoice): Promise<ClaimA
         continue;
       }
 
-      // 3. Calculation via pure utility function
+      // 3. Calculation via unified breakdown utility (no negative base subtraction)
       const pts = Number(skuMaster.pts);
-      const ptr = Number(unitPrice ?? skuMaster.ptr); // Use invoice unit price or master PTR
+      const ptr = Number(unitPrice ?? skuMaster.ptr);
 
-      let expectedClaimPerUnit = 0;
+      let breakdown;
       try {
-        expectedClaimPerUnit = calculateExpectedClaimPerUnit(
-          { pts, ptr },
+        breakdown = getClaimCalculationBreakdown(
+          {
+            pts,
+            ptr,
+            backendMarginRate: skuMaster.backendMarginRate,
+            backendMarginPerUnit: skuMaster.backendMarginPerUnit,
+            claimFormulaMode: skuMaster.claimFormulaMode,
+          },
           tradeScheme,
           invoice.invoiceDate
         );
@@ -558,9 +850,10 @@ export async function processSalesInvoice(invoice: SalesInvoice): Promise<ClaimA
         continue;
       }
 
-      const priceDifference = Math.max(0, pts - ptr);
-      const activeDiscount = expectedClaimPerUnit - (pts - ptr);
-      const totalLineClaim = quantity * expectedClaimPerUnit;
+      const priceDifference = breakdown.priceDifference;
+      const activeDiscount = breakdown.schemeBonus;
+      const expectedClaimPerUnit = breakdown.expectedClaimPerUnit;
+      const totalLineClaim = round2(quantity * expectedClaimPerUnit);
 
       // 4. Accrue claim in Claims Ledger (INSERT or UPDATE)
       const companyId = tradeScheme.companyId || invoice.companyId || 'COMPANY-DEFAULT';

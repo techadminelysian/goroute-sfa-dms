@@ -39,6 +39,10 @@ const NOTIFICATION_CATEGORY_MAP: Record<NotificationType, string> = {
   PARTIAL_DELIVERY_LOGGED: 'Partial Delivery',
   INWARD_VARIANCE_LOGGED: 'Inward Variance',
   DELIVERY_QTY_ADJUSTED: 'Delivery Qty Adjusted',
+  CLAIM_RAISED: 'Claim Raised',
+  CLAIM_SETTLED: 'Claim Settled',
+  CLAIM_REJECTED: 'Claim Rejected',
+  CLAIM_EXPORTED: 'Claim Exported',
 };
 
 function resolveTargetModule(notif: WorkflowNotification): string | null {
@@ -77,6 +81,11 @@ function resolveTargetModule(notif: WorkflowNotification): string | null {
     case 'MARGIN_PAYOUT_REJECTED':
     case 'MARGIN_PAYOUT_PAID':
       return 'credit';
+    case 'CLAIM_RAISED':
+    case 'CLAIM_SETTLED':
+    case 'CLAIM_REJECTED':
+    case 'CLAIM_EXPORTED':
+      return 'claims';
     default:
       return null;
   }

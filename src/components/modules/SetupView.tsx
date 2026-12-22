@@ -2,12 +2,16 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
 import { MasterConfigViews } from '../config/MasterConfigViews';
 import { BeatManagement } from './BeatManagement';
-import { SKU, Retailer } from '../../types';
+import { SKU, Retailer, ClaimFormulaMode } from '../../types';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
 import { PageHeader } from '../common/PageHeader';
 import { CompanyLogo } from '../common/CompanyLogo';
 import { INITIAL_TRADE_SCHEMES } from '../../data/tradeSchemes';
-import { calculateExpectedClaimPerUnit, registerSKUMaster } from '../../utils/claimAccrual';
+import {
+  calculateExpectedClaimPerUnit,
+  getClaimCalculationBreakdown,
+  registerSKUMaster,
+} from '../../utils/claimAccrual';
 import { getAgentAssignedBeats, getBeatsForBE } from '../../utils/caRoutingLogic';
 import {
   validateGSTIN,
@@ -127,6 +131,9 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
   const [skuMrp, setSkuMrp] = useState(100);
   const [skuPtr, setSkuPtr] = useState(80);
   const [skuLanding, setSkuLanding] = useState(65);
+  const [skuBackendMarginRate, setSkuBackendMarginRate] = useState<string>('');
+  const [skuBackendMarginPerUnit, setSkuBackendMarginPerUnit] = useState<string>('');
+  const [skuClaimFormulaMode, setSkuClaimFormulaMode] = useState<ClaimFormulaMode | ''>('');
   const [skuGst, setSkuGst] = useState(18);
   const [skuIsClaimEligible, setSkuIsClaimEligible] = useState(false);
   const [skuClaimSchemeId, setSkuClaimSchemeId] = useState('');
@@ -212,24 +219,43 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       return;
     }
 
-    const selectedScheme = skuIsClaimEligible && skuClaimSchemeId
+    const parsedBackendRate =
+      skuBackendMarginRate.trim() !== '' && Number.isFinite(Number(skuBackendMarginRate))
+        ? Number(skuBackendMarginRate)
+        : undefined;
+    const parsedBackendPerUnit =
+      skuBackendMarginPerUnit.trim() !== '' && Number.isFinite(Number(skuBackendMarginPerUnit))
+        ? Number(skuBackendMarginPerUnit)
+        : undefined;
+    const resolvedEligible = Boolean(
+      skuIsClaimEligible ||
+      (parsedBackendRate !== undefined && parsedBackendRate >= 0) ||
+      (parsedBackendPerUnit !== undefined && parsedBackendPerUnit > 0)
+    );
+
+    const selectedScheme = resolvedEligible && skuClaimSchemeId
       ? INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === skuClaimSchemeId)
       : undefined;
 
-    let expectedClaimPerUnit = 0;
-    const baseGap = Number(skuLanding) - Number(skuPtr);
-    if (skuIsClaimEligible && selectedScheme) {
-      try {
-        expectedClaimPerUnit = calculateExpectedClaimPerUnit(
-          { pts: Number(skuLanding), ptr: Number(skuPtr) },
-          selectedScheme
-        );
-      } catch {
-        expectedClaimPerUnit = Math.max(0, baseGap);
-      }
-    } else if (Number(skuPtr) < Number(skuLanding)) {
-      expectedClaimPerUnit = baseGap;
+    const claimInput = {
+      landing_price: Number(skuLanding),
+      selling_price: Number(skuPtr),
+      backend_margin_rate: parsedBackendRate,
+      backend_margin_per_unit: parsedBackendPerUnit,
+      claim_formula_mode: skuClaimFormulaMode || undefined,
+    };
+
+    let breakdown;
+    try {
+      breakdown = getClaimCalculationBreakdown(claimInput, selectedScheme);
+    } catch {
+      breakdown = getClaimCalculationBreakdown(claimInput, null);
     }
+
+    const expectedClaimPerUnit =
+      resolvedEligible || Number(skuPtr) < Number(skuLanding)
+        ? breakdown.expectedClaimPerUnit
+        : 0;
 
     const newSku: SKU = {
       id: `sku_${Date.now()}`,
@@ -244,14 +270,17 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       selling_price: Number(skuPtr) || 80,
       pts: Number(skuLanding) || 65,
       ptr: Number(skuPtr) || 80,
+      ...(parsedBackendRate !== undefined ? { backend_margin_rate: parsedBackendRate } : {}),
+      ...(parsedBackendPerUnit !== undefined ? { backend_margin_per_unit: parsedBackendPerUnit } : {}),
+      ...(skuClaimFormulaMode ? { claim_formula_mode: skuClaimFormulaMode } : {}),
       below_cost_flag: Number(skuPtr) < Number(skuLanding),
       expected_claim_per_unit: expectedClaimPerUnit,
       pack_size: skuPack.trim() || '12 Packs/Case',
       tax_rate: Number.isFinite(Number(skuGst)) ? Number(skuGst) : 18,
-      is_claim_eligible: skuIsClaimEligible,
-      claim_scheme_id: skuIsClaimEligible ? (skuClaimSchemeId || null) : null,
-      effective_from: skuIsClaimEligible ? skuEffectiveFrom : undefined,
-      effective_to: skuIsClaimEligible ? skuEffectiveTo : undefined,
+      is_claim_eligible: resolvedEligible,
+      claim_scheme_id: resolvedEligible ? (skuClaimSchemeId || null) : null,
+      effective_from: resolvedEligible ? skuEffectiveFrom : undefined,
+      effective_to: resolvedEligible ? skuEffectiveTo : undefined,
     };
 
     addSKU(newSku);
@@ -260,12 +289,15 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
     const addedName = skuName;
     setSkuName('');
     setSkuCode('');
+    setSkuBackendMarginRate('');
+    setSkuBackendMarginPerUnit('');
+    setSkuClaimFormulaMode('');
     setSkuIsClaimEligible(false);
     setSkuClaimSchemeId('');
     setSkuFeedback(
       `SKU "${addedName}" added under ${companyObj.name} (${
-        skuIsClaimEligible
-          ? `Claim Active: ${selectedScheme?.schemeName || 'Custom Scheme'}, ₹${expectedClaimPerUnit.toFixed(2)}/unit`
+        resolvedEligible
+          ? `Claim Active: ${selectedScheme?.schemeName || breakdown.formulaMode}, ₹${expectedClaimPerUnit.toFixed(2)}/unit`
           : 'Normal SKU'
       }).`
     );
@@ -497,23 +529,37 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       return;
     }
 
-    const selectedScheme = editingSku.is_claim_eligible && editingSku.claim_scheme_id
+    const hasBackendRate =
+      editingSku.backend_margin_rate !== undefined &&
+      editingSku.backend_margin_rate !== null &&
+      Number.isFinite(Number(editingSku.backend_margin_rate));
+    const hasFixedBackend =
+      editingSku.backend_margin_per_unit !== undefined &&
+      editingSku.backend_margin_per_unit !== null &&
+      Number(editingSku.backend_margin_per_unit) > 0;
+    const resolvedEligible = Boolean(
+      editingSku.is_claim_eligible || hasBackendRate || hasFixedBackend
+    );
+
+    const selectedScheme = resolvedEligible && editingSku.claim_scheme_id
       ? INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === editingSku.claim_scheme_id)
       : undefined;
 
+    const claimInput = {
+      landing_price: Number(editingSku.landing_price),
+      selling_price: Number(editingSku.selling_price),
+      backend_margin_rate: hasBackendRate ? Number(editingSku.backend_margin_rate) : undefined,
+      backend_margin_per_unit: hasFixedBackend ? Number(editingSku.backend_margin_per_unit) : undefined,
+      claim_formula_mode: editingSku.claim_formula_mode || undefined,
+    };
+
     let expectedClaimPerUnit = 0;
-    const baseGap = Number(editingSku.landing_price) - Number(editingSku.selling_price);
-    if (editingSku.is_claim_eligible && selectedScheme) {
+    if (resolvedEligible || editingSku.selling_price < editingSku.landing_price) {
       try {
-        expectedClaimPerUnit = calculateExpectedClaimPerUnit(
-          { pts: Number(editingSku.landing_price), ptr: Number(editingSku.selling_price) },
-          selectedScheme
-        );
+        expectedClaimPerUnit = calculateExpectedClaimPerUnit(claimInput, selectedScheme);
       } catch {
-        expectedClaimPerUnit = Math.max(0, baseGap);
+        expectedClaimPerUnit = calculateExpectedClaimPerUnit(claimInput, null);
       }
-    } else if (editingSku.selling_price < editingSku.landing_price) {
-      expectedClaimPerUnit = baseGap;
     }
 
     const belowCost = editingSku.selling_price < editingSku.landing_price;
@@ -521,6 +567,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       ...editingSku,
       pts: Number(editingSku.landing_price),
       ptr: Number(editingSku.selling_price),
+      is_claim_eligible: resolvedEligible,
       below_cost_flag: belowCost,
       expected_claim_per_unit: expectedClaimPerUnit,
     };
@@ -848,7 +895,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-6 gap-2 pt-1">
               <div>
                 <label className="block text-[10px] text-fg-muted mb-1">Landing Cost ₹ (PTS)</label>
                 <input
@@ -856,6 +903,25 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                   step="0.01"
                   value={skuLanding}
                   onChange={(e) => setSkuLanding(Number(e.target.value))}
+                  className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] text-fg-muted mb-1">Backend Margin Rate ₹</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="Optional (e.g. 70)"
+                  value={skuBackendMarginRate}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSkuBackendMarginRate(val);
+                    if (val.trim() !== '' && !skuIsClaimEligible) {
+                      setSkuIsClaimEligible(true);
+                    }
+                  }}
                   className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                 />
               </div>
@@ -952,85 +1018,130 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
               {/* Contextual Scheme Selector & Calculation Preview */}
               {skuIsClaimEligible && (
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-2 border-t border-border items-end">
-                  <div className="sm:col-span-6">
-                    <label className="block text-[10px] font-bold text-warning-fg mb-1 flex items-center gap-1">
-                      <Percent size={11} /> Select Active Trade Scheme *
-                    </label>
-                    <select
-                      value={skuClaimSchemeId}
-                      onChange={(e) => setSkuClaimSchemeId(e.target.value)}
-                      className={`${THEME_CLASSES.select} w-full font-medium`}
-                    >
-                      <option value="">-- Choose Company Scheme --</option>
-                      {INITIAL_TRADE_SCHEMES.filter(
-                        (s) => s.companyId === selectedCompanyId || s.companyId === 'ALL'
-                      ).map((sch) => (
-                        <option key={sch.schemeId} value={sch.schemeId}>
-                          [{sch.schemeType}] {sch.schemeName} ({sch.schemeId})
-                        </option>
-                      ))}
-                      {INITIAL_TRADE_SCHEMES.filter((s) => s.companyId !== selectedCompanyId).length > 0 && (
-                        <optgroup label="Other Available Schemes">
-                          {INITIAL_TRADE_SCHEMES.filter((s) => s.companyId !== selectedCompanyId).map((sch) => (
-                            <option key={sch.schemeId} value={sch.schemeId}>
-                              [{sch.schemeType}] {sch.schemeName}
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                    </select>
-                  </div>
+                <div className="space-y-2.5 pt-2 border-t border-border">
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                    <div className="sm:col-span-4">
+                      <label className="block text-[10px] font-bold text-fg-muted mb-1">Claim Formula Mode</label>
+                      <select
+                        value={skuClaimFormulaMode}
+                        onChange={(e) => setSkuClaimFormulaMode(e.target.value as ClaimFormulaMode | '')}
+                        className={`${THEME_CLASSES.select} w-full`}
+                      >
+                        <option value="">Auto (from Backend Rate / Landing)</option>
+                        <option value="SELLING_MINUS_BACKEND_RATE">Selling Price − Backend Rate</option>
+                        <option value="BELOW_LANDING">Landing Price − Selling Price</option>
+                        <option value="FIXED_BACKEND_MARGIN">Fixed Backend Margin / Unit</option>
+                        <option value="SCHEME_ONLY">Trade Scheme Bonus Only</option>
+                      </select>
+                    </div>
 
-                  <div className="sm:col-span-3">
-                    <label className="block text-[10px] font-bold text-fg-muted mb-1">Effective Period</label>
-                    <div className="flex items-center gap-1">
-                      <input
-                        type="date"
-                        value={skuEffectiveFrom}
-                        onChange={(e) => setSkuEffectiveFrom(e.target.value)}
-                        className={`${THEME_CLASSES.input} w-1/2 text-[11px]`}
-                      />
-                      <span className="text-fg-subtle text-[10px]">to</span>
-                      <input
-                        type="date"
-                        value={skuEffectiveTo}
-                        onChange={(e) => setSkuEffectiveTo(e.target.value)}
-                        className={`${THEME_CLASSES.input} w-1/2 text-[11px]`}
-                      />
+                    {skuClaimFormulaMode === 'FIXED_BACKEND_MARGIN' && (
+                      <div className="sm:col-span-3">
+                        <label className="block text-[10px] font-bold text-fg-muted mb-1">Fixed Margin / Unit ₹</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          placeholder="e.g. 10"
+                          value={skuBackendMarginPerUnit}
+                          onChange={(e) => setSkuBackendMarginPerUnit(e.target.value)}
+                          className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
+                        />
+                      </div>
+                    )}
+
+                    <div className={skuClaimFormulaMode === 'FIXED_BACKEND_MARGIN' ? 'sm:col-span-5' : 'sm:col-span-5'}>
+                      <label className="block text-[10px] font-bold text-warning-fg mb-1 flex items-center gap-1">
+                        <Percent size={11} /> Active Trade Scheme (Optional)
+                      </label>
+                      <select
+                        value={skuClaimSchemeId}
+                        onChange={(e) => setSkuClaimSchemeId(e.target.value)}
+                        className={`${THEME_CLASSES.select} w-full font-medium`}
+                      >
+                        <option value="">-- None (Backend / Landing Formula Only) --</option>
+                        {INITIAL_TRADE_SCHEMES.filter(
+                          (s) => s.companyId === selectedCompanyId || s.companyId === 'ALL'
+                        ).map((sch) => (
+                          <option key={sch.schemeId} value={sch.schemeId}>
+                            [{sch.schemeType}] {sch.schemeName} ({sch.schemeId})
+                          </option>
+                        ))}
+                        {INITIAL_TRADE_SCHEMES.filter((s) => s.companyId !== selectedCompanyId).length > 0 && (
+                          <optgroup label="Other Available Schemes">
+                            {INITIAL_TRADE_SCHEMES.filter((s) => s.companyId !== selectedCompanyId).map((sch) => (
+                              <option key={sch.schemeId} value={sch.schemeId}>
+                                [{sch.schemeType}] {sch.schemeName}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-3">
+                      <label className="block text-[10px] font-bold text-fg-muted mb-1">Effective Period</label>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="date"
+                          value={skuEffectiveFrom}
+                          onChange={(e) => setSkuEffectiveFrom(e.target.value)}
+                          className={`${THEME_CLASSES.input} w-1/2 text-[11px]`}
+                        />
+                        <span className="text-fg-subtle text-[10px]">to</span>
+                        <input
+                          type="date"
+                          value={skuEffectiveTo}
+                          onChange={(e) => setSkuEffectiveTo(e.target.value)}
+                          className={`${THEME_CLASSES.input} w-1/2 text-[11px]`}
+                        />
+                      </div>
                     </div>
                   </div>
 
                   {/* Real-time Calculation Badge */}
-                  <div className="sm:col-span-3 bg-warning-subtle border border-warning-border rounded-lg p-2 flex flex-col justify-center">
-                    <span className="text-[9px] uppercase tracking-wider text-warning-fg font-bold">
-                      Calculated Claim / Unit
-                    </span>
+                  <div className="bg-warning-subtle border border-warning-border rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
                     {(() => {
-                      const scheme = INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === skuClaimSchemeId);
-                      const baseGap = Number(skuLanding) - Number(skuPtr);
-                      let claimPerUnit = 0;
-                      if (scheme) {
-                        try {
-                          claimPerUnit = calculateExpectedClaimPerUnit(
-                            { pts: Number(skuLanding), ptr: Number(skuPtr) },
-                            scheme
-                          );
-                        } catch {
-                          claimPerUnit = Math.max(0, baseGap);
-                        }
-                      } else {
-                        claimPerUnit = Math.max(0, baseGap);
+                      const scheme = skuClaimSchemeId
+                        ? INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === skuClaimSchemeId)
+                        : null;
+                      const parsedBackendRate =
+                        skuBackendMarginRate.trim() !== '' && Number.isFinite(Number(skuBackendMarginRate))
+                          ? Number(skuBackendMarginRate)
+                          : undefined;
+                      const parsedBackendPerUnit =
+                        skuBackendMarginPerUnit.trim() !== '' && Number.isFinite(Number(skuBackendMarginPerUnit))
+                          ? Number(skuBackendMarginPerUnit)
+                          : undefined;
+                      const claimInput = {
+                        landing_price: Number(skuLanding) || 0,
+                        selling_price: Number(skuPtr) || 0,
+                        backend_margin_rate: parsedBackendRate,
+                        backend_margin_per_unit: parsedBackendPerUnit,
+                        claim_formula_mode: skuClaimFormulaMode || undefined,
+                      };
+                      let bd;
+                      try {
+                        bd = getClaimCalculationBreakdown(claimInput, scheme);
+                      } catch {
+                        bd = getClaimCalculationBreakdown(claimInput, null);
                       }
                       return (
-                        <div className="flex items-baseline gap-1.5 mt-0.5">
-                          <span className="text-base font-bold text-warning-fg font-mono tabular-nums">
-                            ₹{claimPerUnit.toFixed(2)}
-                          </span>
-                          <span className="text-[10px] text-fg-muted tabular-nums">
-                            (Base Gap: ₹{baseGap.toFixed(2)})
-                          </span>
-                        </div>
+                        <>
+                          <div className="text-[11px] text-fg-muted font-mono tabular-nums">
+                            Landing ₹{bd.landingPrice.toFixed(2)} | Sell ₹{bd.sellingPrice.toFixed(2)}
+                            {bd.backendMarginRate !== null ? ` | Backend Rate ₹${bd.backendMarginRate.toFixed(2)}` : ''}
+                            {bd.schemeBonus > 0 ? ` | Scheme +₹${bd.schemeBonus.toFixed(2)}` : ''}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-[10px] uppercase tracking-wider text-warning-fg font-bold">
+                              {bd.formulaMode.replace(/_/g, ' ')}
+                            </span>
+                            <span className="text-sm font-bold text-warning-fg font-mono tabular-nums">
+                              → ₹{bd.expectedClaimPerUnit.toFixed(2)}/unit Claim
+                            </span>
+                          </div>
+                        </>
                       );
                     })()}
                   </div>
@@ -1147,8 +1258,12 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                                   <ShieldCheck size={11} />
                                   Claim: ₹{s.expected_claim_per_unit.toFixed(2)}/u
                                 </span>
-                                <span className="text-[9px] text-fg-subtle mt-0.5 max-w-[140px] truncate">
-                                  {linkedScheme ? linkedScheme.schemeName : 'Active Trade Scheme'}
+                                <span className="text-[9px] text-fg-subtle mt-0.5 max-w-[160px] truncate">
+                                  {s.backend_margin_rate !== undefined && s.backend_margin_rate !== null
+                                    ? `Backend Rate: ₹${Number(s.backend_margin_rate).toFixed(2)}`
+                                    : linkedScheme
+                                    ? linkedScheme.schemeName
+                                    : 'Active Trade Scheme'}
                                 </span>
                               </div>
                             ) : (
@@ -1401,7 +1516,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div>
                   <label className="block font-bold text-fg-muted mb-1">MRP ₹</label>
                   <input
@@ -1431,6 +1546,25 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                     step="0.01"
                     value={editingSku.landing_price}
                     onChange={(e) => setEditingSku({ ...editingSku, landing_price: Number(e.target.value) })}
+                    className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-fg-muted mb-1">Backend Rate ₹</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="Optional"
+                    value={editingSku.backend_margin_rate ?? ''}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setEditingSku({
+                        ...editingSku,
+                        backend_margin_rate: raw.trim() === '' ? undefined : Number(raw),
+                        ...(raw.trim() !== '' ? { is_claim_eligible: true } : {}),
+                      });
+                    }}
                     className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
                   />
                 </div>
@@ -1570,41 +1704,83 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
                       </div>
                     </div>
 
-                    {/* Calculation breakdown card */}
-                    <div className="bg-warning-subtle border border-warning-border rounded-lg p-2.5 flex items-center justify-between">
+                    <div className="grid grid-cols-2 gap-2">
                       <div>
-                        <span className="text-[10px] uppercase font-bold text-warning-fg block">
-                          Expected Claim Rate
-                        </span>
-                        <span className="text-[10px] text-fg-muted tabular-nums">
-                          Base Gap: ₹{(editingSku.landing_price - editingSku.selling_price).toFixed(2)}
-                        </span>
-                      </div>
-                      <div className="text-right">
-                        {(() => {
-                          const scheme = INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === editingSku.claim_scheme_id);
-                          const baseGap = editingSku.landing_price - editingSku.selling_price;
-                          let claim = 0;
-                          if (scheme) {
-                            try {
-                              claim = calculateExpectedClaimPerUnit(
-                                { pts: editingSku.landing_price, ptr: editingSku.selling_price },
-                                scheme
-                              );
-                            } catch {
-                              claim = Math.max(0, baseGap);
-                            }
-                          } else {
-                            claim = Math.max(0, baseGap);
+                        <label className="block text-[10px] font-bold text-fg-muted mb-1">Claim Formula Mode</label>
+                        <select
+                          value={editingSku.claim_formula_mode || ''}
+                          onChange={(e) =>
+                            setEditingSku({
+                              ...editingSku,
+                              claim_formula_mode: (e.target.value || undefined) as ClaimFormulaMode | undefined,
+                            })
                           }
-                          return (
-                            <span className="text-base font-bold text-warning-fg font-mono tabular-nums">
-                              ₹{claim.toFixed(2)} / unit
-                            </span>
-                          );
-                        })()}
+                          className={`${THEME_CLASSES.select} w-full`}
+                        >
+                          <option value="">Auto (Backend / Landing)</option>
+                          <option value="SELLING_MINUS_BACKEND_RATE">Selling − Backend Rate</option>
+                          <option value="BELOW_LANDING">Landing − Selling</option>
+                          <option value="FIXED_BACKEND_MARGIN">Fixed Margin / Unit</option>
+                          <option value="SCHEME_ONLY">Scheme Bonus Only</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-fg-muted mb-1">Fixed Margin / Unit ₹</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          placeholder="Optional"
+                          value={editingSku.backend_margin_per_unit ?? ''}
+                          onChange={(e) =>
+                            setEditingSku({
+                              ...editingSku,
+                              backend_margin_per_unit: e.target.value.trim() === '' ? undefined : Number(e.target.value),
+                            })
+                          }
+                          className={`${THEME_CLASSES.input} w-full font-mono tabular-nums`}
+                        />
                       </div>
                     </div>
+
+                    {/* Calculation breakdown card */}
+                    {(() => {
+                      const scheme = editingSku.claim_scheme_id
+                        ? INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === editingSku.claim_scheme_id)
+                        : null;
+                      const claimInput = {
+                        landing_price: Number(editingSku.landing_price) || 0,
+                        selling_price: Number(editingSku.selling_price) || 0,
+                        backend_margin_rate: editingSku.backend_margin_rate,
+                        backend_margin_per_unit: editingSku.backend_margin_per_unit,
+                        claim_formula_mode: editingSku.claim_formula_mode,
+                      };
+                      let bd;
+                      try {
+                        bd = getClaimCalculationBreakdown(claimInput, scheme);
+                      } catch {
+                        bd = getClaimCalculationBreakdown(claimInput, null);
+                      }
+                      return (
+                        <div className="bg-warning-subtle border border-warning-border rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="text-[10px] uppercase font-bold text-warning-fg block">
+                              Expected Claim Rate ({bd.formulaMode.replace(/_/g, ' ')})
+                            </span>
+                            <span className="text-[10px] text-fg-muted font-mono tabular-nums">
+                              Landing ₹{bd.landingPrice.toFixed(2)} | Sell ₹{bd.sellingPrice.toFixed(2)}
+                              {bd.backendMarginRate !== null ? ` | Backend ₹${bd.backendMarginRate.toFixed(2)}` : ''}
+                              {bd.schemeBonus > 0 ? ` | Scheme +₹${bd.schemeBonus.toFixed(2)}` : ''}
+                            </span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-base font-bold text-warning-fg font-mono tabular-nums">
+                              → ₹{bd.expectedClaimPerUnit.toFixed(2)} / unit
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>

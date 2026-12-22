@@ -33,9 +33,10 @@ import {
 import { formatBestISTDateTime, sortNewestFirst } from '../../utils/dateFormat';
 import { KPICard } from '../common/KPICard';
 import { CompanyLogo } from '../common/CompanyLogo';
-import { AdminOwnerAnalytics, isPartyOverLimit, isSellableSku } from './AdminOwnerAnalytics';
+import { AdminOwnerAnalytics, DASHBOARD_PERIOD_LABELS, DashboardPeriod, isPartyOverLimit, isSellableSku } from './AdminOwnerAnalytics';
 import { StockDeliveryVarianceAudit } from '../common/StockDeliveryVarianceAudit';
 import { formatINR } from '../../utils/currency';
+import { addDaysToYYYYMMDD, getISTDateString } from '../../utils/dispatchBatching';
 import { computeTodayPulseSummary } from '../../utils/dailyBusinessReports';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { resolveDisplayUserCode } from '../../utils/userCode';
@@ -128,8 +129,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [isBEPunchOpen, setIsBEPunchOpen] = useState(false);
   const [selectedBEClientId, setSelectedBEClientId] = useState<string | undefined>(undefined);
   const [homeBanner, setHomeBanner] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
-  const [triageTab, setTriageTab] = useState<'GRN' | 'EXCESS' | 'PARTIAL' | 'TRANSFER' | 'TYPO'>('GRN');
+  const [triageTab, setTriageTab] = useState<'ALL' | 'GRN' | 'PARTIAL' | 'EXCESS' | 'TRANSFER' | 'TYPO'>('ALL');
   const [previewProofUrl, setPreviewProofUrl] = useState<string | null>(null);
+  const [dashboardPeriod, setDashboardPeriod] = useState<DashboardPeriod>('ALL');
 
   // Strict access gate: Tenant Setup is restricted to authorized platform administrators
   const isOnboardingAdmin = isOnboardingAuthorized(currentUser);
@@ -339,8 +341,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
         stockLedger: safeStockLedger,
         dispatchPoints: safeDispatchPoints,
         companies,
+        skus: safeSkus,
       }),
-    [inwardReceipts, safeStockLedger, safeDispatchPoints, companies]
+    [inwardReceipts, safeStockLedger, safeDispatchPoints, companies, safeSkus]
   );
 
   const excessDispatchAlerts = useMemo(
@@ -422,115 +425,268 @@ export const HomeView: React.FC<HomeViewProps> = ({
     });
   }, [companies, safeOrders, safeSkus]);
 
+  // Period-filtered datasets using IST calendar boundaries (for Admin/Sub-Admin Executive Cockpit)
+  const periodBounds = useMemo(() => {
+    const todayIST = getISTDateString(new Date());
+    const sevenDaysAgoIST = addDaysToYYYYMMDD(todayIST, -6);
+    const monthStartIST = `${todayIST.slice(0, 7)}-01`;
+    return { todayIST, sevenDaysAgoIST, monthStartIST };
+  }, []);
+
+  const matchesDashboardPeriod = (dateRaw?: string | null): boolean => {
+    if (dashboardPeriod === 'ALL') return true;
+    if (!dateRaw) return false;
+    const dayKey = getISTDateString(dateRaw);
+    if (!dayKey) return false;
+    if (dashboardPeriod === 'TODAY') return dayKey === periodBounds.todayIST;
+    if (dashboardPeriod === '7D') {
+      return dayKey >= periodBounds.sevenDaysAgoIST && dayKey <= periodBounds.todayIST;
+    }
+    return dayKey >= periodBounds.monthStartIST && dayKey <= periodBounds.todayIST;
+  };
+
+  const periodOrders = useMemo(
+    () =>
+      dashboardPeriod === 'ALL'
+        ? activeNonCancelledOrders
+        : activeNonCancelledOrders.filter((ord) =>
+            matchesDashboardPeriod(
+              ord.order_date ||
+                ord.created_at ||
+                ord.confirmed_at ||
+                ord.verified_at ||
+                ord.dispatched_at ||
+                ord.delivered_at
+            )
+          ),
+    [activeNonCancelledOrders, dashboardPeriod, periodBounds]
+  );
+
+  const periodVerifiedB2BPayments = useMemo(
+    () =>
+      dashboardPeriod === 'ALL'
+        ? verifiedB2BPayments
+        : verifiedB2BPayments.filter((p) =>
+            matchesDashboardPeriod(p.verified_at || p.payment_date || p.created_at)
+          ),
+    [verifiedB2BPayments, dashboardPeriod, periodBounds]
+  );
+
+  const periodSalesValue = periodOrders.reduce((sum, o) => sum + (o.total_amount || 0), 0);
+  const periodCollectedValue =
+    Math.round(
+      periodVerifiedB2BPayments.reduce(
+        (sum, p) => sum + Math.max(0, Number(p.verified_amount ?? p.amount) || 0),
+        0
+      ) * 100
+    ) / 100;
+  const periodCollectionEfficiencyPct =
+    periodSalesValue > 0 ? (periodCollectedValue / periodSalesValue) * 100 : 0;
+  const periodInvoicesCount = useMemo(
+    () =>
+      dashboardPeriod === 'ALL'
+        ? safeInvoices.length
+        : safeInvoices.filter((i) =>
+            matchesDashboardPeriod(i.invoice_date || i.verified_at)
+          ).length,
+    [safeInvoices, dashboardPeriod, periodBounds]
+  );
+
+  const periodCfsMarginPayableTotal = useMemo(() => {
+    if (dashboardPeriod === 'ALL') return cfsMarginPayableTotal;
+    const eligible = (cfsMarginLedger || [])
+      .filter(
+        (e) =>
+          e.entry_type === 'ORDER_MARGIN_ACCRUED' &&
+          e.status === 'ELIGIBLE_FOR_PAYOUT' &&
+          matchesDashboardPeriod(e.created_at)
+      )
+      .reduce((s, e) => s + (Number(e.credit_amount) || 0), 0);
+    const approvedReady = (marginPayoutRequests || [])
+      .filter(
+        (r) =>
+          r.status === 'APPROVED_FOR_PAYOUT' &&
+          matchesDashboardPeriod(r.reviewed_at || r.requested_at)
+      )
+      .reduce((s, r) => s + (Number(r.total_margin_amount) || 0), 0);
+    return Math.round((eligible + approvedReady) * 100) / 100;
+  }, [cfsMarginLedger, marginPayoutRequests, cfsMarginPayableTotal, dashboardPeriod, periodBounds]);
+
+  const periodOpenClaims = useMemo(
+    () =>
+      dashboardPeriod === 'ALL'
+        ? openClaims
+        : openClaims.filter((c) => matchesDashboardPeriod(c.raised_date)),
+    [openClaims, dashboardPeriod, periodBounds]
+  );
+  const periodOpenClaimsVal =
+    Math.round(periodOpenClaims.reduce((s, c) => s + (c.claim_amount || 0), 0) * 100) / 100;
+  const periodOpenLeakageFlaggedCount = periodOpenClaims.filter((c) => c.is_leakage_flagged).length;
+
+  const periodCompanyWiseSales = useMemo(() => {
+    return (companies || []).map((comp) => {
+      let salesValue = 0;
+      let orderCount = 0;
+      periodOrders.forEach((ord) => {
+        const lines = (ord.lines || []).filter(
+          (l) => getEffectiveLineCompanyId(l, ord, safeSkus) === comp.id
+        );
+        if (lines.length > 0) {
+          orderCount += 1;
+          lines.forEach((l) => {
+            const qty = l.verified_quantity ?? l.quantity ?? 0;
+            salesValue += Number(l.total) || qty * (Number(l.unit_price) || 0);
+          });
+        } else if (ord.company_id === comp.id && (!ord.lines || ord.lines.length === 0)) {
+          orderCount += 1;
+          salesValue += Number(ord.total_amount) || 0;
+        }
+      });
+      return {
+        company: comp,
+        salesValue: Math.round(salesValue * 100) / 100,
+        orderCount,
+      };
+    });
+  }, [companies, periodOrders, safeSkus]);
+
   // ---------------------------------------------------------------------------
   // 1. ADMIN / SUB-ADMIN HOME (Cross-Module Overview)
   // ---------------------------------------------------------------------------
   if (activeRole === 'ADMIN' || activeRole === 'SUB_ADMIN') {
+    const unassignedOrders = safeOrders.filter(
+      (o) => o.status !== 'CANCELLED' && isOrderUnassignedToAnyBE(o, users, distributors)
+    );
+    const activeBEs = users.filter((u) => u.role === 'BILLING' && u.is_active !== false);
+    const quickNavChips = [
+      { label: 'Orders', icon: ShoppingCart, module: 'orders', color: 'text-info-fg', count: activeNonCancelledOrders.length, roles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'COMMISSION_AGENT'] },
+      { label: 'Inventory', icon: Boxes, module: 'inventory', color: 'text-success-fg', count: sellableSkus.length, roles: ['ADMIN', 'SUB_ADMIN', 'DISPATCHER'] },
+      { label: 'Billing', icon: Receipt, module: 'billing', color: 'text-brand-fg', count: safeInvoices.length, roles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ACCOUNTANT'] },
+      { label: 'Credit', icon: AlertTriangle, module: 'credit', color: 'text-warning-fg', count: overLimitParties.length, roles: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'] },
+      { label: 'Claims', icon: FileCheck2, module: 'claims', color: 'text-destructive-fg', count: openClaims.length, roles: ['ADMIN', 'SUB_ADMIN'] },
+    ].filter((item) => item.roles.includes(activeRole));
+
+    const hasAnyExpandedQueue =
+      pendingCreditNoteRequests.length > 0 ||
+      pendingMarginPayoutRequests.length > 0 ||
+      unassignedOrders.length > 0;
+
     return (
-      <div className="space-y-6">
+      <div className="space-y-4">
         <PageHeader
           icon={Home}
           title="Operational Overview"
           subtitle="Live sales, stock valuation, collections, credit health, and dispatch readiness across your business."
+          actions={
+            <div
+              className="inline-flex items-center rounded-lg border border-border bg-muted p-0.5"
+              role="group"
+              aria-label="Global Dashboard Time-Frame Filter"
+            >
+              {(['TODAY', '7D', 'MTD', 'ALL'] as const).map((periodKey) => (
+                <button
+                  key={periodKey}
+                  type="button"
+                  onClick={() => setDashboardPeriod(periodKey)}
+                  className={`px-3 py-1 rounded-md text-xs font-semibold transition-all cursor-pointer ${
+                    dashboardPeriod === periodKey
+                      ? 'bg-brand-solid text-white shadow-sm'
+                      : 'text-fg-muted hover:text-fg-emphasized'
+                  }`}
+                >
+                  {DASHBOARD_PERIOD_LABELS[periodKey]}
+                </button>
+              ))}
+            </div>
+          }
         />
 
-        {/* Business Owner Live KPI Strip */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-          <KPICard
-            title="Net Billed Sales"
-            value={`₹${Math.round(totalSalesValue || 0).toLocaleString('en-IN')}`}
-            delta={{
-              value: `${activeNonCancelledOrders.length} active orders`,
-              isPositive: true,
-              label: 'excl. cancelled',
-            }}
-            icon={ShoppingCart}
-            subtext="All channels"
-            accentColor="#3b82f6"
-          />
-          <KPICard
-            title="Closing Stock Value"
-            value={`₹${Math.round(closingStockValue || 0).toLocaleString('en-IN')}`}
-            delta={{
-              value: `${totalPhysicalUnits.toLocaleString('en-IN')} units`,
-              isPositive: true,
-              label: `· ${sellableSkus.length} SKUs`,
-            }}
-            icon={Boxes}
-            subtext="At landing price"
-            accentColor="#10b981"
-          />
-          <KPICard
-            title="Cash & Bank Collected"
-            value={`₹${Math.round(totalCollectedValue || 0).toLocaleString('en-IN')}`}
-            delta={{
-              value: `${collectionEfficiencyPct.toFixed(1)}% collected`,
-              isPositive: collectionEfficiencyPct >= 50,
-              label: `${verifiedB2BPayments.length} receipts`,
-            }}
-            icon={Receipt}
-            subtext={`${safeInvoices.length} invoices`}
-            accentColor="#a855f7"
-          />
-          <KPICard
-            title="Money to Collect"
-            value={`₹${Math.round(totalOutstandingValue || 0).toLocaleString('en-IN')}`}
-            delta={{
-              value: `${overLimitParties.length} over-limit`,
-              isPositive: overLimitParties.length === 0,
-              label: 'parties',
-            }}
-            icon={AlertTriangle}
-            subtext="Over-Limit Parties"
-            accentColor="#f59e0b"
-          />
-          <KPICard
-            title="CFS Margin & Claims"
-            value={`₹${Math.round(cfsMarginPayableTotal || 0).toLocaleString('en-IN')}`}
-            delta={{
-              value: `₹${Math.round(openClaimsVal).toLocaleString('en-IN')}`,
-              isPositive: openLeakageFlaggedCount === 0,
-              label: `open claims (${openClaims.length})`,
-            }}
-            icon={Wallet}
-            subtext={`${openLeakageFlaggedCount} leakage flagged`}
-            accentColor="#ef4444"
-          />
-        </div>
-
-        {/* Quick Nav Shortcut Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-3">
+        {/* Clickable Top 5 KPI Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-stretch">
           {[
-            { label: 'Orders', icon: ShoppingCart, module: 'orders', color: 'text-info-fg', count: activeNonCancelledOrders.length, roles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'COMMISSION_AGENT'] },
-            { label: 'Inventory', icon: Boxes, module: 'inventory', color: 'text-success-fg', count: sellableSkus.length, roles: ['ADMIN', 'SUB_ADMIN', 'DISPATCHER'] },
-            { label: 'Billing', icon: Receipt, module: 'billing', color: 'text-brand-fg', count: safeInvoices.length, roles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ACCOUNTANT'] },
-            { label: 'Credit', icon: AlertTriangle, module: 'credit', color: 'text-warning-fg', count: overLimitParties.length, roles: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'] },
-            { label: 'Claims', icon: FileCheck2, module: 'claims', color: 'text-destructive-fg', count: openClaims.length, roles: ['ADMIN', 'SUB_ADMIN'] },
-          ]
-            .filter((item) => item.roles.includes(activeRole))
-            .map((item) => (
-              <button
-                key={item.module}
-                onClick={() => onNavigate(item.module)}
-                className="p-3 bg-surface hover:bg-muted border border-border rounded-xl flex items-center justify-between text-left transition-colors group cursor-pointer"
-              >
-                <div className="flex items-center gap-2.5">
-                  <item.icon size={18} className={item.color} />
-                  <div>
-                    <div className="text-xs font-bold text-fg-emphasized group-hover:text-brand-fg">
-                      {item.label}
-                    </div>
-                    <div className="text-[11px] text-fg-muted tabular-nums">{item.count} items</div>
-                  </div>
-                </div>
-                <ChevronRight size={14} className="text-fg-subtle group-hover:text-fg" />
-              </button>
-            ))}
+            {
+              key: 'sales',
+              title: 'Net Billed Sales',
+              value: `₹${Math.round(periodSalesValue || 0).toLocaleString('en-IN')}`,
+              footer: `${periodOrders.length} active ${periodOrders.length === 1 ? 'order' : 'orders'}`,
+              icon: ShoppingCart,
+              iconClass: 'text-[#2563eb] bg-blue-50 border-blue-200/80 dark:bg-blue-950/40 dark:border-blue-800/60',
+              target: 'orders',
+              tooltip: 'Open Orders',
+            },
+            {
+              key: 'stock',
+              title: 'Closing Stock Value',
+              value: `₹${Math.round(closingStockValue || 0).toLocaleString('en-IN')}`,
+              footer: `${totalPhysicalUnits.toLocaleString('en-IN')} units`,
+              icon: Boxes,
+              iconClass: 'text-emerald-600 bg-emerald-50 border-emerald-200/80 dark:bg-emerald-950/40 dark:border-emerald-800/60',
+              target: 'inventory',
+              tooltip: 'Open Inventory',
+            },
+            {
+              key: 'collected',
+              title: 'Cash & Bank Collected',
+              value: `₹${Math.round(periodCollectedValue || 0).toLocaleString('en-IN')}`,
+              footer: `${periodCollectionEfficiencyPct.toFixed(1)}% collected • ${periodVerifiedB2BPayments.length} ${periodVerifiedB2BPayments.length === 1 ? 'receipt' : 'receipts'}`,
+              icon: Receipt,
+              iconClass: 'text-blue-600 bg-blue-50 border-blue-200/80 dark:bg-blue-950/40 dark:border-blue-800/60',
+              target: 'billing',
+              tooltip: 'Open Billing',
+            },
+            {
+              key: 'receivable',
+              title: 'Money to Collect',
+              value: `₹${Math.round(totalOutstandingValue || 0).toLocaleString('en-IN')}`,
+              footer: `${overLimitParties.length} over-limit ${overLimitParties.length === 1 ? 'party' : 'parties'}`,
+              icon: AlertTriangle,
+              iconClass: 'text-amber-600 bg-amber-50 border-amber-200/80 dark:bg-amber-950/40 dark:border-amber-800/60',
+              target: 'credit',
+              tooltip: 'Open Credit Management',
+            },
+            {
+              key: 'claims',
+              title: 'CFS Margin & Claims',
+              value: `₹${Math.round(periodCfsMarginPayableTotal || 0).toLocaleString('en-IN')}`,
+              footer: `${formatINR(periodOpenClaimsVal)} open claims`,
+              icon: Wallet,
+              iconClass: 'text-rose-600 bg-rose-50 border-rose-200/80 dark:bg-rose-950/40 dark:border-rose-800/60',
+              target: 'claims',
+              tooltip: 'Open Claims & Margin Recovery',
+            },
+          ].map((card) => (
+            <button
+              key={card.key}
+              type="button"
+              onClick={() => onNavigate(card.target)}
+              title={card.tooltip}
+              className="flex flex-col justify-between p-4 rounded-xl bg-white dark:bg-surface border border-slate-200/80 dark:border-border hover:border-slate-300 dark:hover:border-border-strong text-left w-full h-full cursor-pointer transition-all hover:-translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-solid shadow-[var(--shadow-card)]"
+            >
+              <div className="flex items-center justify-between gap-2 min-h-[28px] w-full">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-fg-muted whitespace-nowrap truncate">
+                  {card.title}
+                </span>
+                <span
+                  className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 ${card.iconClass}`}
+                >
+                  <card.icon size={14} />
+                </span>
+              </div>
+
+              <div className="text-2xl font-bold text-slate-900 dark:text-fg-emphasized font-mono tabular-nums mt-2 tracking-tight whitespace-nowrap truncate w-full">
+                {card.value}
+              </div>
+
+              <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-border text-xs text-slate-500 dark:text-fg-muted tabular-nums whitespace-nowrap truncate w-full">
+                {card.footer}
+              </div>
+            </button>
+          ))}
         </div>
 
-        {/* Compact 1-Row Daily Pulse: Collections & Active/Inactive Ordering Users */}
-        <div className={`${THEME_CLASSES.card} px-4 py-3 flex flex-wrap items-center justify-between gap-3`}>
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
+        {/* Compact 1-Row Daily Pulse with Merged Module Jump Chips & Report Shortcuts */}
+        <div className={`${THEME_CLASSES.card} px-4 py-2.5 flex flex-wrap items-center justify-between gap-3`}>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
             <div className="flex items-center gap-2">
               <div className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800">
                 <DollarSign size={14} />
@@ -578,7 +734,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {quickNavChips.map((item) => (
+              <button
+                key={item.module}
+                type="button"
+                onClick={() => onNavigate(item.module)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-muted hover:bg-surface border border-border hover:border-border-strong text-[11px] font-semibold text-fg-emphasized transition-colors cursor-pointer"
+              >
+                <item.icon size={12} className={item.color} />
+                <span>{item.label}</span>
+                <span className="font-mono tabular-nums text-[10px] text-fg-muted">
+                  ({item.count})
+                </span>
+              </button>
+            ))}
+
+            <div className="hidden md:block h-5 w-px bg-border mx-0.5" />
+
             <button
               type="button"
               onClick={() =>
@@ -586,10 +759,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   ? onOpenReportTab('COLLECTIONS_WITH_LEDGER')
                   : onNavigate('reports')
               }
-              className={`${THEME_CLASSES.buttonSecondary} !px-2.5 !py-1.5 !text-[11px] inline-flex items-center gap-1`}
+              className={`${THEME_CLASSES.buttonSecondary} !px-2 !py-1 !text-[11px] inline-flex items-center gap-1`}
             >
               Collections &amp; Due
-              <ChevronRight size={13} />
+              <ChevronRight size={12} />
             </button>
             <button
               type="button"
@@ -598,20 +771,326 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   ? onOpenReportTab('DAILY_USER_ACTIVITY')
                   : onNavigate('reports')
               }
-              className={`${THEME_CLASSES.buttonSecondary} !px-2.5 !py-1.5 !text-[11px] inline-flex items-center gap-1`}
+              className={`${THEME_CLASSES.buttonSecondary} !px-2 !py-1 !text-[11px] inline-flex items-center gap-1`}
             >
               Active / Inactive Users
-              <ChevronRight size={13} />
+              <ChevronRight size={12} />
             </button>
           </div>
         </div>
 
-        {/* Plain-English Business Owner Analytics Command Center */}
+        {/* 2-Column Urgent Action Queues: Recent Orders + Critical Operational Alerts */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Recent Orders Needing Verification */}
+          <div className={`${THEME_CLASSES.card} p-4 space-y-2.5`}>
+            <div className="flex items-center justify-between pb-2 border-b border-border">
+              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                <ShoppingCart size={14} className="text-info-fg" />
+                Recent Orders ({pendingOrders.length} Pending Approval)
+              </h2>
+              <button
+                type="button"
+                onClick={() => onNavigate('orders')}
+                className="text-xs font-semibold text-brand-fg hover:underline cursor-pointer"
+              >
+                View All →
+              </button>
+            </div>
+
+            <div className="space-y-1.5 max-h-[210px] overflow-y-auto pr-1">
+              {recentOrdersSorted.map((ord, idx) => (
+                <div
+                  key={`${ord.id || ord.order_number}_${idx}`}
+                  className="p-2 bg-muted border border-border rounded-lg flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                      {ord.order_number}
+                      <span className={THEME_CLASSES.badgeNeutral}>
+                        {ord.channel}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums truncate">
+                      {ord.retailer_name_raw} · ₹{(ord.total_amount || 0).toLocaleString('en-IN')} ·{' '}
+                      <span className="font-mono text-[10px] text-fg-subtle">
+                        {formatBestISTDateTime([
+                          ord.verified_at,
+                          ord.delivered_at,
+                          ord.dispatched_at,
+                          ord.created_at,
+                          ord.order_date,
+                        ])}
+                      </span>
+                    </div>
+                  </div>
+
+                  <span className={`${getStatusBadgeClasses(ord.status)} shrink-0`}>
+                    {ord.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Critical Risk & Leakage Flags */}
+          <div className={`${THEME_CLASSES.card} p-4 space-y-2.5`}>
+            <div className="flex items-center justify-between pb-2 border-b border-border">
+              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                <ShieldAlert size={14} className="text-destructive-fg" />
+                Critical Operational Alerts
+              </h2>
+              <button
+                type="button"
+                onClick={() => onNavigate('claims')}
+                className="text-xs font-semibold text-destructive-fg hover:underline cursor-pointer"
+              >
+                Review Claims →
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="p-3 bg-destructive-subtle border border-destructive-border rounded-xl flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-fg-emphasized">Below-Cost Margin Flags ({flaggedOrders.length})</div>
+                  <div className="text-[11px] text-fg-muted">Selling price below landing price detected</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('claims')}
+                  className={THEME_CLASSES.buttonDestructiveSolid}
+                >
+                  Fix Claims
+                </button>
+              </div>
+
+              <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-fg-emphasized">Over-Limit Parties ({overLimitParties.length})</div>
+                  <div className="text-[11px] text-fg-muted">CFS, Distributors &amp; Retailers exceeding their credit limit</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('credit')}
+                  className={THEME_CLASSES.buttonSecondary}
+                >
+                  Manage Credit
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Actionable Exception Status Strip (Collapses zero-count queues into compact pills) */}
+        <div className="space-y-3">
+          <div className={`${THEME_CLASSES.card} px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs`}>
+            <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-fg-muted">
+              <ShieldCheck size={14} className={hasAnyExpandedQueue ? 'text-warning-fg' : 'text-success-fg'} />
+              Approval &amp; Routing Queues
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('billing')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors ${
+                  pendingCreditNoteRequests.length > 0
+                    ? 'bg-warning-subtle text-warning-fg border-warning-border'
+                    : 'bg-success-subtle text-success-fg border-success-border'
+                }`}
+              >
+                {pendingCreditNoteRequests.length > 0 ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />}
+                Credit Notes: {pendingCreditNoteRequests.length}
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('credit')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors ${
+                  pendingMarginPayoutRequests.length > 0
+                    ? 'bg-warning-subtle text-warning-fg border-warning-border'
+                    : 'bg-success-subtle text-success-fg border-success-border'
+                }`}
+              >
+                {pendingMarginPayoutRequests.length > 0 ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />}
+                Payout Releases: {pendingMarginPayoutRequests.length}
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('billing')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors ${
+                  unassignedOrders.length > 0
+                    ? 'bg-warning-subtle text-warning-fg border-warning-border'
+                    : 'bg-success-subtle text-success-fg border-success-border'
+                }`}
+              >
+                {unassignedOrders.length > 0 ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />}
+                Unassigned BE: {unassignedOrders.length}
+              </button>
+            </div>
+          </div>
+
+          {/* Auto-expanded Pending Discount & Credit Note Approvals */}
+          {pendingCreditNoteRequests.length > 0 && (
+            <div className={`${THEME_CLASSES.card} p-4 space-y-3 border-warning-border`}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                    <ShieldCheck size={16} className="text-warning-fg" />
+                    Pending Discount &amp; Credit Note Approvals ({pendingCreditNoteRequests.length})
+                  </h2>
+                  <p className="text-[11px] text-fg-muted mt-0.5">
+                    {pendingCreditNoteRequests.length} discount / Credit Note request(s) totaling ₹{pendingCreditNoteTotal.toLocaleString('en-IN')} awaiting Admin / Sub-Admin approval before posting to Party Ledger.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('billing')}
+                  className={`${THEME_CLASSES.buttonPrimary} px-3 py-1.5 text-xs`}
+                >
+                  Review &amp; Approve in Billing →
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+                {pendingCreditNoteRequests.slice(0, 3).map((req) => (
+                  <div
+                    key={req.id}
+                    className="p-3 bg-warning-subtle/50 border border-warning-border rounded-xl flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono font-bold text-fg-emphasized truncate">
+                        {req.credit_note_number} • {req.invoice_number}
+                      </div>
+                      <div className="text-[11px] text-fg-muted truncate">
+                        {req.party_name || req.party_id || 'Party'} • By {req.requested_by_name}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="font-mono font-bold text-warning-fg tabular-nums">
+                        -₹{(Number(req.requested_discount_amount ?? req.discount_amount) || 0).toLocaleString('en-IN')}
+                      </div>
+                      <div className="text-[10px] text-fg-muted">Pending</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Auto-expanded Pending CFS Margin Payout Releases */}
+          {pendingMarginPayoutRequests.length > 0 && (
+            <div className={`${THEME_CLASSES.card} p-4 space-y-3 border-warning-border`}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                    <Wallet size={16} className="text-warning-fg" />
+                    Pending CFS Margin Payout Releases ({pendingMarginPayoutRequests.length})
+                  </h2>
+                  <p className="text-[11px] text-fg-muted mt-0.5">
+                    {pendingMarginPayoutRequests.length} CFS commission payout request(s) totaling ₹{pendingMarginPayoutTotal.toLocaleString('en-IN')} awaiting Admin / Sub-Admin approval before UTR disbursement.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('credit')}
+                  className={`${THEME_CLASSES.buttonPrimary} px-3 py-1.5 text-xs`}
+                >
+                  Review in Credit Approvals →
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+                {pendingMarginPayoutRequests.slice(0, 3).map((req) => (
+                  <div
+                    key={req.id}
+                    className="p-3 bg-warning-subtle/50 border border-warning-border rounded-xl flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono font-bold text-fg-emphasized truncate">
+                        {req.request_number} • {req.payout_cycle}
+                      </div>
+                      <div className="text-[11px] text-fg-muted truncate">
+                        {req.cfs_name} ({req.ledger_entry_ids.length} inv) • By {req.requested_by_name}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="font-mono font-bold text-success-fg tabular-nums">
+                        ₹{Number(req.total_margin_amount || 0).toLocaleString('en-IN')}
+                      </div>
+                      <div className="text-[10px] text-warning-fg">Pending</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Auto-expanded Unassigned BE Mapping Exception Queue */}
+          {unassignedOrders.length > 0 && (
+            <div className={`${THEME_CLASSES.card} border-warning-border p-4 space-y-3`}>
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
+                <div>
+                  <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                    <AlertTriangle size={15} className="text-warning-fg" />
+                    Unassigned BE Mapping Exception Queue ({unassignedOrders.length})
+                  </h2>
+                  <p className="text-[11px] text-fg-muted mt-0.5">
+                    Orders without a mapped Billing Executive are isolated here instead of leaking to a default BE desk.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('billing')}
+                  className="text-xs font-semibold text-warning-fg hover:underline cursor-pointer"
+                >
+                  Open BE Verification Console →
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                {unassignedOrders.map((ord) => (
+                  <div
+                    key={ord.id}
+                    className="p-3 bg-muted border border-warning-border rounded-xl flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div>
+                      <div className="font-mono font-bold text-fg-emphasized flex items-center gap-2">
+                        {ord.order_number}
+                        <span className={THEME_CLASSES.badgePending}>
+                          {ord.channel}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums">
+                        {ord.retailer_name_raw} | Raiser: {ord.order_raiser_name || ord.commission_agent_name || 'Unmapped'} | ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
+                      </div>
+                    </div>
+                    <select
+                      defaultValue=""
+                      onChange={(e) => {
+                        if (!e.target.value) return;
+                        updateOrder(ord.id, { billing_executive_id: e.target.value });
+                      }}
+                      className={`${THEME_CLASSES.select} py-1.5 font-semibold cursor-pointer`}
+                    >
+                      <option value="">Assign BE Desk...</option>
+                      {activeBEs.map((be) => (
+                        <option key={be.id} value={be.id}>
+                          {be.name} ({resolveDisplayUserCode(be)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Interactive Executive Analytics Cockpit */}
         <AdminOwnerAnalytics
-          activeNonCancelledOrders={activeNonCancelledOrders}
-          verifiedB2BPayments={verifiedB2BPayments}
+          activeNonCancelledOrders={periodOrders}
+          allActiveNonCancelledOrders={activeNonCancelledOrders}
+          verifiedB2BPayments={periodVerifiedB2BPayments}
+          allVerifiedB2BPayments={verifiedB2BPayments}
+          dashboardPeriod={dashboardPeriod}
           skus={safeSkus}
           companies={companies}
+          companyWiseSales={periodCompanyWiseSales}
           dispatchPoints={safeDispatchPoints}
           stockLedger={safeStockLedger}
           returnableAssetLedger={returnableAssetLedger}
@@ -624,120 +1103,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           onNavigate={onNavigate}
         />
 
-        {/* Unified Stock & Delivery Variance Audit (Admin / Sub-Admin) */}
-        <StockDeliveryVarianceAudit compact maxRows={8} />
-
-        {/* Pending Discount & Credit Note Approvals Banner / Card */}
-        <div
-          className={`${THEME_CLASSES.card} p-4 space-y-3 ${
-            pendingCreditNoteRequests.length > 0 ? 'border-warning-border' : ''
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-                <ShieldCheck
-                  size={16}
-                  className={pendingCreditNoteRequests.length > 0 ? 'text-warning-fg' : 'text-success-fg'}
-                />
-                Pending Discount &amp; Credit Note Approvals ({pendingCreditNoteRequests.length})
-              </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                {pendingCreditNoteRequests.length > 0
-                  ? `${pendingCreditNoteRequests.length} discount / Credit Note request(s) totaling ₹${pendingCreditNoteTotal.toLocaleString('en-IN')} awaiting Admin / Sub-Admin approval before posting to Party Ledger.`
-                  : 'All Billing Executive discount and Credit Note requests have been reviewed.'}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onNavigate('billing')}
-                className={
-                  pendingCreditNoteRequests.length > 0
-                    ? `${THEME_CLASSES.buttonPrimary} px-3 py-1.5 text-xs`
-                    : `${THEME_CLASSES.buttonSecondary} px-3 py-1.5 text-xs`
-                }
-              >
-                Review &amp; Approve in Billing →
-              </button>
-            </div>
-          </div>
-
-          {pendingCreditNoteRequests.length > 0 && (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-              {pendingCreditNoteRequests.slice(0, 3).map((req) => (
-                <div
-                  key={req.id}
-                  className="p-3 bg-warning-subtle/50 border border-warning-border rounded-xl flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono font-bold text-fg-emphasized truncate">
-                      {req.credit_note_number} • {req.invoice_number}
-                    </div>
-                    <div className="text-[11px] text-fg-muted truncate">
-                      {req.party_name || req.party_id || 'Party'} • By {req.requested_by_name}
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="font-mono font-bold text-warning-fg tabular-nums">
-                      -₹{(Number(req.requested_discount_amount ?? req.discount_amount) || 0).toLocaleString('en-IN')}
-                    </div>
-                    <div className="text-[10px] text-fg-muted">Pending</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Pending CFS Margin Payout Releases (Admin / Sub-Admin) */}
-        {pendingMarginPayoutRequests.length > 0 && (
-          <div className={`${THEME_CLASSES.card} p-4 space-y-3 border-warning-border`}>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-                  <Wallet size={16} className="text-warning-fg" />
-                  Pending CFS Margin Payout Releases ({pendingMarginPayoutRequests.length})
-                </h2>
-                <p className="text-[11px] text-fg-muted mt-0.5">
-                  {pendingMarginPayoutRequests.length} CFS commission payout request(s) totaling ₹{pendingMarginPayoutTotal.toLocaleString('en-IN')} awaiting Admin / Sub-Admin approval before UTR disbursement.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate('credit')}
-                className={`${THEME_CLASSES.buttonPrimary} px-3 py-1.5 text-xs`}
-              >
-                Review in Credit Approvals →
-              </button>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-              {pendingMarginPayoutRequests.slice(0, 3).map((req) => (
-                <div
-                  key={req.id}
-                  className="p-3 bg-warning-subtle/50 border border-warning-border rounded-xl flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono font-bold text-fg-emphasized truncate">
-                      {req.request_number} • {req.payout_cycle}
-                    </div>
-                    <div className="text-[11px] text-fg-muted truncate">
-                      {req.cfs_name} ({req.ledger_entry_ids.length} inv) • By {req.requested_by_name}
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="font-mono font-bold text-success-fg tabular-nums">
-                      ₹{Number(req.total_margin_amount || 0).toLocaleString('en-IN')}
-                    </div>
-                    <div className="text-[10px] text-warning-fg">Pending</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Operational Discrepancy Triage & Typo Corrections (Admin / Sub-Admin) */}
+        {/* Unified Approvals & Discrepancy Workspace */}
         <div
           className={`${THEME_CLASSES.card} p-4 space-y-3 ${
             totalOperationalVariancesCount > 0 ? 'border-warning-border' : ''
@@ -750,8 +1116,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   size={15}
                   className={totalOperationalVariancesCount > 0 ? 'text-warning-fg' : 'text-success-fg'}
                 />
-                Operational Discrepancy &amp; Pending Verification ({totalOperationalVariancesCount})
+                Unified Approvals &amp; Discrepancy Workspace ({totalOperationalVariancesCount})
               </h2>
+              <p className="text-[11px] text-fg-muted mt-0.5">
+                Audit PO inward variances, delivery adjustments, excess dispatches, closing transfers, and pending verifications in one view.
+              </p>
             </div>
             <div className="flex items-center gap-2">
               {pendingStockCorrections.length > 0 && (
@@ -766,12 +1135,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
             {(
               [
-                { id: 'GRN', label: `Inward GRN Variances (${inwardGrnVariances.length})` },
-                { id: 'EXCESS', label: `Excess Dispatch (${excessDispatchAlerts.length})` },
+                { id: 'ALL', label: 'All Variances' },
+                { id: 'GRN', label: `Inward GRN (${inwardGrnVariances.length})` },
                 { id: 'PARTIAL', label: `Modified Deliveries (${partialDeliveryOrders.length})` },
+                { id: 'EXCESS', label: `Excess Dispatch (${excessDispatchAlerts.length})` },
                 { id: 'TRANSFER', label: `Closing Transfers (${closingTransferVariances.length})` },
                 { id: 'TYPO', label: `Pending Verification (${pendingStockCorrections.length})` },
               ] as const
@@ -780,7 +1150,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setTriageTab(tab.id)}
-                className={`px-3 py-1.5 rounded-xl font-semibold border transition-colors cursor-pointer ${
+                className={`px-3 py-1.5 rounded-lg font-semibold border transition-colors cursor-pointer ${
                   triageTab === tab.id
                     ? 'bg-brand-solid text-white border-brand-solid'
                     : 'bg-muted text-fg-muted border-border hover:text-fg'
@@ -790,6 +1160,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </button>
             ))}
           </div>
+
+          {triageTab === 'ALL' && (
+            <StockDeliveryVarianceAudit compact maxRows={8} />
+          )}
 
           {triageTab === 'GRN' && (
             inwardGrnVariances.length === 0 ? (
@@ -1027,220 +1401,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
             )
           )}
         </div>
-
-        {/* Company-Wise Sales Overview Cards */}
-        {companyWiseSales.length > 0 && (
-          <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
-              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-                <Building2 size={14} className="text-brand-fg" />
-                Company-Wise Sales ({companyWiseSales.length} Principals)
-              </h2>
-              <button
-                onClick={() => onNavigate('reports')}
-                className="text-xs font-semibold text-brand-fg hover:underline cursor-pointer"
-              >
-                Full Analytics →
-              </button>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-              {companyWiseSales.map(({ company, salesValue, orderCount }) => (
-                <div
-                  key={company.id}
-                  className="p-3 bg-muted border border-border rounded-xl flex items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <CompanyLogo
-                      logoUrl={company.logo_url}
-                      name={company.name}
-                      code={company.code}
-                      size="md"
-                    />
-                    <div className="min-w-0">
-                      <div className="font-bold text-fg-emphasized truncate">{company.name}</div>
-                      <div className="text-[10px] text-fg-muted font-mono">
-                        {company.code} • {orderCount} orders
-                      </div>
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="font-mono font-bold text-success-fg tabular-nums">
-                      ₹{salesValue.toLocaleString('en-IN')}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Actionable Exceptions & Recent Activity */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {/* Recent Orders Needing Verification */}
-          <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
-            <div className="flex items-center justify-between pb-2 border-b border-border">
-              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-                <ShoppingCart size={14} className="text-info-fg" />
-                Recent Orders ({pendingOrders.length} Pending Approval)
-              </h2>
-              <button
-                onClick={() => onNavigate('orders')}
-                className="text-xs font-semibold text-brand-fg hover:underline cursor-pointer"
-              >
-                View All →
-              </button>
-            </div>
-
-            <div className="space-y-2">
-              {recentOrdersSorted.map((ord, idx) => (
-                <div
-                  key={`${ord.id || ord.order_number}_${idx}`}
-                  className="p-2.5 bg-muted border border-border rounded-xl flex items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
-                      {ord.order_number}
-                      <span className={THEME_CLASSES.badgeNeutral}>
-                        {ord.channel}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums truncate">
-                      {ord.retailer_name_raw} · ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
-                    </div>
-                    <div className="text-[10px] text-fg-subtle font-mono mt-0.5">
-                      {formatBestISTDateTime([
-                        ord.verified_at,
-                        ord.delivered_at,
-                        ord.dispatched_at,
-                        ord.created_at,
-                        ord.order_date,
-                      ])}
-                    </div>
-                  </div>
-
-                  <span className={`${getStatusBadgeClasses(ord.status)} shrink-0`}>
-                    {ord.status}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Critical Risk & Leakage Flags */}
-          <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
-            <div className="flex items-center justify-between pb-2 border-b border-border">
-              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-                <ShieldAlert size={14} className="text-destructive-fg" />
-                Critical Operational Alerts
-              </h2>
-              <button
-                onClick={() => onNavigate('claims')}
-                className="text-xs font-semibold text-destructive-fg hover:underline cursor-pointer"
-              >
-                Review Claims →
-              </button>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              <div className="p-3 bg-destructive-subtle border border-destructive-border rounded-xl flex items-center justify-between">
-                <div>
-                  <div className="font-bold text-fg-emphasized">Below-Cost Margin Flags ({flaggedOrders.length})</div>
-                  <div className="text-[11px] text-fg-muted">Selling price below landing price detected</div>
-                </div>
-                <button
-                  onClick={() => onNavigate('claims')}
-                  className={THEME_CLASSES.buttonDestructiveSolid}
-                >
-                  Fix Claims
-                </button>
-              </div>
-
-              <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl flex items-center justify-between">
-                <div>
-                  <div className="font-bold text-fg-emphasized">Over-Limit Parties ({overLimitParties.length})</div>
-                  <div className="text-[11px] text-fg-muted">CFS, Distributors &amp; Retailers exceeding their credit limit</div>
-                </div>
-                <button
-                  onClick={() => onNavigate('credit')}
-                  className={THEME_CLASSES.buttonSecondary}
-                >
-                  Manage Credit
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Admin Exception Queue: Unassigned / Unmapped Orders */}
-        {(() => {
-          const unassignedOrders = safeOrders.filter(
-            (o) => o.status !== 'CANCELLED' && isOrderUnassignedToAnyBE(o, users, distributors)
-          );
-          const activeBEs = users.filter((u) => u.role === 'BILLING' && u.is_active !== false);
-          return (
-            <div className={`${THEME_CLASSES.card} border-warning-border p-4 space-y-3`}>
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
-                <div>
-                  <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-                    <AlertTriangle size={15} className="text-warning-fg" />
-                    Unassigned BE Mapping Exception Queue ({unassignedOrders.length})
-                  </h2>
-                  <p className="text-[11px] text-fg-muted mt-0.5">
-                    Orders without a mapped Billing Executive are isolated here instead of leaking to a default BE desk.
-                  </p>
-                </div>
-                <button
-                  onClick={() => onNavigate('billing')}
-                  className="text-xs font-semibold text-warning-fg hover:underline cursor-pointer"
-                >
-                  Open BE Verification Console →
-                </button>
-              </div>
-
-              {unassignedOrders.length === 0 ? (
-                <div className="p-4 text-center text-xs text-fg-muted bg-muted rounded-xl border border-border">
-                  All incoming orders are cleanly mapped to an active Billing Executive.
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-                  {unassignedOrders.map((ord) => (
-                    <div
-                      key={ord.id}
-                      className="p-3 bg-muted border border-warning-border rounded-xl flex flex-wrap items-center justify-between gap-2"
-                    >
-                      <div>
-                        <div className="font-mono font-bold text-fg-emphasized flex items-center gap-2">
-                          {ord.order_number}
-                          <span className={THEME_CLASSES.badgePending}>
-                            {ord.channel}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums">
-                          {ord.retailer_name_raw} | Raiser: {ord.order_raiser_name || ord.commission_agent_name || 'Unmapped'} | ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
-                        </div>
-                      </div>
-                      <select
-                        defaultValue=""
-                        onChange={(e) => {
-                          if (!e.target.value) return;
-                          updateOrder(ord.id, { billing_executive_id: e.target.value });
-                        }}
-                        className={`${THEME_CLASSES.select} py-1.5 font-semibold cursor-pointer`}
-                      >
-                        <option value="">Assign BE Desk...</option>
-                        {activeBEs.map((be) => (
-                          <option key={be.id} value={be.id}>
-                            {be.name} ({resolveDisplayUserCode(be)})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })()}
 
         {/* Sales Rep Targets & Pending Remittance Overview */}
         {salesRepSummaries.length > 0 && (
