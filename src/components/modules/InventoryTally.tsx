@@ -60,6 +60,7 @@ import {
   Lock,
   ChevronDown,
   ChevronRight,
+  Trash2,
 } from 'lucide-react';
 import { CrateTrackingSection } from './CrateTrackingSection';
 import {
@@ -109,6 +110,7 @@ export const InventoryTally: React.FC = () => {
     updateOrderStatus,
     markOrdersDelivered,
     inwardPOStock,
+    recordManualInwardBatch,
     markNotificationAsRead,
     returnableAssetLedger,
     recordHubCrateTransfer,
@@ -194,15 +196,47 @@ export const InventoryTally: React.FC = () => {
   const [disputingEntry, setDisputingEntry] = useState<StockLedgerEntry | null>(null);
   const [disputeReasonText, setDisputeReasonText] = useState('');
 
-  // --- FORM STATE: INWARD CAPTURE ---
+  // --- FORM STATE: MULTI-SKU MANUAL INWARD CAPTURE ---
+  interface ManualInwardRow {
+    rowId: string;
+    skuId: string;
+    expectedQty: string;
+    actualQty: string;
+    varianceReason: string;
+  }
+  const createManualInwardRow = (skuId = ''): ManualInwardRow => ({
+    rowId: `inw_row_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    skuId,
+    expectedQty: '',
+    actualQty: '',
+    varianceReason: '',
+  });
   const [inwardLinkedPoId, setInwardLinkedPoId] = useState<string>('');
   const [inwardCompanyId, setInwardCompanyId] = useState<string>(companies[0]?.id || '');
-  const [inwardSkuId, setInwardSkuId] = useState<string>(skus[0]?.id || '');
-  const [inwardActualQty, setInwardActualQty] = useState<number>(0);
-  const [inwardExpectedQty, setInwardExpectedQty] = useState<number>(0);
+  const [inwardRows, setInwardRows] = useState<ManualInwardRow[]>([]);
   const [inwardChallanRef, setInwardChallanRef] = useState<string>('');
   const [inwardVehicleNo, setInwardVehicleNo] = useState<string>('');
   const [inwardNotes, setInwardNotes] = useState<string>('');
+  const [inwardChallanPhoto, setInwardChallanPhoto] = useState<string>('');
+  const [inwardError, setInwardError] = useState<string | null>(null);
+  const hasSeededManualInwardRowRef = useRef<boolean>(false);
+
+  // Async hydration sync: initialize inwardCompanyId once companies load from Firestore
+  useEffect(() => {
+    if (companies.length > 0 && (!inwardCompanyId || !companies.some((c) => c.id === inwardCompanyId))) {
+      setInwardCompanyId(companies[0].id);
+    }
+  }, [companies, inwardCompanyId]);
+
+  // Seed one initial blank row once company & SKUs hydrate (without forcibly re-adding if user deletes all rows)
+  useEffect(() => {
+    if (hasSeededManualInwardRowRef.current || inwardLinkedPoId || !inwardCompanyId) return;
+    const compSkus = skus.filter((s) => s.company_id === inwardCompanyId);
+    if (compSkus.length > 0) {
+      hasSeededManualInwardRowRef.current = true;
+      setInwardRows((prev) => (prev.length === 0 ? [createManualInwardRow(compSkus[0].id)] : prev));
+    }
+  }, [inwardCompanyId, skus, inwardLinkedPoId]);
 
   // --- FORM STATE: OUTWARD CAPTURE ---
   const [outwardRecipientType, setOutwardRecipientType] = useState<RecipientType>('COMMISSION_AGENT');
@@ -216,12 +250,7 @@ export const InventoryTally: React.FC = () => {
   const [outwardRefDocId, setOutwardRefDocId] = useState<string>('');
   const [outwardNotes, setOutwardNotes] = useState<string>('');
 
-  // Current effective SKU selections
-  const effectiveInwardSkuId =
-    (skus.find((s) => s.id === inwardSkuId && s.company_id === inwardCompanyId)?.id) ||
-    (skus.find((s) => s.company_id === inwardCompanyId)?.id) ||
-    skus[0]?.id ||
-    '';
+  // Current effective outward SKU selection
 
   const effectiveOutwardSkuId =
     (skus.find((s) => s.id === outwardSkuId && s.company_id === outwardCompanyId)?.id) ||
@@ -444,69 +473,198 @@ export const InventoryTally: React.FC = () => {
     setExpandedDocKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  // --- HANDLER: SUBMIT INWARD ---
+  // --- HANDLER: SUBMIT MULTI-SKU INWARD BATCH (OR LINKED PO) ---
   const handleInwardSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setInwardError(null);
+
     if (isOrderPuncher) {
-      setDeliveryBanner({
-        type: 'error',
-        text: 'Stage 3 Lock: Order Puncher cannot post physical depot inward stock entries.',
-      });
+      const msg = 'Stage 3 Lock: Order Puncher cannot post physical depot inward stock entries.';
+      setInwardError(msg);
+      setDeliveryBanner({ type: 'error', text: msg });
       return;
     }
 
-    let effectiveSkuId = inwardSkuId;
-    let targetSku = skus.find((s) => s.id === inwardSkuId);
-
-    if (!targetSku || targetSku.company_id !== inwardCompanyId) {
-      const compSkus = skus.filter((s) => s.company_id === inwardCompanyId);
-      if (compSkus.length > 0) {
-        effectiveSkuId = compSkus[0].id;
-        targetSku = compSkus[0];
-      } else {
-        setDeliveryBanner({ type: 'error', text: 'No SKUs registered for the selected Principal Company.' });
-        return;
-      }
+    // Rule 1: Target Dispatch Point required
+    if (!selectedDpId) {
+      const msg = 'Select a target Dispatch Point before logging inward stock.';
+      setInwardError(msg);
+      setDeliveryBanner({ type: 'error', text: msg });
+      return;
     }
 
-    const variance = Number(inwardActualQty) - Number(inwardExpectedQty);
+    // Rule 2: Principal Company required & must have SKUs
+    const selectedCompany = companies.find((c) => c.id === inwardCompanyId);
+    const companySkus = skus.filter((s) => s.company_id === inwardCompanyId);
+    if (!inwardCompanyId || !selectedCompany || companySkus.length === 0) {
+      const msg = !inwardCompanyId
+        ? 'Select a Principal Company Supplier before submitting inward stock.'
+        : 'No SKUs registered for the selected Principal Company.';
+      setInwardError(msg);
+      setDeliveryBanner({ type: 'error', text: msg });
+      return;
+    }
 
-    const newEntry: StockLedgerEntry = {
-      id: `stk_in_${Date.now()}`,
-      tenant_id: activeTenant.id,
-      dispatch_point_id: selectedDpId,
-      company_id: inwardCompanyId,
-      sku_id: effectiveSkuId,
-      entry_type: 'INWARD',
-      quantity: Number(inwardActualQty) || 0,
-      expected_quantity: Number(inwardExpectedQty) || Number(inwardActualQty),
-      variance_quantity: variance,
-      reference_doc_type: 'INWARD_CHALLAN',
-      reference_doc_id: inwardChallanRef || `CH-${Math.floor(1000 + Math.random() * 9000)}`,
-      vehicle_number: inwardVehicleNo || 'TRUCK-01',
-      timestamp: new Date().toISOString(),
-      performed_by_user_id: 'usr_dispatcher',
-      dispatcher_name: resolveDispatchPointSupervisor(currentDepot, users).supervisorName,
-      notes: inwardNotes || 'Inward consignment logged at depot dock',
-      ack_status: 'RECEIVED',
-      ack_type: 'PAPER_PHOTO',
-      ack_by_user_name: resolveDispatchPointSupervisor(currentDepot, users).supervisorName,
-      ack_timestamp: new Date().toISOString(),
+    // Rule 5: Challan / Reference ID required for unlinked manual receipts
+    if (!inwardLinkedPoId && !inwardChallanRef.trim()) {
+      const msg = 'Enter a Challan / Invoice Ref # for unlinked manual inward receipts.';
+      setInwardError(msg);
+      setDeliveryBanner({ type: 'error', text: msg });
+      return;
+    }
+
+    // Rule 3: Line-item presence & non-zero quantities
+    if (inwardRows.length === 0) {
+      const msg = 'Add at least one SKU line item before submitting.';
+      setInwardError(msg);
+      setDeliveryBanner({ type: 'error', text: msg });
+      return;
+    }
+
+    const seenSkuIds = new Set<string>();
+    const parsedItems: Array<{
+      skuId: string;
+      expectedQty: number;
+      actualQty: number;
+      varianceReason: string;
+    }> = [];
+
+    for (let i = 0; i < inwardRows.length; i += 1) {
+      const row = inwardRows[i];
+      if (!row.skuId) {
+        const msg = `Row ${i + 1}: Select a SKU product.`;
+        setInwardError(msg);
+        setDeliveryBanner({ type: 'error', text: msg });
+        return;
+      }
+      if (seenSkuIds.has(row.skuId)) {
+        const msg = `Row ${i + 1}: Duplicate SKU selected. Each SKU can appear only once per inward batch.`;
+        setInwardError(msg);
+        setDeliveryBanner({ type: 'error', text: msg });
+        return;
+      }
+      seenSkuIds.add(row.skuId);
+
+      const expVal = row.expectedQty.trim() === '' ? 0 : Math.max(0, Math.round(Number(row.expectedQty) || 0));
+      const actVal = row.actualQty.trim() === '' ? 0 : Math.max(0, Math.round(Number(row.actualQty) || 0));
+
+      // Rule 4: Inline variance reason mandatory whenever actual !== expected
+      if (actVal !== expVal && !row.varianceReason.trim()) {
+        const skuObj = skus.find((s) => s.id === row.skuId);
+        const msg = `Enter a Variance Reason for ${skuObj?.name || `Row ${i + 1}`} (actual ${actVal} vs expected ${expVal}).`;
+        setInwardError(msg);
+        setDeliveryBanner({ type: 'error', text: msg });
+        return;
+      }
+
+      parsedItems.push({
+        skuId: row.skuId,
+        expectedQty: expVal,
+        actualQty: actVal,
+        varianceReason: row.varianceReason.trim(),
+      });
+    }
+
+    const activeItems = parsedItems.filter((it) => it.actualQty > 0 || it.expectedQty > 0);
+    if (activeItems.length === 0) {
+      const msg = 'Enter an Expected or Actual quantity greater than 0 for at least one SKU.';
+      setInwardError(msg);
+      setDeliveryBanner({ type: 'error', text: msg });
+      return;
+    }
+
+    const supervisorInfo = resolveDispatchPointSupervisor(currentDepot, users);
+    const receivedByName = currentUser?.name || supervisorInfo.supervisorName || 'Depot Staff';
+    const resetFormForCompany = (compId: string) => {
+      const nextCompSkus = skus.filter((s) => s.company_id === compId);
+      setInwardLinkedPoId('');
+      setInwardRows(nextCompSkus.length > 0 ? [createManualInwardRow(nextCompSkus[0].id)] : []);
+      setInwardChallanRef('');
+      setInwardVehicleNo('');
+      setInwardNotes('');
+      setInwardChallanPhoto('');
+      setInwardError(null);
     };
 
-    addStockLedgerEntry(newEntry);
-    setDeliveryBanner({
-      type: 'success',
-      text: `Inward consignment logged: ${targetSku?.name} (+${newEntry.quantity} units) added to ${currentDepot.name} ledger.`,
+    // Route PO-linked entries directly through inwardPOStock so purchase_orders transitions to INWARDED_AT_DEPOT
+    if (inwardLinkedPoId) {
+      const linkedPo = purchaseOrders.find((p) => p.id === inwardLinkedPoId);
+      if (!linkedPo) {
+        const msg = 'Selected Purchase Order could not be found. Please re-select or clear PO link.';
+        setInwardError(msg);
+        setDeliveryBanner({ type: 'error', text: msg });
+        return;
+      }
+
+      const skuActualQtyMap: Record<string, number> = {};
+      const skuVarianceReasonMap: Record<string, string> = {};
+      const combinedReasons = new Set<string>();
+      let totalExpected = 0;
+      let totalActual = 0;
+
+      parsedItems.forEach((it) => {
+        skuActualQtyMap[it.skuId] = it.actualQty;
+        totalExpected += it.expectedQty;
+        totalActual += it.actualQty;
+        if (it.actualQty !== it.expectedQty && it.varianceReason) {
+          skuVarianceReasonMap[it.skuId] = it.varianceReason;
+          combinedReasons.add(it.varianceReason);
+        }
+      });
+
+      const summaryReason = Array.from(combinedReasons).join(', ') || inwardNotes.trim() || undefined;
+      inwardPOStock(
+        linkedPo.id,
+        selectedDpId,
+        inwardChallanRef.trim(),
+        inwardVehicleNo.trim(),
+        receivedByName,
+        totalActual,
+        summaryReason,
+        skuActualQtyMap,
+        skuVarianceReasonMap,
+        inwardChallanPhoto || undefined
+      );
+
+      setDeliveryBanner({
+        type: 'success',
+        text: `PO ${linkedPo.po_number} inwarded (${totalActual.toLocaleString('en-IN')} / ${totalExpected.toLocaleString('en-IN')} units) to ${currentDepot?.name || 'selected depot'}.`,
+      });
+      resetFormForCompany(inwardCompanyId);
+      setActiveSubTab('SNAPSHOT');
+      return;
+    }
+
+    // Unlinked manual multi-SKU challan / return batch
+    const result = recordManualInwardBatch({
+      tenantId: activeTenant.id,
+      dispatchPointId: selectedDpId,
+      dispatchPointName: currentDepot?.name || null,
+      companyId: inwardCompanyId,
+      companyName: selectedCompany.name,
+      companyCode: selectedCompany.code || 'MAN',
+      challanRef: inwardChallanRef.trim(),
+      vehicleNo: inwardVehicleNo.trim(),
+      notes: inwardNotes.trim(),
+      proofImageUrl: inwardChallanPhoto || undefined,
+      performedByUserId: currentUser?.id || 'system',
+      dispatcherName: receivedByName,
+      items: activeItems,
     });
 
-    // Reset Form
-    setInwardLinkedPoId('');
-    setInwardActualQty(0);
-    setInwardExpectedQty(0);
-    setInwardChallanRef('');
-    setInwardVehicleNo('');
-    setInwardNotes('');
+    if (!result.success) {
+      const msg = result.error || 'Failed to log manual inward batch.';
+      setInwardError(msg);
+      setDeliveryBanner({ type: 'error', text: msg });
+      return;
+    }
+
+    setDeliveryBanner({
+      type: 'success',
+      text: `Manual inward challan #${result.referenceDocId} logged: ${result.entriesCreated} SKU(s) (${result.totalActual.toLocaleString('en-IN')} / ${result.totalExpected.toLocaleString('en-IN')} units) added to ${currentDepot?.name || 'depot'} ledger.`,
+    });
+
+    resetFormForCompany(inwardCompanyId);
     setActiveSubTab('SNAPSHOT');
   };
 
@@ -1433,245 +1591,482 @@ export const InventoryTally: React.FC = () => {
             )}
           </div>
 
-          {/* SECTION 2: MANUAL SINGLE-SKU INWARD LOG */}
-          <div className={`${THEME_CLASSES.card} p-6 space-y-6`}>
-            <div className="flex items-center gap-3 pb-4 border-b border-border">
-              <div className="p-3 rounded-2xl bg-success-subtle text-success-fg border border-success-border">
-                <ArrowDownRight size={22} />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-fg-emphasized">
-                  Manual Ad-Hoc Inward Entry (Single SKU)
-                </h3>
-                <p className="text-xs text-fg-muted">
-                  Log direct manual inward receipts or returns from manufacturers into {currentDepot.name}.
-                </p>
-              </div>
-            </div>
+          {/* SECTION 2: MANUAL MULTI-SKU INWARD ENTRY (DIRECT CHALLANS & RETURNS) */}
+          {(() => {
+            const companySkus = skus.filter((s) => s.company_id === inwardCompanyId);
+            const selectedSkuIdSet = new Set(inwardRows.map((r) => r.skuId).filter(Boolean));
+            const remainingUnselectedSkus = companySkus.filter((s) => !selectedSkuIdSet.has(s.id));
+            const isPoLinked = Boolean(inwardLinkedPoId);
 
-            <form onSubmit={handleInwardSubmit} className="space-y-4 text-xs">
-              <div>
-                <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                  Link Submitted Principal PO (auto-populates Expected &amp; Actual Qty)
-                </label>
-                <select
-                  value={inwardLinkedPoId}
-                  onChange={(e) => {
-                    const poId = e.target.value;
-                    setInwardLinkedPoId(poId);
-                    const matchedPo = (purchaseOrders || []).find((p) => p.id === poId);
-                    if (matchedPo) {
-                      setInwardCompanyId(matchedPo.company_id);
-                      const firstItem = matchedPo.items?.[0];
-                      if (firstItem) {
-                        const submittedQty = Math.max(0, Number(firstItem.total_quantity ?? firstItem.demanded_quantity) || 0);
-                        setInwardSkuId(firstItem.sku_id);
-                        setInwardExpectedQty(submittedQty);
-                        setInwardActualQty(submittedQty);
-                      } else {
-                        const totalPoQty = Math.max(0, Number(matchedPo.total_quantity) || 0);
-                        setInwardExpectedQty(totalPoQty);
-                        setInwardActualQty(totalPoQty);
-                      }
-                    } else {
-                      setInwardExpectedQty(0);
-                      setInwardActualQty(0);
-                    }
-                  }}
-                  className={`${THEME_CLASSES.select} w-full p-2.5 font-medium`}
-                >
-                  <option value="">No PO linked (manual ad-hoc entry)</option>
-                  {sortNewestFirst(purchaseOrders.filter((po) => po.status !== 'INWARDED_AT_DEPOT')).map((po) => (
-                    <option key={po.id} value={po.id}>
-                      {po.po_number} · {po.company_name} ({po.total_quantity.toLocaleString('en-IN')} pcs)
-                    </option>
-                  ))}
-                </select>
-              </div>
+            const totalExpectedPcs = inwardRows.reduce((sum, r) => {
+              const v = r.expectedQty.trim() === '' ? 0 : Math.max(0, Math.round(Number(r.expectedQty) || 0));
+              return sum + v;
+            }, 0);
+            const totalActualPcs = inwardRows.reduce((sum, r) => {
+              const v = r.actualQty.trim() === '' ? 0 : Math.max(0, Math.round(Number(r.actualQty) || 0));
+              return sum + v;
+            }, 0);
+            const netVariancePcs = totalActualPcs - totalExpectedPcs;
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                    Principal Company Supplier
-                  </label>
-                  <select
-                    value={inwardCompanyId}
-                    onChange={(e) => {
-                      const newCompId = e.target.value;
-                      setInwardCompanyId(newCompId);
-                      setInwardLinkedPoId('');
-                      setInwardExpectedQty(0);
-                      setInwardActualQty(0);
-                      const compSkus = skus.filter((s) => s.company_id === newCompId);
-                      if (compSkus.length > 0) {
-                        setInwardSkuId(compSkus[0].id);
-                      }
-                    }}
-                    className={`${THEME_CLASSES.select} w-full p-2.5 font-medium`}
-                  >
-                    {companies.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} ({c.code}) - GST: {c.gstin}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                    SKU Product Received
-                  </label>
-                  <select
-                    value={inwardSkuId}
-                    onChange={(e) => {
-                      const nextSkuId = e.target.value;
-                      setInwardSkuId(nextSkuId);
-                      if (inwardLinkedPoId) {
-                        const matchedPo = (purchaseOrders || []).find((p) => p.id === inwardLinkedPoId);
-                        const poItem = matchedPo?.items?.find((it: any) => it.sku_id === nextSkuId);
-                        const submittedQty = poItem
-                          ? Math.max(0, Number(poItem.total_quantity ?? poItem.demanded_quantity) || 0)
-                          : 0;
-                        setInwardExpectedQty(submittedQty);
-                        setInwardActualQty(submittedQty);
-                      }
-                    }}
-                    className={`${THEME_CLASSES.select} w-full p-2.5 font-medium`}
-                  >
-                    {skus
-                      .filter((s) => !inwardCompanyId || s.company_id === inwardCompanyId)
-                      .map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name} ({s.code}) [Pack: {s.pack_size}]
-                        </option>
-                      ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                    Expected Qty {inwardLinkedPoId ? '(PO Submitted — Read-Only)' : '(as per Challan)'}
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={inwardExpectedQty === 0 && !inwardLinkedPoId ? '' : inwardExpectedQty}
-                    placeholder="0"
-                    readOnly={Boolean(inwardLinkedPoId)}
-                    onChange={(e) => {
-                      if (inwardLinkedPoId) return;
-                      const nextQty = Math.max(0, Number(e.target.value) || 0);
-                      setInwardExpectedQty(nextQty);
-                    }}
-                    className={`${THEME_CLASSES.input} w-full p-2.5 font-mono font-bold tabular-nums ${
-                      inwardLinkedPoId ? 'bg-muted text-fg-muted cursor-not-allowed' : ''
-                    }`}
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-success-fg mb-1 font-semibold">
-                    Actual Physical Counted Qty
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={inwardActualQty === 0 && !inwardLinkedPoId ? '' : inwardActualQty}
-                    placeholder="Enter actual qty"
-                    onChange={(e) => setInwardActualQty(Math.max(0, Number(e.target.value) || 0))}
-                    className={`${THEME_CLASSES.input} w-full p-2.5 !border-success-border font-mono font-bold text-sm tabular-nums`}
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                    Transit Variance (Actual - Expected)
-                  </label>
-                  <div
-                    className={`w-full p-2.5 rounded-xl font-mono font-bold text-sm border flex items-center justify-between tabular-nums ${
-                      inwardActualQty - inwardExpectedQty < 0
-                        ? 'bg-destructive-subtle text-destructive-fg border-destructive-border'
-                        : 'bg-success-subtle text-success-fg border-success-border'
-                    }`}
-                  >
-                    <span>{inwardActualQty - inwardExpectedQty} units</span>
-                    {inwardActualQty - inwardExpectedQty < 0 && (
-                      <span className="text-[10px] uppercase font-sans">Shortage</span>
-                    )}
+            return (
+              <div className={`${THEME_CLASSES.card} p-6 space-y-5`}>
+                <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-border">
+                  <div className="flex items-center gap-3">
+                    <div className="p-3 rounded-2xl bg-success-subtle text-success-fg border border-success-border">
+                      <ArrowDownRight size={22} />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-bold text-fg-emphasized">
+                        Manual Multi-SKU Inward Entry (Direct Challans &amp; Returns)
+                      </h3>
+                      <p className="text-xs text-fg-muted mt-0.5">
+                        Log multi-SKU direct challans, factory receipts, or returns into depot stock.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-info-subtle border border-info-border text-info-fg text-[11px] font-semibold">
+                    <MapPin size={13} className="shrink-0" />
+                    <span>Target Depot: {currentDepot ? `${currentDepot.name} (${currentDepot.code})` : 'None Selected'}</span>
                   </div>
                 </div>
-              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                    Factory Delivery Challan / LR #
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Enter challan or LR number"
-                    value={inwardChallanRef}
-                    onChange={(e) => setInwardChallanRef(e.target.value)}
-                    className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                    Transporter Vehicle #
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Enter vehicle registration #"
-                    value={inwardVehicleNo}
-                    onChange={(e) => setInwardVehicleNo(e.target.value)}
-                    className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
-                    required
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
-                  Inward Audit Notes & Dock Inspection Comments
-                </label>
-                <textarea
-                  rows={2}
-                  value={inwardNotes}
-                  onChange={(e) => setInwardNotes(e.target.value)}
-                  placeholder="Note any damaged outer cartons or seal verification..."
-                  className={`${THEME_CLASSES.input} w-full p-2.5`}
-                />
-              </div>
-
-              <div className="pt-3 border-t border-border flex items-center justify-end gap-3">
-                <button
-                  type="button"
-                  onClick={() => setActiveSubTab('SNAPSHOT')}
-                  className={THEME_CLASSES.buttonSecondary}
-                >
-                  Cancel
-                </button>
-                {isOrderPuncher ? (
-                  <span className={THEME_CLASSES.badgeInfo}>
-                    <Lock size={12} /> Stage 3 PO-Only — Depot Stock Read-Only
-                  </span>
-                ) : (
-                  <button
-                    type="submit"
-                    className={THEME_CLASSES.buttonSuccess}
-                  >
-                    <CheckCircle2 size={16} /> Log Inward & Update Depot Ledger
-                  </button>
+                {inwardError && (
+                  <div className="p-3 rounded-lg bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs flex items-center gap-2">
+                    <AlertTriangle size={14} className="shrink-0" />
+                    <span>{inwardError}</span>
+                  </div>
                 )}
+
+                <form onSubmit={handleInwardSubmit} className="space-y-5 text-xs">
+                  {/* PO Link & Principal Company Supplier */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
+                        Link Submitted Principal PO (optional — auto-fills all SKUs)
+                      </label>
+                      <select
+                        value={inwardLinkedPoId}
+                        onChange={(e) => {
+                          const poId = e.target.value;
+                          setInwardError(null);
+                          setInwardLinkedPoId(poId);
+                          const matchedPo = (purchaseOrders || []).find((p) => p.id === poId);
+                          if (matchedPo) {
+                            setInwardCompanyId(matchedPo.company_id);
+                            setInwardVehicleNo(matchedPo.vehicle_no || '');
+                            setInwardChallanRef(matchedPo.transporter_lr_no || '');
+                            const prefilledRows: ManualInwardRow[] = (matchedPo.items || []).map((it: any, i: number) => {
+                              const submittedQty = Math.max(
+                                0,
+                                Math.round(Number(it.total_quantity ?? it.demanded_quantity ?? 0) || 0)
+                              );
+                              return {
+                                rowId: `inw_po_${matchedPo.id}_${it.sku_id}_${i}`,
+                                skuId: it.sku_id,
+                                expectedQty: String(submittedQty),
+                                actualQty: String(submittedQty),
+                                varianceReason: '',
+                              };
+                            });
+                            setInwardRows(prefilledRows);
+                          } else {
+                            const currCompSkus = skus.filter((s) => s.company_id === inwardCompanyId);
+                            setInwardRows(
+                              currCompSkus.length > 0 ? [createManualInwardRow(currCompSkus[0].id)] : []
+                            );
+                          }
+                        }}
+                        className={`${THEME_CLASSES.select} w-full p-2.5 font-medium`}
+                      >
+                        <option value="">No PO linked (manual ad-hoc entry)</option>
+                        {sortNewestFirst(purchaseOrders.filter((po) => po.status !== 'INWARDED_AT_DEPOT')).map((po) => (
+                          <option key={po.id} value={po.id}>
+                            {po.po_number} · {po.company_name} ({po.items.length} SKUs · {po.total_quantity.toLocaleString('en-IN')} pcs)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
+                        Principal Company Supplier *
+                      </label>
+                      <select
+                        value={inwardCompanyId}
+                        onChange={(e) => {
+                          const newCompId = e.target.value;
+                          setInwardError(null);
+                          setInwardCompanyId(newCompId);
+                          setInwardLinkedPoId('');
+                          const nextCompSkus = skus.filter((s) => s.company_id === newCompId);
+                          setInwardRows(
+                            nextCompSkus.length > 0 ? [createManualInwardRow(nextCompSkus[0].id)] : []
+                          );
+                        }}
+                        className={`${THEME_CLASSES.select} w-full p-2.5 font-medium`}
+                      >
+                        {companies.length === 0 && (
+                          <option value="">No companies loaded</option>
+                        )}
+                        {companies.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name} ({c.code}){c.gstin ? ` - GST: ${c.gstin}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {isPoLinked && (
+                    <div className="p-2.5 rounded-lg bg-info-subtle border border-info-border text-info-fg text-[11px] flex items-center gap-2">
+                      <AlertCircle size={14} className="shrink-0" />
+                      <span>
+                        Linked to a submitted Principal PO. Submitting will dock this PO through the official workflow and mark it <strong>INWARDED_AT_DEPOT</strong>.
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Multi-SKU Line-Item Table */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-fg-muted">
+                        SKU Line Items ({inwardRows.length})
+                      </span>
+                      <span className="text-[11px] text-fg-subtle">
+                        {companySkus.length} catalog SKU{companySkus.length === 1 ? '' : 's'} available for selected company
+                      </span>
+                    </div>
+
+                    {companySkus.length === 0 ? (
+                      <div className="p-6 text-center rounded-xl border border-dashed border-border bg-muted text-fg-subtle text-xs">
+                        No SKUs are registered for the selected Principal Company.
+                      </div>
+                    ) : inwardRows.length === 0 ? (
+                      <div className="p-6 text-center rounded-xl border border-dashed border-border bg-muted text-fg-subtle text-xs space-y-2">
+                        <div>No SKU rows added yet.</div>
+                        {!isPoLinked && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (remainingUnselectedSkus.length > 0) {
+                                setInwardRows([createManualInwardRow(remainingUnselectedSkus[0].id)]);
+                              }
+                            }}
+                            className={THEME_CLASSES.buttonSecondary}
+                          >
+                            <Plus size={13} /> Add First SKU
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className={THEME_CLASSES.tableWrapper}>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className={THEME_CLASSES.tableHeadRow}>
+                                <th className="py-2.5 px-3 min-w-[230px]">SKU Product</th>
+                                <th className="py-2.5 px-3 text-right w-32">Expected Qty</th>
+                                <th className="py-2.5 px-3 text-right w-32">Actual Counted</th>
+                                <th className="py-2.5 px-3 text-center w-32">Transit Variance</th>
+                                <th className="py-2.5 px-3 min-w-[190px]">Variance Reason</th>
+                                <th className="py-2.5 px-2 text-center w-10"></th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-border text-fg">
+                              {inwardRows.map((row) => {
+                                const expNum = row.expectedQty.trim() === '' ? 0 : Math.max(0, Math.round(Number(row.expectedQty) || 0));
+                                const actNum = row.actualQty.trim() === '' ? 0 : Math.max(0, Math.round(Number(row.actualQty) || 0));
+                                const variance = actNum - expNum;
+                                const hasVariance = variance !== 0;
+
+                                return (
+                                  <tr key={row.rowId} className={THEME_CLASSES.tableRow}>
+                                    <td className="py-2 px-3">
+                                      <select
+                                        value={row.skuId}
+                                        disabled={isPoLinked}
+                                        onChange={(e) => {
+                                          const nextSkuId = e.target.value;
+                                          setInwardError(null);
+                                          setInwardRows((prev) =>
+                                            prev.map((r) => (r.rowId === row.rowId ? { ...r, skuId: nextSkuId } : r))
+                                          );
+                                        }}
+                                        className={`${THEME_CLASSES.select} w-full !py-1.5 font-medium ${
+                                          isPoLinked ? 'bg-muted text-fg-muted cursor-not-allowed' : ''
+                                        }`}
+                                      >
+                                        {companySkus.map((s) => {
+                                          const takenElsewhere =
+                                            s.id !== row.skuId && selectedSkuIdSet.has(s.id);
+                                          return (
+                                            <option key={s.id} value={s.id} disabled={takenElsewhere}>
+                                              {s.name} ({s.code}){s.pack_size ? ` [${s.pack_size}]` : ''}
+                                              {takenElsewhere ? ' (Already added)' : ''}
+                                            </option>
+                                          );
+                                        })}
+                                      </select>
+                                    </td>
+                                    <td className="py-2 px-3 text-right">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        value={row.expectedQty}
+                                        placeholder="0"
+                                        readOnly={isPoLinked}
+                                        onChange={(e) => {
+                                          if (isPoLinked) return;
+                                          const val = e.target.value;
+                                          if (val !== '' && Number(val) < 0) return;
+                                          setInwardError(null);
+                                          setInwardRows((prev) =>
+                                            prev.map((r) => (r.rowId === row.rowId ? { ...r, expectedQty: val } : r))
+                                          );
+                                        }}
+                                        className={`${THEME_CLASSES.input} w-24 text-right font-mono font-semibold tabular-nums !py-1.5 ${
+                                          isPoLinked ? 'bg-muted text-fg-muted cursor-not-allowed' : ''
+                                        }`}
+                                      />
+                                    </td>
+                                    <td className="py-2 px-3 text-right">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        value={row.actualQty}
+                                        placeholder="0"
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          if (val !== '' && Number(val) < 0) return;
+                                          setInwardError(null);
+                                          setInwardRows((prev) =>
+                                            prev.map((r) => (r.rowId === row.rowId ? { ...r, actualQty: val } : r))
+                                          );
+                                        }}
+                                        className={`${THEME_CLASSES.input} w-24 text-right font-mono font-bold tabular-nums !py-1.5 !border-success-border`}
+                                      />
+                                    </td>
+                                    <td className="py-2 px-3 text-center whitespace-nowrap">
+                                      {variance === 0 ? (
+                                        <span className={`${THEME_CLASSES.badgeSuccess} tabular-nums`}>Matched</span>
+                                      ) : variance < 0 ? (
+                                        <span className={`${THEME_CLASSES.badgeAlert} font-mono tabular-nums`}>
+                                          {variance} Short
+                                        </span>
+                                      ) : (
+                                        <span className={`${THEME_CLASSES.badgePending} font-mono tabular-nums`}>
+                                          +{variance} Excess
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-2 px-3">
+                                      {hasVariance ? (
+                                        <input
+                                          type="text"
+                                          value={row.varianceReason}
+                                          onChange={(e) => {
+                                            const val = e.target.value;
+                                            setInwardError(null);
+                                            setInwardRows((prev) =>
+                                              prev.map((r) => (r.rowId === row.rowId ? { ...r, varianceReason: val } : r))
+                                            );
+                                          }}
+                                          placeholder="Required: short/damage/excess reason"
+                                          className={`${THEME_CLASSES.input} w-full !py-1.5 ${
+                                            !row.varianceReason.trim() ? '!border-warning-border' : ''
+                                          }`}
+                                          required
+                                        />
+                                      ) : (
+                                        <span className="text-[11px] text-fg-subtle">No variance</span>
+                                      )}
+                                    </td>
+                                    <td className="py-2 px-2 text-center">
+                                      {!isPoLinked && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setInwardError(null);
+                                            setInwardRows((prev) => prev.filter((r) => r.rowId !== row.rowId));
+                                          }}
+                                          className="p-1.5 rounded-md text-fg-subtle hover:text-destructive-fg hover:bg-destructive-subtle transition-colors cursor-pointer"
+                                          title="Remove SKU row"
+                                          aria-label="Remove SKU row"
+                                        >
+                                          <Trash2 size={14} />
+                                        </button>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {!isPoLinked && companySkus.length > 0 && (
+                      <div className="flex items-center justify-between pt-1">
+                        <button
+                          type="button"
+                          disabled={remainingUnselectedSkus.length === 0}
+                          onClick={() => {
+                            if (remainingUnselectedSkus.length === 0) return;
+                            setInwardError(null);
+                            setInwardRows((prev) => [
+                              ...prev,
+                              createManualInwardRow(remainingUnselectedSkus[0].id),
+                            ]);
+                          }}
+                          className={`${THEME_CLASSES.buttonSecondary} gap-1.5`}
+                        >
+                          <Plus size={14} /> Add Another SKU
+                        </button>
+                        {remainingUnselectedSkus.length === 0 && (
+                          <span className="text-[11px] text-fg-subtle">
+                            All catalog SKUs for this company are already added.
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Document & Proof Metadata Bar */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-2 border-t border-border">
+                    <div>
+                      <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
+                        Challan / Invoice Ref No. {!isPoLinked && '*'}
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g., CH-2026-0412"
+                        value={inwardChallanRef}
+                        onChange={(e) => {
+                          setInwardError(null);
+                          setInwardChallanRef(e.target.value);
+                        }}
+                        className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
+                        required={!isPoLinked}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
+                        Vehicle Number
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g., DL-01-AB-1234"
+                        value={inwardVehicleNo}
+                        onChange={(e) => setInwardVehicleNo(e.target.value)}
+                        className={`${THEME_CLASSES.input} w-full p-2.5 font-mono`}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
+                        Challan / Seal Photo (Optional)
+                      </label>
+                      <label className="flex items-center gap-2 px-3 py-2.5 rounded-lg bg-muted border border-border-strong text-fg-muted hover:text-fg-emphasized cursor-pointer transition-colors">
+                        <Upload size={14} className="shrink-0" />
+                        <span className="truncate">
+                          {inwardChallanPhoto
+                            ? 'Challan photo attached (click to replace)'
+                            : 'Upload challan / seal photo'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (!file) return;
+                            const reader = new FileReader();
+                            reader.onload = () => {
+                              if (typeof reader.result === 'string') setInwardChallanPhoto(reader.result);
+                            };
+                            reader.readAsDataURL(file);
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-fg-muted mb-1 font-semibold">
+                      Notes / Dock Inspection Remarks (Optional)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={inwardNotes}
+                      onChange={(e) => setInwardNotes(e.target.value)}
+                      placeholder="Note any damaged outer cartons, seal verification, or return references..."
+                      className={`${THEME_CLASSES.input} w-full p-2.5`}
+                    />
+                  </div>
+
+                  {/* Live Batch Summary Footer & Submit CTA */}
+                  <div className="pt-3 border-t border-border flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
+                      <div>
+                        <span className="text-fg-subtle">SKUs: </span>
+                        <strong className="font-mono text-fg-emphasized">{inwardRows.length}</strong>
+                      </div>
+                      <div>
+                        <span className="text-fg-subtle">Expected: </span>
+                        <strong className="font-mono text-fg-emphasized">
+                          {totalExpectedPcs.toLocaleString('en-IN')} pcs
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-fg-subtle">Actual: </span>
+                        <strong className="font-mono text-success-fg">
+                          {totalActualPcs.toLocaleString('en-IN')} pcs
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-fg-subtle">Net Variance: </span>
+                        <strong
+                          className={`font-mono ${
+                            netVariancePcs < 0
+                              ? 'text-destructive-fg'
+                              : netVariancePcs > 0
+                              ? 'text-warning-fg'
+                              : 'text-success-fg'
+                          }`}
+                        >
+                          {netVariancePcs > 0 ? `+${netVariancePcs}` : netVariancePcs} pcs
+                        </strong>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setActiveSubTab('SNAPSHOT')}
+                        className={THEME_CLASSES.buttonSecondary}
+                      >
+                        Cancel
+                      </button>
+                      {isOrderPuncher ? (
+                        <span className={THEME_CLASSES.badgeInfo}>
+                          <Lock size={12} /> Stage 3 PO-Only — Depot Stock Read-Only
+                        </span>
+                      ) : (
+                        <button
+                          type="submit"
+                          className={THEME_CLASSES.buttonSuccess}
+                        >
+                          <CheckCircle2 size={16} /> Submit &amp; Inward All SKUs
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </form>
               </div>
-            </form>
-          </div>
+            );
+          })()}
         </div>
       )}
 

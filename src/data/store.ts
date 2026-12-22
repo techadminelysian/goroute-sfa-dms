@@ -35,6 +35,7 @@ import {
   AssetMovementType,
   SalesRepRemittanceEntry,
   InwardReceipt,
+  InwardReceiptItem,
   DispatchAllocation,
   StockTransfer,
   CfsMarginLedgerEntry,
@@ -5566,6 +5567,282 @@ export const useAppStore = () => {
       saveWorkflowNotificationsToFirestore(inwardNotifs);
 
       persist();
+    },
+
+    // Pillar 4 (Manual Multi-SKU): Log Unlinked Direct Challan / Return Inward Batch
+    recordManualInwardBatch: (params: {
+      tenantId?: string;
+      dispatchPointId: string;
+      dispatchPointName?: string | null;
+      companyId: string;
+      companyName: string;
+      companyCode?: string;
+      challanRef: string;
+      vehicleNo?: string;
+      notes?: string;
+      proofImageUrl?: string;
+      performedByUserId: string;
+      dispatcherName?: string;
+      items: Array<{
+        skuId: string;
+        expectedQty: number;
+        actualQty: number;
+        varianceReason?: string;
+      }>;
+    }): {
+      success: boolean;
+      referenceDocId: string;
+      receiptId?: string;
+      entriesCreated: number;
+      totalExpected: number;
+      totalActual: number;
+      netVariance: number;
+      error?: string;
+    } => {
+      const effectiveTenantId = params.tenantId || memoryStore.activeTenantId || 'tenant_ms_enterprises';
+      const dispatchPointId = (params.dispatchPointId || '').trim();
+      const companyId = (params.companyId || '').trim();
+
+      if (!dispatchPointId) {
+        return {
+          success: false,
+          referenceDocId: '',
+          entriesCreated: 0,
+          totalExpected: 0,
+          totalActual: 0,
+          netVariance: 0,
+          error: 'Target Dispatch Point is required before logging inward stock.',
+        };
+      }
+      if (!companyId) {
+        return {
+          success: false,
+          referenceDocId: '',
+          entriesCreated: 0,
+          totalExpected: 0,
+          totalActual: 0,
+          netVariance: 0,
+          error: 'Principal Company Supplier is required.',
+        };
+      }
+
+      const validItems = (params.items || [])
+        .map((it) => {
+          const rawExp = Number(it.expectedQty);
+          const rawAct = Number(it.actualQty);
+          return {
+            skuId: (it.skuId || '').trim(),
+            expectedQty: Number.isFinite(rawExp) ? Math.max(0, Math.round(rawExp)) : 0,
+            actualQty: Number.isFinite(rawAct) ? Math.max(0, Math.round(rawAct)) : 0,
+            varianceReason: (it.varianceReason || '').trim(),
+          };
+        })
+        .filter((it) => Boolean(it.skuId) && (it.actualQty > 0 || it.expectedQty > 0));
+
+      if (validItems.length === 0) {
+        return {
+          success: false,
+          referenceDocId: '',
+          entriesCreated: 0,
+          totalExpected: 0,
+          totalActual: 0,
+          netVariance: 0,
+          error: 'Add at least one SKU row with expected or actual quantity greater than 0.',
+        };
+      }
+
+      const nowMs = Date.now();
+      const timestamp = new Date(nowMs).toISOString();
+      const companyCode = (params.companyCode || 'MAN').trim() || 'MAN';
+      const referenceDocId =
+        params.challanRef.trim() || `CH-${companyCode}-${String(nowMs).slice(-4)}`;
+      const vehicleNo = (params.vehicleNo || '').trim() || 'Manual Delivery';
+      const effectiveActorId =
+        (params.performedByUserId || '').trim() ||
+        memoryStore.currentUserId ||
+        currentUser?.id ||
+        'system';
+      const effectiveDispatcherName =
+        (params.dispatcherName || '').trim() ||
+        currentUser?.name ||
+        'Depot Inward Dock';
+      const customNotes = (params.notes || '').trim();
+
+      const newLedgerEntries: StockLedgerEntry[] = [];
+      const receiptItems: InwardReceiptItem[] = [];
+      const varianceReasonsSet = new Set<string>();
+
+      let totalExpected = 0;
+      let totalActual = 0;
+      let totalAmount = 0;
+      let varianceSkuCount = 0;
+
+      validItems.forEach((item, idx) => {
+        const varianceQty = item.actualQty - item.expectedQty;
+        totalExpected += item.expectedQty;
+        totalActual += item.actualQty;
+
+        if (varianceQty !== 0) {
+          varianceSkuCount += 1;
+          if (item.varianceReason) varianceReasonsSet.add(item.varianceReason);
+        }
+
+        const matchedSku = (memoryStore.skus || []).find((s) => s.id === item.skuId);
+        const unitPurchasePrice =
+          Number(matchedSku?.landing_price ?? matchedSku?.pts ?? matchedSku?.ptr ?? 0) || 0;
+        const lineAmount = Number((item.actualQty * unitPurchasePrice).toFixed(2));
+        totalAmount += lineAmount;
+
+        const varianceNote =
+          varianceQty !== 0
+            ? ` Variance: ${varianceQty > 0 ? `+${varianceQty}` : varianceQty} units (${
+                item.varianceReason || 'Manual inward variance recorded'
+              }).`
+            : '';
+        const entryNotes = `Manual Stock Inward #${referenceDocId} (${params.companyName}).${varianceNote}${
+          customNotes ? ` Note: ${customNotes}` : ''
+        }`;
+
+        const entry: StockLedgerEntry = {
+          id: `stk_inward_${nowMs}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+          tenant_id: effectiveTenantId,
+          dispatch_point_id: dispatchPointId,
+          company_id: companyId,
+          sku_id: item.skuId,
+          entry_type: 'INWARD',
+          quantity: item.actualQty,
+          expected_quantity: item.expectedQty,
+          variance_quantity: varianceQty,
+          variance_reason:
+            varianceQty !== 0
+              ? item.varianceReason || 'Manual inward variance recorded'
+              : undefined,
+          reference_doc_type: 'INWARD_CHALLAN',
+          reference_doc_id: referenceDocId,
+          vehicle_number: vehicleNo,
+          timestamp,
+          performed_by_user_id: effectiveActorId,
+          dispatcher_name: effectiveDispatcherName,
+          notes: entryNotes,
+          ack_status: 'RECEIVED',
+          ack_type: 'PAPER_PHOTO',
+          ack_by_user_name: effectiveDispatcherName,
+          ack_timestamp: timestamp,
+          proof_image_url: params.proofImageUrl || undefined,
+        };
+        newLedgerEntries.push(entry);
+
+        receiptItems.push({
+          sku_id: item.skuId,
+          sku_code: matchedSku?.code || '',
+          sku_name: matchedSku?.name || item.skuId,
+          pack_size: matchedSku?.pack_size || '',
+          expected_quantity: item.expectedQty,
+          received_quantity: item.actualQty,
+          purchase_price: unitPurchasePrice,
+          total_amount: lineAmount,
+          variance_reason: varianceQty !== 0 ? (item.varianceReason || null) : null,
+        });
+      });
+
+      const netVariance = totalActual - totalExpected;
+
+      // Prepend all batch entries and save to Firestore stock_ledger
+      memoryStore.stockLedger = [...newLedgerEntries, ...(memoryStore.stockLedger || [])];
+      if (isFirebaseConfigured()) {
+        newLedgerEntries.forEach((entry) => {
+          saveRecordToFirestore(COLLECTIONS.STOCK_LEDGER, entry.id, entry);
+        });
+      }
+
+      // Write mirrored standalone InwardReceipt manifest
+      const resolvedDp = (memoryStore.dispatchPoints || []).find((dp) => dp.id === dispatchPointId);
+      const receiptId = `inw_man_${nowMs}`;
+      const manualReceipt: InwardReceipt = {
+        id: receiptId,
+        tenant_id: effectiveTenantId,
+        dispatch_point_id: dispatchPointId,
+        dispatch_point_name: params.dispatchPointName || resolvedDp?.name || null,
+        po_id: '',
+        po_number: referenceDocId,
+        company_id: companyId,
+        company_name: params.companyName,
+        company_code: companyCode,
+        status: 'INWARDED',
+        items: receiptItems,
+        total_quantity: totalExpected,
+        total_received_quantity: totalActual,
+        total_amount: Number(totalAmount.toFixed(2)),
+        linked_order_ids: [],
+        transporter_lr_no: referenceDocId,
+        vehicle_no: params.vehicleNo?.trim() || null,
+        challan_photo_url: params.proofImageUrl || null,
+        proof_image_url: params.proofImageUrl || null,
+        created_at: timestamp,
+        updated_at: timestamp,
+      };
+      memoryStore.inwardReceipts = [manualReceipt, ...(memoryStore.inwardReceipts || [])];
+      if (isFirebaseConfigured()) {
+        saveRecordToFirestore(COLLECTIONS.INWARD_RECEIPTS, manualReceipt.id, manualReceipt);
+      }
+
+      // Emit workflow notifications
+      const inwardNotifs: WorkflowNotification[] = [
+        {
+          id: `notif_inward_man_${nowMs}`,
+          timestamp,
+          created_at: timestamp,
+          tenant_id: effectiveTenantId,
+          title: `Manual Stock Inward Logged (${params.companyName})`,
+          message: `Challan #${referenceDocId}: ${validItems.length} SKU(s) inwarded (${totalActual} / ${totalExpected} units) into ${
+            manualReceipt.dispatch_point_name || 'depot'
+          } inventory by ${effectiveDispatcherName}.`,
+          type: 'INWARD_COMPLETED',
+          target_roles: ['DISPATCHER', 'ORDER_PUNCHER', 'BILLING', 'ADMIN'],
+          related_entity_id: referenceDocId,
+          related_entity_type: 'STOCK_LEDGER',
+          company_name: params.companyName,
+          dispatch_point_id: dispatchPointId,
+          is_read: false,
+        },
+      ];
+      if (varianceSkuCount > 0) {
+        const varLabel = netVariance > 0 ? `+${netVariance}` : `${netVariance}`;
+        const combinedReason =
+          Array.from(varianceReasonsSet).join(', ') || 'Manual inward variance recorded';
+        inwardNotifs.push({
+          id: `notif_inward_man_var_${nowMs}`,
+          timestamp,
+          created_at: timestamp,
+          tenant_id: effectiveTenantId,
+          title: `Manual Inward Variance (${varLabel} units) · #${referenceDocId}`,
+          message: `${params.companyName} Challan #${referenceDocId}: ${varianceSkuCount} SKU(s) adjusted (${totalActual} received vs ${totalExpected} expected). Reason: ${combinedReason}.`,
+          type: 'INWARD_VARIANCE_LOGGED',
+          target_roles: ['ADMIN', 'SUB_ADMIN'],
+          related_entity_id: referenceDocId,
+          related_entity_type: 'STOCK_LEDGER',
+          company_name: params.companyName,
+          dispatch_point_id: dispatchPointId,
+          is_read: false,
+        });
+      }
+      memoryStore.workflowNotifications = [
+        ...inwardNotifs,
+        ...(memoryStore.workflowNotifications || []),
+      ];
+      saveWorkflowNotificationsToFirestore(inwardNotifs);
+
+      persist();
+
+      return {
+        success: true,
+        referenceDocId,
+        receiptId,
+        entriesCreated: newLedgerEntries.length,
+        totalExpected,
+        totalActual,
+        netVariance,
+      };
     },
 
     // Inter-Depot Closing Stock Transfer (Spoke Depot -> Central Hub OFC-01)

@@ -24,6 +24,7 @@ import {
 } from '../../utils/salesRepMetrics';
 import { resolveDisplayUserCode } from '../../utils/userCode';
 import { formatBestISTDateTime, sortNewestFirst } from '../../utils/dateFormat';
+import { formatINR } from '../../utils/currency';
 import { TestRunnerModal } from '../common/TestRunnerModal';
 import { TablePagination, AllowedPageSize } from '../common/TablePagination';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
@@ -53,6 +54,7 @@ import {
   Plus,
   Trash2,
   X,
+  MoreVertical,
 } from 'lucide-react';
 
 interface BEVerificationDashboardProps {
@@ -89,6 +91,25 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
   const [ordersPage, setOrdersPage] = useState<number>(1);
   const [ordersPageSize, setOrdersPageSize] = useState<AllowedPageSize>(20);
   const [expandedOrderIds, setExpandedOrderIds] = useState<Record<string, boolean>>({});
+  const [openActionMenuOrderId, setOpenActionMenuOrderId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!openActionMenuOrderId) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('[data-verify-order-action-menu]')) return;
+      setOpenActionMenuOrderId(null);
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpenActionMenuOrderId(null);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [openActionMenuOrderId]);
 
   // Full SKU Line-Item Amendment & Approval Modal
   const [activeAmendingOrder, setActiveAmendingOrder] = useState<Order | null>(null);
@@ -875,7 +896,19 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
         </div>
       ) : (
         <div className="space-y-3">
-          <div className={`${THEME_CLASSES.card} overflow-hidden divide-y divide-border`}>
+          <div className={`${THEME_CLASSES.card} divide-y divide-border`}>
+            {/* Sticky Table Header Row (Identical Grid Columns to Collapsed Rows) */}
+            <div
+              className="sticky top-0 z-10 grid grid-cols-[32px_2.3fr_1.3fr_1.3fr_190px] items-center gap-3 px-4 py-2.5 bg-muted border-b border-border rounded-t-xl text-[10px] font-bold uppercase tracking-wider text-fg-subtle select-none"
+              role="row"
+            >
+              <div aria-hidden="true" />
+              <div className="min-w-0 truncate">Order &amp; Raiser</div>
+              <div className="min-w-0 truncate">Value &amp; Volume</div>
+              <div className="min-w-0 truncate">Credit Status</div>
+              <div className="text-right">Actions</div>
+            </div>
+
             {paginatedOrders.map((ord, idx) => {
               const retailer = retailers.find((r) => r.id === ord.retailer_id);
               const distributorObj = distributors.find((d) => d.id === ord.retailer_id);
@@ -903,13 +936,16 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
               const isPendingVerification = isPrePoEditable && !isVerified && !isCancelled && !isInvoiced && !['DISPATCHED', 'DELIVERED'].includes(ord.status);
               const isUnassigned = isOrderUnassignedToAnyBE(ord, users, distributors);
               const raiserRole = resolveEffectiveOrderSourceRole(ord, users, distributors);
-              const raiserCreatorUser = users.find(
-                (u) =>
-                  u.id === ord.created_by_user_id ||
-                  (raiserRole === 'COMMISSION_AGENT' && u.id === ord.commission_agent_id)
-              );
+              const raiserCreatorUser =
+                (raiserRole === 'COMMISSION_AGENT' && ord.commission_agent_id
+                  ? users.find((u) => u.id === ord.commission_agent_id)
+                  : undefined) ||
+                users.find((u) => u.id === ord.created_by_user_id);
               const partyUser =
-                users.find((u) => u.id === ord.retailer_id || u.distributor_id === ord.retailer_id) ||
+                (raiserRole === 'COMMISSION_AGENT' && ord.commission_agent_id
+                  ? users.find((u) => u.id === ord.commission_agent_id)
+                  : undefined) ||
+                users.find((u) => u.id === ord.retailer_id || (u.distributor_id && u.distributor_id === ord.retailer_id)) ||
                 raiserCreatorUser;
               const displayUserCode = partyUser
                 ? resolveDisplayUserCode(partyUser, '')
@@ -919,24 +955,12 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                 (raiserRole === 'COMMISSION_AGENT' ? ord.commission_agent_name : undefined) ||
                 raiserCreatorUser?.name ||
                 (raiserRole === 'SALES_EXECUTIVE' ? 'Sales Rep' : raiserRole === 'DISTRIBUTOR' ? ord.retailer_name_raw : 'Raiser');
+              const displayRaiserLabel = resolvedRaiserName || ord.retailer_name_raw || 'Order Raiser';
               const isOverCredit = exposure.creditTracked !== false && exposure.isExceeded;
               const isExpanded = Boolean(expandedOrderIds[ord.id]);
-
-              const orderCompanyIds = Array.from(
-                new Set([
-                  ...(ord.lines || []).map((l) => getEffectiveLineCompanyId(l, ord, skus)).filter(Boolean),
-                  ...(ord.company_id ? [ord.company_id] : []),
-                ])
-              );
-              const companyNames = orderCompanyIds
-                .map((cid) => companies.find((c) => c.id === cid)?.name || companies.find((c) => c.id === cid)?.code)
-                .filter((n): n is string => Boolean(n));
-              const companyLabel =
-                companyNames.length === 0
-                  ? 'Unmapped Company'
-                  : companyNames.length === 1
-                    ? companyNames[0]
-                    : `${companyNames[0]} +${companyNames.length - 1}`;
+              const isActionMenuOpen = openActionMenuOrderId === ord.id;
+              const isLastRow = idx === paginatedOrders.length - 1;
+              const openMenuUpward = paginatedOrders.length >= 3 && idx >= paginatedOrders.length - 2;
 
               const totalUnits = (ord.lines || []).reduce(
                 (sum, l) => sum + (Number(l.verified_quantity ?? l.quantity) || 0),
@@ -949,9 +973,9 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                   key={`${ord.id || ord.order_number}_${idx}`}
                   className={`transition-colors ${
                     isCancelled ? 'opacity-65 bg-surface' : 'bg-surface'
-                  }`}
+                  } ${isLastRow ? 'rounded-b-xl' : ''}`}
                 >
-                  {/* Default-Collapsed Summary Row (Click Row or Toggle to Expand) */}
+                  {/* Default-Collapsed Summary Row (Strict 5-Column Grid, Click Row or Chevron to Expand) */}
                   <div
                     role="button"
                     tabIndex={0}
@@ -962,173 +986,192 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                         toggleOrderExpanded(ord.id);
                       }
                     }}
-                    className={`px-4 py-3 flex flex-wrap xl:flex-nowrap items-center gap-3 cursor-pointer hover:bg-muted/50 transition-colors ${
+                    className={`group grid grid-cols-[32px_2.3fr_1.3fr_1.3fr_190px] items-center gap-3 px-4 py-2.5 min-h-[64px] cursor-pointer hover:bg-muted/50 transition-colors ${
                       isExpanded ? 'bg-muted/40 border-b border-border' : ''
-                    }`}
+                    } ${isLastRow && !isExpanded ? 'rounded-b-xl' : ''}`}
                   >
-                    {/* Expand/Collapse Caret */}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleOrderExpanded(ord.id);
-                      }}
-                      className="p-1.5 rounded-lg border border-border bg-muted text-fg-muted hover:text-fg-emphasized hover:border-border-strong transition-colors shrink-0 cursor-pointer"
-                      title={isExpanded ? 'Collapse items' : 'Expand / View Items'}
-                      aria-expanded={isExpanded}
-                    >
-                      {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                    </button>
+                    {/* Spacer / Expand-Collapse Chevron (32px) */}
+                    <div className="flex items-center justify-center">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleOrderExpanded(ord.id);
+                        }}
+                        className="w-7 h-7 flex items-center justify-center rounded-lg border border-border bg-muted text-fg-muted hover:text-fg-emphasized hover:border-border-strong transition-colors shrink-0 cursor-pointer"
+                        title={isExpanded ? 'Collapse items' : 'Expand / View Items'}
+                        aria-expanded={isExpanded}
+                      >
+                        {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      </button>
+                    </div>
 
-                    {/* Left Section: Order # + Status on Line 1, Party / Raiser + Code + Date on Line 2 */}
-                    <div className="min-w-[260px] flex-1">
-                      <div className="flex items-center gap-2 min-w-0">
+                    {/* Column 1: Order & Raiser (Strict 2-Line Layout) */}
+                    <div className="min-w-0 flex flex-col justify-center">
+                      <div className="flex items-center gap-1.5 flex-nowrap min-w-0 overflow-hidden">
                         <span className="font-mono font-bold text-fg-emphasized text-xs whitespace-nowrap shrink-0">
                           {ord.order_number}
                         </span>
                         <span
                           className={`${
-                            isOverCredit && !isVerified && !isCancelled
-                              ? THEME_CLASSES.badgeAlert
+                            ord.status === 'PENDING_VERIFICATION'
+                              ? 'inline-flex items-center rounded-md border border-warning-border bg-warning-subtle text-warning-fg font-semibold'
                               : getStatusBadgeClasses(ord.status)
                           } text-[10px] px-1.5 py-0.5 leading-tight whitespace-nowrap shrink-0`}
                         >
                           {ord.status === 'PENDING_VERIFICATION' ? 'PENDING VERIFICATION' : ord.status.replace(/_/g, ' ')}
                         </span>
+                        {ord.order_invoicing_type && (
+                          <span
+                            className={`inline-flex items-center rounded-md border text-[10px] font-semibold px-1.5 py-0.5 leading-tight whitespace-nowrap shrink-0 ${
+                              ord.order_invoicing_type === 'REGISTERED_GST'
+                                ? 'bg-brand-subtle text-brand-fg border-brand-border'
+                                : 'bg-warning-subtle text-warning-fg border-warning-border'
+                            }`}
+                          >
+                            {ord.order_invoicing_type === 'REGISTERED_GST' ? 'GST' : 'Cash'}
+                          </span>
+                        )}
                         {ord.is_locked && (
                           <Lock size={11} className="text-success-fg shrink-0" />
                         )}
                       </div>
-                      <div className="text-[11px] text-fg-muted flex items-center gap-1.5 mt-1 min-w-0 flex-wrap">
-                        <span className="font-semibold text-fg-emphasized truncate max-w-[180px]" title={ord.retailer_name_raw}>
-                          {ord.retailer_name_raw}
+                      <div className="text-[11px] text-fg-muted flex items-center gap-1.5 mt-0.5 min-w-0 whitespace-nowrap overflow-hidden">
+                        <span className="font-semibold text-fg-emphasized truncate" title={displayRaiserLabel}>
+                          {displayRaiserLabel}
                         </span>
-                        {resolvedRaiserName && resolvedRaiserName !== ord.retailer_name_raw && (
+                        {displayUserCode && (
                           <>
                             <span className="text-fg-subtle shrink-0">•</span>
-                            <span className="truncate max-w-[120px]" title={resolvedRaiserName}>
-                              {resolvedRaiserName}
-                            </span>
+                            <span className="font-mono text-fg-muted shrink-0">{displayUserCode}</span>
                           </>
                         )}
-                        {displayUserCode && (
-                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-brand-subtle text-brand-fg border border-brand-border whitespace-nowrap shrink-0">
-                            {displayUserCode}
-                          </span>
-                        )}
                         <span className="text-fg-subtle shrink-0">•</span>
-                        <span className="whitespace-nowrap shrink-0 tabular-nums">{formatBestISTDateTime([ord.created_at, ord.order_date])}</span>
-                        {ord.order_invoicing_type && (
-                          <span
-                            className={`font-semibold whitespace-nowrap shrink-0 ${
-                              ord.order_invoicing_type === 'REGISTERED_GST' ? 'text-brand-fg' : 'text-warning-fg'
-                            }`}
-                          >
-                            • {ord.order_invoicing_type === 'REGISTERED_GST' ? 'GST' : 'Cash'}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Middle Section: Principal Company & Single-Line Amount + SKU/Pcs */}
-                    <div className="min-w-[230px] xl:w-[270px] shrink-0">
-                      <div className="text-xs font-medium text-fg-emphasized flex items-center gap-1.5 min-w-0">
-                        <Building size={12} className="text-info-fg shrink-0" />
-                        <span className="truncate" title={companyLabel}>{companyLabel}</span>
-                      </div>
-                      <div className="text-[11px] font-mono tabular-nums mt-1 flex items-center gap-1.5 whitespace-nowrap">
-                        <span className="font-bold text-fg-emphasized">
-                          ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
-                        </span>
-                        <span className="text-fg-subtle">•</span>
-                        <span className="text-fg-muted">
-                          {skuCount} SKUs • {totalUnits} pcs
+                        <span className="text-fg-subtle whitespace-nowrap shrink-0 tabular-nums">
+                          {formatBestISTDateTime([ord.created_at, ord.order_date])}
                         </span>
                       </div>
                     </div>
 
-                    {/* Right Section: Credit Status & Compact Action Buttons */}
+                    {/* Column 2: Value & Volume (2-Line, No Principal Company Name) */}
+                    <div className="min-w-0 flex flex-col justify-center">
+                      <div className="font-mono font-bold text-xs text-fg-emphasized tabular-nums whitespace-nowrap">
+                        {formatINR(ord.total_amount)}
+                      </div>
+                      <div className="text-[11px] text-fg-muted group-hover:text-brand-fg transition-colors whitespace-nowrap mt-0.5 tabular-nums">
+                        {skuCount} {skuCount === 1 ? 'SKU' : 'SKUs'} • {totalUnits} pcs
+                      </div>
+                    </div>
+
+                    {/* Column 3: Credit Status (Single Aligned Pill) */}
+                    <div className="min-w-0 flex items-center">
+                      {exposure.creditTracked === false ? (
+                        <span className={`${THEME_CLASSES.badgeInfo} whitespace-nowrap`}>No Credit Gate</span>
+                      ) : isOverCredit ? (
+                        <span className={`${THEME_CLASSES.badgeAlert} font-mono tabular-nums whitespace-nowrap`}>
+                          Over Limit (-{formatINR(exposure.fundShortage)})
+                        </span>
+                      ) : (
+                        <span className={`${THEME_CLASSES.badgeSuccess} whitespace-nowrap`}>
+                          Credit Safe
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Column 4: Actions (190px Right-Aligned Flex) */}
                     <div
-                      className="ml-auto flex items-center gap-2 shrink-0 flex-wrap sm:flex-nowrap"
+                      className="flex items-center justify-end gap-1"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="shrink-0">
-                        {exposure.creditTracked === false ? (
-                          <span className={`${THEME_CLASSES.badgeInfo} whitespace-nowrap`}>No Credit Gate</span>
-                        ) : isOverCredit ? (
-                          <span className={`${THEME_CLASSES.badgeAlert} whitespace-nowrap`}>
-                            Over Limit (-₹{exposure.fundShortage.toLocaleString('en-IN')})
-                          </span>
-                        ) : (
-                          <span className={`${THEME_CLASSES.badgeSuccess} whitespace-nowrap`}>
-                            Credit Safe
-                          </span>
-                        )}
-                      </div>
+                      {isPendingVerification ? (
+                        canMutateOrderVerification ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDirectFullApproval(ord);
+                              }}
+                              className={`${THEME_CLASSES.buttonSuccess} gap-1 px-2 py-1.5 text-[11px] whitespace-nowrap shrink-0`}
+                            >
+                              <CheckCircle2 size={12} /> Approve
+                            </button>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => toggleOrderExpanded(ord.id)}
-                          className={`${THEME_CLASSES.buttonSecondary} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
-                        >
-                          {isExpanded ? `Hide (${skuCount})` : `View (${skuCount})`}
-                        </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenAmendmentModal(ord);
+                              }}
+                              className="inline-flex items-center justify-center gap-1 bg-surface hover:bg-muted text-fg border border-border-strong font-medium rounded-lg px-2 py-1.5 text-[11px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <Edit3 size={12} /> Amend
+                            </button>
 
-                        {isPendingVerification ? (
-                          canMutateOrderVerification ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => handleOpenAmendmentModal(ord)}
-                                className="inline-flex items-center justify-center gap-1 bg-warning-subtle hover:bg-warning-emph text-warning-fg border border-warning-border font-semibold rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                              >
-                                <Edit3 size={12} /> Amend
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() => handleDirectFullApproval(ord)}
-                                className={`${THEME_CLASSES.buttonSuccess} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
-                              >
-                                <CheckCircle2 size={12} /> Approve
-                              </button>
-
-                              {!isNonCancellable && (
+                            {!isNonCancellable && (
+                              <div className="relative shrink-0" data-verify-order-action-menu>
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setActiveCancellingOrder(ord);
-                                    setCancellationReason(
-                                      exposure.creditTracked !== false && exposure.fundShortage > 0
-                                        ? `Credit limit exceeded — Fund Shortage of ₹${exposure.fundShortage.toLocaleString('en-IN')}`
-                                        : 'Order cancelled by Billing Executive'
-                                    );
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenActionMenuOrderId((prev) => (prev === ord.id ? null : ord.id));
                                   }}
-                                  className={`${THEME_CLASSES.buttonDestructiveSubtle} px-2.5 py-1.5 whitespace-nowrap shrink-0`}
-                                  title="Cancel Order"
+                                  className="w-7 h-7 flex items-center justify-center rounded-lg border border-transparent hover:border-border hover:bg-muted text-fg-muted hover:text-fg-emphasized transition-colors cursor-pointer"
+                                  title="More actions"
+                                  aria-label={`More actions for ${ord.order_number}`}
+                                  aria-haspopup="menu"
+                                  aria-expanded={isActionMenuOpen}
                                 >
-                                  <XCircle size={12} /> Cancel
+                                  <MoreVertical size={14} />
                                 </button>
-                              )}
-                            </>
-                          ) : (
-                            <span
-                              className={`${THEME_CLASSES.badgeNeutral} whitespace-nowrap shrink-0`}
-                              title="Read-only view: Only Billing Executives, Sub-Admin, or Admin can amend, approve, or cancel orders."
-                            >
-                              <Lock size={11} /> Read-Only
-                            </span>
-                          )
-                        ) : !isCancelled && (
+
+                                {isActionMenuOpen && (
+                                  <div
+                                    role="menu"
+                                    onClick={(e) => e.stopPropagation()}
+                                    className={`absolute right-0 z-30 min-w-[144px] rounded-lg border border-border bg-elevated shadow-[var(--shadow-modal)] p-1 ${
+                                      openMenuUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setOpenActionMenuOrderId(null);
+                                        setActiveCancellingOrder(ord);
+                                        setCancellationReason(
+                                          exposure.creditTracked !== false && exposure.fundShortage > 0
+                                            ? `Credit limit exceeded — Fund Shortage of ${formatINR(exposure.fundShortage)}`
+                                            : 'Order cancelled by Billing Executive'
+                                        );
+                                      }}
+                                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium text-destructive-fg hover:bg-destructive-subtle transition-colors cursor-pointer whitespace-nowrap text-left"
+                                    >
+                                      <XCircle size={13} className="shrink-0" />
+                                      <span>Cancel Order</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        ) : (
                           <span
-                            className={`${THEME_CLASSES.badgeInfo} whitespace-nowrap shrink-0`}
-                            title="Stage 2 Pre-PO Lock: Quantities & SKU lines permanently locked after BE verification"
+                            className={`${THEME_CLASSES.badgeNeutral} whitespace-nowrap shrink-0`}
+                            title="Read-only view: Only Billing Executives, Sub-Admin, or Admin can amend, approve, or cancel orders."
                           >
-                            <Lock size={11} /> Pre-PO Locked
+                            <Lock size={11} /> Read-Only
                           </span>
-                        )}
-                      </div>
+                        )
+                      ) : !isCancelled ? (
+                        <span
+                          className={`${THEME_CLASSES.badgeInfo} whitespace-nowrap shrink-0`}
+                          title="Stage 2 Pre-PO Lock: Quantities & SKU lines permanently locked after BE verification"
+                        >
+                          <Lock size={11} /> Pre-PO Locked
+                        </span>
+                      ) : null}
                     </div>
                   </div>
 
