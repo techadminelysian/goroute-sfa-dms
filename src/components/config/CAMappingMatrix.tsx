@@ -40,7 +40,7 @@ export const CAMappingMatrix: React.FC = () => {
     activeRole
   } = useAppStore();
 
-  const isAdmin = currentUser?.role === 'ADMIN' || activeRole === 'ADMIN';
+  const isAdmin = currentUser ? currentUser.role === 'ADMIN' : activeRole === 'ADMIN';
 
   const billingExecutives = useMemo(
     () => users.filter((u) => u.role === 'BILLING'),

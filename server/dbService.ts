@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getFirestore, collection, getDocs, getDoc, doc, setDoc, updateDoc, deleteDoc, writeBatch, runTransaction } from 'firebase/firestore';
 import {
@@ -316,22 +317,79 @@ export interface DatabaseSchema {
   };
 }
 
-const FIREBASE_CONFIG = {
-  apiKey: "AIzaSyCyVaFVFfEmANuVZmbKIoMA91TJNWceXaU",
-  authDomain: "you-can-touch-me-8919838-dba1d.firebaseapp.com",
-  projectId: "you-can-touch-me-8919838-dba1d",
-  databaseId: "goroute-sfa-dms",
-  storageBucket: "you-can-touch-me-8919838-dba1d.firebasestorage.app",
-  messagingSenderId: "731815279263",
-  appId: "1:731815279263:web:d93eb61d3231bdecb180aa",
-};
+interface ServerFirebaseConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  databaseId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+}
+
+function resolveFirebaseConfigFromEnv(): {
+  config: ServerFirebaseConfig;
+  missingVars: string[];
+} {
+  const apiKey = process.env.FIREBASE_API_KEY?.trim() || process.env.VITE_FIREBASE_API_KEY?.trim() || '';
+  const authDomain = process.env.FIREBASE_AUTH_DOMAIN?.trim() || process.env.VITE_FIREBASE_AUTH_DOMAIN?.trim() || '';
+  const projectId = process.env.FIREBASE_PROJECT_ID?.trim() || process.env.VITE_FIREBASE_PROJECT_ID?.trim() || '';
+  const databaseId = process.env.FIREBASE_DATABASE_ID?.trim() || process.env.VITE_FIREBASE_DATABASE_ID?.trim() || '';
+  const storageBucket = process.env.FIREBASE_STORAGE_BUCKET?.trim() || process.env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || '';
+  const messagingSenderId = process.env.FIREBASE_MESSAGING_SENDER_ID?.trim() || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || '';
+  const appId = process.env.FIREBASE_APP_ID?.trim() || process.env.VITE_FIREBASE_APP_ID?.trim() || '';
+
+  const missingVars: string[] = [];
+  if (!apiKey) missingVars.push('FIREBASE_API_KEY (or VITE_FIREBASE_API_KEY)');
+  if (!authDomain) missingVars.push('FIREBASE_AUTH_DOMAIN (or VITE_FIREBASE_AUTH_DOMAIN)');
+  if (!projectId) missingVars.push('FIREBASE_PROJECT_ID (or VITE_FIREBASE_PROJECT_ID)');
+  if (!appId) missingVars.push('FIREBASE_APP_ID (or VITE_FIREBASE_APP_ID)');
+
+  return {
+    config: {
+      apiKey,
+      authDomain,
+      projectId,
+      databaseId,
+      storageBucket,
+      messagingSenderId,
+      appId,
+    },
+    missingVars,
+  };
+}
 
 let firestoreInstance: any = null;
+let hasLoggedMissingFirebaseEnv = false;
+let activeFirestoreDatabaseLabel = '(default)';
+
 export function getFirestoreDb() {
   if (firestoreInstance) return firestoreInstance;
+  const { config, missingVars } = resolveFirebaseConfigFromEnv();
+  if (missingVars.length > 0) {
+    if (!hasLoggedMissingFirebaseEnv) {
+      hasLoggedMissingFirebaseEnv = true;
+      console.error(
+        `[DATABASE] Missing required Firebase environment variables: ${missingVars.join(', ')}. Firestore is disabled until configured.`
+      );
+    }
+    return null;
+  }
+
   try {
-    const app = getApps().length > 0 ? getApp() : initializeApp(FIREBASE_CONFIG);
-    firestoreInstance = getFirestore(app, "goroute-sfa-dms");
+    const appConfig = {
+      apiKey: config.apiKey,
+      authDomain: config.authDomain,
+      projectId: config.projectId,
+      ...(config.storageBucket ? { storageBucket: config.storageBucket } : {}),
+      ...(config.messagingSenderId ? { messagingSenderId: config.messagingSenderId } : {}),
+      appId: config.appId,
+    };
+    const app = getApps().length > 0 ? getApp() : initializeApp(appConfig);
+    const targetDatabaseId =
+      config.databaseId && config.databaseId !== '(default)' ? config.databaseId : undefined;
+    activeFirestoreDatabaseLabel = targetDatabaseId || '(default)';
+    firestoreInstance = targetDatabaseId ? getFirestore(app, targetDatabaseId) : getFirestore(app);
     return firestoreInstance;
   } catch (err) {
     console.error("[DATABASE] Failed to initialize Firestore on server:", err);
@@ -989,7 +1047,7 @@ export async function initDatabase(): Promise<DatabaseSchema> {
     }
 
     isInitialized = true;
-    console.log(`[DATABASE] Single Source of Truth connected to Cloud Firestore (goroute-sfa-dms): ${inMemoryDb.users.length} users, ${inMemoryDb.orders.length} orders.`);
+    console.log(`[DATABASE] Single Source of Truth connected to Cloud Firestore (${activeFirestoreDatabaseLabel}): ${inMemoryDb.users.length} users, ${inMemoryDb.orders.length} orders.`);
   } catch (err) {
     console.error('[DATABASE] Failed to hydrate database from Cloud Firestore:', err);
   }

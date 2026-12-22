@@ -1721,7 +1721,7 @@ export interface FirestoreConnectionTestResult {
 export const testFirestoreConnection = async (): Promise<FirestoreConnectionTestResult> => {
   const db = getDb();
   const config = getFirebaseConfig();
-  const targetDatabaseId = config.databaseId || 'goroute-sfa-dms';
+  const targetDatabaseId = config.databaseId || '(default)';
 
   if (!db) {
     return {
@@ -1767,7 +1767,7 @@ export const testFirestoreConnection = async (): Promise<FirestoreConnectionTest
     return {
       success: true,
       message: `Connected to Cloud Firestore database "${targetDatabaseId}"! Roundtrip latency: ${latencyMs}ms.`,
-      projectId: db.app.options.projectId || 'you-can-touch-me-8919838-dba1d',
+      projectId: db.app.options.projectId || config.projectId || 'unknown',
       databaseId: targetDatabaseId,
       latencyMs,
       readStatus: 'SUCCESS',

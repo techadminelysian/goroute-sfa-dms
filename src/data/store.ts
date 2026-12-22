@@ -2274,9 +2274,13 @@ const syncSalesRepUserPendingRemittance = (repUserId: string, overrideBalance?: 
 
   if (updatedUser) {
     if (typeof window !== 'undefined') {
+      const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
       fetch(`/api/users/${encodeURIComponent(updatedUser.id)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
         body: JSON.stringify({
           pending_remittance: liveBalance,
           account_summary: updatedUser.account_summary,
@@ -3152,7 +3156,9 @@ export const useAppStore = () => {
         memoryStore.users.find((u) => u.id === memoryStore.currentUserId || u.firestore_doc_id === memoryStore.currentUserId) ||
         savedSess?.user ||
         null;
-      const isCallerAdmin = memoryStore.activeRole === 'ADMIN' || activeUser?.role === 'ADMIN';
+      const isCallerAdmin = activeUser
+        ? activeUser.role === 'ADMIN'
+        : memoryStore.activeRole === 'ADMIN';
 
       if (!isCallerAdmin) {
         return {
@@ -6647,10 +6653,14 @@ export const useAppStore = () => {
           return u;
         });
 
+        const creditToken = memoryStore.authToken || getSavedSession()?.token || null;
         persistWrites.push(
           fetch(`/api/users/${encodeURIComponent(targetUserId)}`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(creditToken ? { Authorization: `Bearer ${creditToken}` } : {}),
+            },
             body: JSON.stringify({ credit_limit: sanitizedLimit, credit_gate_enabled: true }),
           }).catch((err) => console.warn('[DB SYNC] Failed to sync user credit limit to backend DB:', err))
         );
@@ -6714,10 +6724,14 @@ export const useAppStore = () => {
           return u;
         });
 
+        const removeToken = memoryStore.authToken || getSavedSession()?.token || null;
         persistWrites.push(
           fetch(`/api/users/${encodeURIComponent(targetUserId)}`, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(removeToken ? { Authorization: `Bearer ${removeToken}` } : {}),
+            },
             body: JSON.stringify({ credit_gate_enabled: false }),
           }).catch((err) => console.warn('[DB SYNC] Failed to remove user from Credit Gate on backend:', err))
         );
@@ -9177,7 +9191,17 @@ export const useAppStore = () => {
     },
 
     // Users
-    addUser: (user: User, password?: string) => {
+    addUser: (user: User, password?: string): { success: boolean; error?: string } => {
+      const actorUser = memoryStore.currentUserId
+        ? memoryStore.users.find((u) => u.id === memoryStore.currentUserId)
+        : undefined;
+      const actorRole = actorUser?.role || memoryStore.activeRole;
+      if (actorRole !== 'ADMIN') {
+        const msg = `Permission denied: ${actorRole} cannot create new user accounts. Only Admin is authorized.`;
+        console.warn('[RBAC]', msg);
+        return { success: false, error: msg };
+      }
+
       const plainPassword = password && password.trim() ? password.trim() : generateSecurePassword(14);
       const resolvedUserCode =
         normalizeUserCode(user.user_code, user.role) ||
@@ -9207,6 +9231,9 @@ export const useAppStore = () => {
           : {}),
       });
 
+      const previousUsers = memoryStore.users;
+      const previousDispatchPoints = memoryStore.dispatchPoints;
+
       memoryStore.users = [userWithAuth, ...memoryStore.users];
 
       // Sync assigned warehouse supervisor when a DISPATCHER is created
@@ -9224,9 +9251,13 @@ export const useAppStore = () => {
       persist();
 
       // Sync to backend persistent DB (authoritative PBKDF2 hash + Firestore write)
+      const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
       fetch('/api/users', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
         body: JSON.stringify({
           id: userWithAuth.id,
           user_code: userWithAuth.user_code,
@@ -9249,26 +9280,57 @@ export const useAppStore = () => {
           cfs_payout_cycle: userWithAuth.cfs_payout_cycle,
         })
       })
-        .then((res) => {
-          if (!res.ok && isFirebaseConfigured()) {
+        .then(async (res) => {
+          if (res.ok) {
+            if (isFirebaseConfigured()) {
+              changedDispatchPoints.forEach((dp) => {
+                saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+              });
+            }
+            return;
+          }
+          // Do NOT bypass server authorization or validation via direct Firestore write
+          if (res.status === 400 || res.status === 401 || res.status === 403) {
+            const errBody = await res.json().catch(() => null);
+            console.warn('[RBAC] POST /api/users rejected:', res.status, errBody?.error);
+            memoryStore.users = previousUsers;
+            memoryStore.dispatchPoints = previousDispatchPoints;
+            persist();
+            return;
+          }
+          if (isFirebaseConfigured()) {
             saveRecordToFirestore(COLLECTIONS.USERS, userWithAuth.id, userWithAuth);
+            changedDispatchPoints.forEach((dp) => {
+              saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+            });
           }
         })
         .catch((err) => {
           console.warn('[DB SYNC] Failed to register user in backend DB, saving directly to Firestore:', err);
           if (isFirebaseConfigured()) {
             saveRecordToFirestore(COLLECTIONS.USERS, userWithAuth.id, userWithAuth);
+            changedDispatchPoints.forEach((dp) => {
+              saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+            });
           }
         });
 
-      if (isFirebaseConfigured()) {
-        changedDispatchPoints.forEach((dp) => {
-          saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
-        });
-      }
+      return { success: true };
     },
 
-    updateUser: (userId: string, updates: Partial<User>) => {
+    updateUser: (userId: string, updates: Partial<User>): { success: boolean; error?: string } => {
+      const actorUser = memoryStore.currentUserId
+        ? memoryStore.users.find((u) => u.id === memoryStore.currentUserId)
+        : undefined;
+      const actorRole = actorUser?.role || memoryStore.activeRole;
+      if (actorRole !== 'ADMIN') {
+        const msg = `Permission denied: ${actorRole} cannot edit existing user accounts. Only Admin is authorized.`;
+        console.warn('[RBAC]', msg);
+        return { success: false, error: msg };
+      }
+
+      const previousUsers = memoryStore.users;
+      const previousDispatchPoints = memoryStore.dispatchPoints;
       const prevUser = memoryStore.users.find((u) => u.id === userId || u.firestore_doc_id === userId);
       const prevDpId = prevUser?.dispatch_point_id;
       const prevRole = prevUser?.role;
@@ -9312,21 +9374,65 @@ export const useAppStore = () => {
 
       // Persist user updates to backend persistent DB (e.g. BE mapping, dispatch point, sales target)
       const targetUserId = updatedUser?.id || userId;
+      const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
       fetch(`/api/users/${encodeURIComponent(targetUserId)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
         body: JSON.stringify(updates),
-      }).catch((err) => console.warn('[DB SYNC] Failed to update user in backend DB:', err));
-
-      if (isFirebaseConfigured() && updatedUser) {
-        saveRecordToFirestore(COLLECTIONS.USERS, updatedUser.firestore_doc_id || updatedUser.id, updatedUser);
-        changedDispatchPoints.forEach((dp) => {
-          saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            if (isFirebaseConfigured() && updatedUser) {
+              saveRecordToFirestore(COLLECTIONS.USERS, updatedUser.firestore_doc_id || updatedUser.id, updatedUser);
+              changedDispatchPoints.forEach((dp) => {
+                saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+              });
+            }
+            return;
+          }
+          if (res.status === 400 || res.status === 401 || res.status === 403) {
+            const errBody = await res.json().catch(() => null);
+            console.warn('[RBAC] PATCH /api/users rejected:', res.status, errBody?.error);
+            memoryStore.users = previousUsers;
+            memoryStore.dispatchPoints = previousDispatchPoints;
+            persist();
+            return;
+          }
+          if (isFirebaseConfigured() && updatedUser) {
+            saveRecordToFirestore(COLLECTIONS.USERS, updatedUser.firestore_doc_id || updatedUser.id, updatedUser);
+            changedDispatchPoints.forEach((dp) => {
+              saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+            });
+          }
+        })
+        .catch((err) => {
+          console.warn('[DB SYNC] Failed to update user in backend DB:', err);
+          if (isFirebaseConfigured() && updatedUser) {
+            saveRecordToFirestore(COLLECTIONS.USERS, updatedUser.firestore_doc_id || updatedUser.id, updatedUser);
+            changedDispatchPoints.forEach((dp) => {
+              saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+            });
+          }
         });
-      }
+
+      return { success: true };
     },
 
-    updateUserCompanyScope: (userId: string, companyScope: string[]) => {
+    updateUserCompanyScope: (userId: string, companyScope: string[]): { success: boolean; error?: string } => {
+      const actorUser = memoryStore.currentUserId
+        ? memoryStore.users.find((u) => u.id === memoryStore.currentUserId)
+        : undefined;
+      const actorRole = actorUser?.role || memoryStore.activeRole;
+      if (actorRole !== 'ADMIN') {
+        const msg = `Permission denied: ${actorRole} cannot edit user company access scopes. Only Admin is authorized.`;
+        console.warn('[RBAC]', msg);
+        return { success: false, error: msg };
+      }
+
+      const previousUsers = memoryStore.users;
       let updatedUser: User | undefined;
       memoryStore.users = memoryStore.users.map((u) => {
         if (u.id === userId) {
@@ -9337,19 +9443,55 @@ export const useAppStore = () => {
       });
       persist();
 
-      // Dual-sync to Firestore and backend DB
-      if (isFirebaseConfigured() && updatedUser) {
-        saveRecordToFirestore(COLLECTIONS.USERS, userId, updatedUser);
-      }
-
-      fetch(`/api/users/${userId}/company-scope`, {
+      const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
+      fetch(`/api/users/${encodeURIComponent(userId)}/company-scope`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
         body: JSON.stringify({ company_scope: companyScope })
-      }).catch((err) => console.warn('[DB SYNC] Failed to sync user company scope:', err));
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            if (isFirebaseConfigured() && updatedUser) {
+              saveRecordToFirestore(COLLECTIONS.USERS, userId, updatedUser);
+            }
+            return;
+          }
+          if (res.status === 400 || res.status === 401 || res.status === 403) {
+            const errBody = await res.json().catch(() => null);
+            console.warn('[RBAC] PATCH company-scope rejected:', res.status, errBody?.error);
+            memoryStore.users = previousUsers;
+            persist();
+            return;
+          }
+          if (isFirebaseConfigured() && updatedUser) {
+            saveRecordToFirestore(COLLECTIONS.USERS, userId, updatedUser);
+          }
+        })
+        .catch((err) => {
+          console.warn('[DB SYNC] Failed to sync user company scope:', err);
+          if (isFirebaseConfigured() && updatedUser) {
+            saveRecordToFirestore(COLLECTIONS.USERS, userId, updatedUser);
+          }
+        });
+
+      return { success: true };
     },
 
-    bulkUpdateUserCompanyScopes: (updates: { userId: string; companyIds: string[] }[]) => {
+    bulkUpdateUserCompanyScopes: (updates: { userId: string; companyIds: string[] }[]): { success: boolean; error?: string } => {
+      const actorUser = memoryStore.currentUserId
+        ? memoryStore.users.find((u) => u.id === memoryStore.currentUserId)
+        : undefined;
+      const actorRole = actorUser?.role || memoryStore.activeRole;
+      if (actorRole !== 'ADMIN') {
+        const msg = `Permission denied: ${actorRole} cannot bulk update user company access scopes. Only Admin is authorized.`;
+        console.warn('[RBAC]', msg);
+        return { success: false, error: msg };
+      }
+
+      const previousUsers = memoryStore.users;
       const updateMap = new Map<string, string[]>();
       updates.forEach((u) => updateMap.set(u.userId, u.companyIds));
 
@@ -9364,19 +9506,49 @@ export const useAppStore = () => {
       });
       persist();
 
-      if (isFirebaseConfigured()) {
-        updatedUsers.forEach((u) => {
-          saveRecordToFirestore(COLLECTIONS.USERS, u.id, u);
-        });
-      }
-
+      const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
       fetch('/api/users/batch-company-scope', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
         body: JSON.stringify({
           updates: updates.map((u) => ({ userId: u.userId, company_scope: u.companyIds }))
         })
-      }).catch((err) => console.warn('[DB SYNC] Failed to bulk sync user company scopes:', err));
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            if (isFirebaseConfigured()) {
+              updatedUsers.forEach((u) => {
+                saveRecordToFirestore(COLLECTIONS.USERS, u.id, u);
+              });
+            }
+            return;
+          }
+          if (res.status === 400 || res.status === 401 || res.status === 403) {
+            const errBody = await res.json().catch(() => null);
+            console.warn('[RBAC] POST batch-company-scope rejected:', res.status, errBody?.error);
+            memoryStore.users = previousUsers;
+            persist();
+            return;
+          }
+          if (isFirebaseConfigured()) {
+            updatedUsers.forEach((u) => {
+              saveRecordToFirestore(COLLECTIONS.USERS, u.id, u);
+            });
+          }
+        })
+        .catch((err) => {
+          console.warn('[DB SYNC] Failed to bulk sync user company scopes:', err);
+          if (isFirebaseConfigured()) {
+            updatedUsers.forEach((u) => {
+              saveRecordToFirestore(COLLECTIONS.USERS, u.id, u);
+            });
+          }
+        });
+
+      return { success: true };
     },
 
     // BE Absence Bulk Re-assignment & Order Raiser (CFS / SE / Distributor) Mapping
@@ -10461,6 +10633,16 @@ export const useAppStore = () => {
     },
 
     deleteUser: async (userId: string): Promise<{ success: boolean; error?: string }> => {
+      const actorUser = memoryStore.currentUserId
+        ? memoryStore.users.find((u) => u.id === memoryStore.currentUserId)
+        : undefined;
+      const actorRole = actorUser?.role || memoryStore.activeRole;
+      if (actorRole !== 'ADMIN') {
+        const msg = `Permission denied: ${actorRole} cannot delete existing user accounts. Only Admin is authorized.`;
+        console.warn('[RBAC]', msg);
+        return { success: false, error: msg };
+      }
+
       if (!userId) {
         return { success: false, error: 'Missing user ID for deletion.' };
       }
@@ -10497,16 +10679,32 @@ export const useAppStore = () => {
 
       // Persist removal to backend Express DB (which also deletes canonical doc from Firestore)
       let backendError: string | null = null;
+      let rejectedByServer = false;
+      const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
       try {
         const resp = await fetch(`/api/users/${encodeURIComponent(userId)}`, {
           method: 'DELETE',
+          headers: {
+            ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+          },
         });
         if (!resp.ok) {
           const payload = await resp.json().catch(() => ({}));
           backendError = payload.error || `Backend responded with status ${resp.status}`;
+          if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+            rejectedByServer = true;
+          }
         }
       } catch (err) {
         console.warn('[DB SYNC] Backend user delete network error:', err);
+      }
+
+      // Never bypass server authorization or validation via direct Firestore delete
+      if (rejectedByServer) {
+        memoryStore.users = previousUsers;
+        memoryStore.dispatchPoints = previousDps;
+        persist();
+        return { success: false, error: backendError || 'Permission denied.' };
       }
 
       // Also ensure removal directly from Client Cloud Firestore SDK using canonical firestore_doc_id & userId

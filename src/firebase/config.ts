@@ -15,54 +15,63 @@ export interface FirebaseCustomConfig {
 
 const FIREBASE_CONFIG_STORAGE_KEY = 'goroute_firebase_custom_config';
 
-const DEFAULT_FIREBASE_CONFIG: FirebaseCustomConfig = {
-  apiKey: "AIzaSyCyVaFVFfEmANuVZmbKIoMA91TJNWceXaU",
-  authDomain: "you-can-touch-me-8919838-dba1d.firebaseapp.com",
-  projectId: "you-can-touch-me-8919838-dba1d",
-  databaseId: "goroute-sfa-dms",
-  storageBucket: "you-can-touch-me-8919838-dba1d.firebasestorage.app",
-  messagingSenderId: "731815279263",
-  appId: "1:731815279263:web:d93eb61d3231bdecb180aa",
+const getEnvFirebaseConfig = (): FirebaseCustomConfig => {
+  const trim = (val: unknown) => (typeof val === 'string' ? val.trim() : '');
+  const apiKey = trim(import.meta.env.VITE_FIREBASE_API_KEY);
+  const authDomain = trim(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN);
+  const projectId = trim(import.meta.env.VITE_FIREBASE_PROJECT_ID);
+  const databaseId = trim(import.meta.env.VITE_FIREBASE_DATABASE_ID);
+  const storageBucket = trim(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET);
+  const messagingSenderId = trim(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID);
+  const appId = trim(import.meta.env.VITE_FIREBASE_APP_ID);
+
+  return {
+    ...(apiKey ? { apiKey } : {}),
+    ...(authDomain ? { authDomain } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(databaseId ? { databaseId } : {}),
+    ...(storageBucket ? { storageBucket } : {}),
+    ...(messagingSenderId ? { messagingSenderId } : {}),
+    ...(appId ? { appId } : {}),
+  };
 };
 
+let hasLoggedMissingClientEnv = false;
+
 export const getFirebaseConfig = (): FirebaseCustomConfig => {
+  const envConfig = getEnvFirebaseConfig();
+
   // 1. Check if user configured custom in-app config in localStorage
   try {
-    const saved = localStorage.getItem(FIREBASE_CONFIG_STORAGE_KEY);
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (parsed.projectId) {
-        return {
-          ...DEFAULT_FIREBASE_CONFIG,
-          ...parsed,
-          databaseId: parsed.databaseId || DEFAULT_FIREBASE_CONFIG.databaseId
-        };
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(FIREBASE_CONFIG_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed.projectId === 'string' && parsed.projectId.trim() !== '') {
+          return {
+            ...envConfig,
+            ...parsed,
+            databaseId: parsed.databaseId?.trim?.() || envConfig.databaseId,
+          };
+        }
       }
     }
   } catch (e) {
     console.warn('Failed to parse custom firebase config from storage', e);
   }
 
-  // 2. Vite environment variables or default configured credentials
-  const envProjectId = import.meta.env.VITE_FIREBASE_PROJECT_ID;
-  if (envProjectId && envProjectId.trim() !== '') {
-    return {
-      apiKey: import.meta.env.VITE_FIREBASE_API_KEY || DEFAULT_FIREBASE_CONFIG.apiKey,
-      authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || DEFAULT_FIREBASE_CONFIG.authDomain,
-      projectId: envProjectId,
-      databaseId: import.meta.env.VITE_FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_CONFIG.databaseId,
-      storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || DEFAULT_FIREBASE_CONFIG.storageBucket,
-      messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || DEFAULT_FIREBASE_CONFIG.messagingSenderId,
-      appId: import.meta.env.VITE_FIREBASE_APP_ID || DEFAULT_FIREBASE_CONFIG.appId,
-    };
-  }
-
-  return DEFAULT_FIREBASE_CONFIG;
+  // 2. Vite environment variables only (no hardcoded fallback)
+  return envConfig;
 };
 
 export const isFirebaseConfigured = (): boolean => {
   const config = getFirebaseConfig();
-  return Boolean(config.projectId && config.projectId.trim() !== '');
+  return Boolean(
+    config.projectId &&
+      config.projectId.trim() !== '' &&
+      config.apiKey &&
+      config.apiKey.trim() !== ''
+  );
 };
 
 let appInstance: FirebaseApp | null = null;
@@ -73,19 +82,29 @@ let storageInstance: FirebaseStorage | null = null;
 export const initFirebase = (): { app: FirebaseApp | null; db: Firestore | null; auth: Auth | null; storage: FirebaseStorage | null } => {
   const config = getFirebaseConfig();
 
-  if (!config.projectId) {
+  const missingVars: string[] = [];
+  if (!config.apiKey?.trim()) missingVars.push('VITE_FIREBASE_API_KEY');
+  if (!config.projectId?.trim()) missingVars.push('VITE_FIREBASE_PROJECT_ID');
+
+  if (missingVars.length > 0) {
+    if (!hasLoggedMissingClientEnv) {
+      hasLoggedMissingClientEnv = true;
+      console.warn(
+        `Firebase client is not configured. Missing environment variables: ${missingVars.join(', ')}.`
+      );
+    }
     return { app: null, db: null, auth: null, storage: null };
   }
 
   try {
     if (!getApps().length) {
       appInstance = initializeApp({
-        apiKey: config.apiKey || 'placeholder-api-key',
-        authDomain: config.authDomain || `${config.projectId}.firebaseapp.com`,
-        projectId: config.projectId,
-        storageBucket: config.storageBucket || `${config.projectId}.appspot.com`,
-        messagingSenderId: config.messagingSenderId || '123456789',
-        appId: config.appId || '1:123456789:web:abcdef',
+        apiKey: config.apiKey!.trim(),
+        projectId: config.projectId!.trim(),
+        ...(config.authDomain?.trim() ? { authDomain: config.authDomain.trim() } : {}),
+        ...(config.storageBucket?.trim() ? { storageBucket: config.storageBucket.trim() } : {}),
+        ...(config.messagingSenderId?.trim() ? { messagingSenderId: config.messagingSenderId.trim() } : {}),
+        ...(config.appId?.trim() ? { appId: config.appId.trim() } : {}),
       });
     } else {
       appInstance = getApp();

@@ -29,7 +29,7 @@ export const CompanySKUAccessMatrix: React.FC<CompanySKUAccessMatrixProps> = ({ 
   const [quickGrantCompanyId, setQuickGrantCompanyId] = useState<string>('');
   const [isConfirmRevokeModalOpen, setIsConfirmRevokeModalOpen] = useState(false);
 
-  const isAuthorized = currentUser?.role === 'ADMIN' || (currentUser?.role as string) === 'SUB_ADMIN';
+  const isAuthorized = currentUser?.role === 'ADMIN';
 
   const fieldUsers = useMemo(() => {
     return users.filter((u) => {
@@ -533,7 +533,7 @@ export const CompanySKUAccessMatrix: React.FC<CompanySKUAccessMatrixProps> = ({ 
                               disabled={!isAuthorized}
                               title={
                                 !isAuthorized
-                                  ? 'Only Admin/Sub-Admin can modify access matrix'
+                                  ? 'Only Admin can modify access matrix'
                                   : hasAccess
                                   ? `Click to revoke ${company.name}`
                                   : `Click to grant ${company.name}`

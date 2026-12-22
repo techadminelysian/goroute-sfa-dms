@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
@@ -62,7 +63,7 @@ import {
   disburseMarginPayoutRequestInDb
 } from "./server/dbService.js";
 import { splitOrderByDispatchPoint } from "./src/utils/dispatchRouting.js";
-import { isMobileOnlyRole, getWebPortalBlockedMessage, getPlatformForRole, sanitizeUserForClient } from "./src/utils/authClient.js";
+import { isMobileOnlyRole, getWebPortalBlockedMessage, getPlatformForRole, sanitizeUserForClient, isPlatformAdminUser } from "./src/utils/authClient.js";
 import { isCreditTrackedUserRole, normalizeUserCreditGate, canApproveCreditNoteDiscount } from "./src/utils/creditLedger.js";
 import { normalizeCfsPayoutCycle } from "./src/utils/cfsMarginLedger.js";
 import { reconcileOrderAttribution, resolveOrderPrePoEditable } from "./src/utils/caRoutingLogic.js";
@@ -112,11 +113,31 @@ async function startServer() {
   // DATABASE SEEDING & MANAGEMENT ROUTES
   // ---------------------------------------------------------------------------
 
-  // POST /api/db/seed - Re-seed the persistent database
-  app.post("/api/db/seed", (req, res) => {
+  // POST /api/db/seed - Re-seed the persistent database (strictly Platform Admin only)
+  app.post("/api/db/seed", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    if (!isPlatformAdminUser(actorUser)) {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Database seeding is restricted strictly to the Platform Admin."
+      });
+    }
+
     const force = req.body?.force === true;
     const result = seedDatabase(force);
-    console.log(`[DATABASE] Seeding executed. Total records in DB: ${result.totalRecords}`);
+    console.log(`[DATABASE] Seeding executed by platform admin ${actorUser.name} (${actorUser.mobile_number}). Total records in DB: ${result.totalRecords}`);
     res.json({
       success: true,
       message: result.message,
@@ -125,8 +146,28 @@ async function startServer() {
     });
   });
 
-  // GET /api/db/stats - Get document counts in database
-  app.get("/api/db/stats", (_req, res) => {
+  // GET /api/db/stats - Get document counts in database (strictly Platform Admin only)
+  app.get("/api/db/stats", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    if (!isPlatformAdminUser(actorUser)) {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Database stats are restricted strictly to the Platform Admin."
+      });
+    }
+
     const db = getDatabase();
     res.json({
       success: true,
@@ -197,8 +238,37 @@ async function startServer() {
     res.json({ success: true, users });
   });
 
-  // POST /api/users - Create new user in DB
-  app.post("/api/users", (req, res) => {
+  // POST /api/users - Create new user in DB (strictly ADMIN only)
+  app.post("/api/users", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required. Bearer token missing."
+      });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        error: "Session expired or invalid."
+      });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({
+        success: false,
+        error: "User session no longer exists."
+      });
+    }
+    if (actorUser.role !== "ADMIN") {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Only Admin users are authorized to create new user accounts."
+      });
+    }
+
     const {
       id,
       user_code,
@@ -288,8 +358,31 @@ async function startServer() {
     });
   });
 
-  // PATCH /api/users/:id - Update user properties (BE mapping, DP, etc.)
-  app.patch("/api/users/:id", (req, res) => {
+  // PATCH /api/users/:id - Update user properties (strictly ADMIN only, except scoped credit/remittance balance sync)
+  app.patch("/api/users/:id", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required. Bearer token missing."
+      });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        error: "Session expired or invalid."
+      });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({
+        success: false,
+        error: "User session no longer exists."
+      });
+    }
+
     const userId = req.params.id;
     const {
       password_hash: _ph,
@@ -300,6 +393,32 @@ async function startServer() {
       is_platform_admin: _ipa,
       ...safeUpdates
     } = (req.body || {}) as Record<string, any>;
+
+    const updateKeys = Object.keys(safeUpdates);
+    const creditAndRemittanceFields = new Set([
+      "pending_remittance",
+      "account_summary",
+      "credit_limit",
+      "credit_gate_enabled",
+    ]);
+    const isCreditOrRemittanceOnly =
+      updateKeys.length > 0 && updateKeys.every((k) => creditAndRemittanceFields.has(k));
+
+    if (isCreditOrRemittanceOnly) {
+      const allowedSyncRoles = new Set(["ADMIN", "SUB_ADMIN", "ACCOUNTANT", "BILLING", "DISPATCHER"]);
+      if (!allowedSyncRoles.has(actorUser.role)) {
+        return res.status(403).json({
+          success: false,
+          error: "Permission denied: Not authorized to update user credit or remittance balances."
+        });
+      }
+    } else if (actorUser.role !== "ADMIN") {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Only Admin users are authorized to edit existing user accounts."
+      });
+    }
+
     const updated = updateDbUser(userId, safeUpdates);
     if (!updated) {
       return res.status(404).json({ success: false, error: "User not found." });
@@ -307,11 +426,46 @@ async function startServer() {
     res.json({ success: true, user: sanitizeUserForClient(updated) });
   });
 
-  // DELETE /api/users/:id - Delete user from DB and Cloud Firestore
+  // DELETE /api/users/:id - Delete user from DB and Cloud Firestore (strictly ADMIN only)
   app.delete("/api/users/:id", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required. Bearer token missing."
+      });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        error: "Session expired or invalid."
+      });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({
+        success: false,
+        error: "User session no longer exists."
+      });
+    }
+    if (actorUser.role !== "ADMIN") {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Only Admin users are authorized to delete user accounts."
+      });
+    }
+
     const userId = req.params.id;
     if (!userId) {
       return res.status(400).json({ success: false, error: "User ID is required." });
+    }
+    if (userId === actorUser.id) {
+      return res.status(400).json({
+        success: false,
+        error: "You cannot delete the currently signed-in Admin account."
+      });
     }
 
     const result = await deleteDbUser(userId);
@@ -755,9 +909,14 @@ async function startServer() {
 
     // Verify caller identity and ADMIN role against authoritative user store
     const callerUser = await findDbUserByIdLive(session.userId);
-    const effectiveCallerRole = callerUser?.role || session.role;
-    if (effectiveCallerRole !== "ADMIN") {
-      console.warn(`[SECURITY AUDIT] Unauthorized password reset attempt by user ${session.name} (${session.userId}, role: ${effectiveCallerRole})`);
+    if (!callerUser) {
+      return res.status(401).json({
+        success: false,
+        error: "User session no longer exists."
+      });
+    }
+    if (callerUser.role !== "ADMIN") {
+      console.warn(`[SECURITY AUDIT] Unauthorized password reset attempt by user ${callerUser.name} (${callerUser.id}, role: ${callerUser.role})`);
       return res.status(403).json({
         success: false,
         error: "Access Denied: Only administrators have permission to reset user passwords."
@@ -837,8 +996,28 @@ async function startServer() {
     });
   });
 
-  // PATCH /api/users/:id/company-scope - Update individual user's allowed Principal Companies
-  app.patch("/api/users/:id/company-scope", (req, res) => {
+  // PATCH /api/users/:id/company-scope - Update individual user's allowed Principal Companies (strictly ADMIN only)
+  app.patch("/api/users/:id/company-scope", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    if (actorUser.role !== "ADMIN") {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Only Admin users are authorized to modify user company access scopes."
+      });
+    }
+
     const userId = req.params.id;
     const { company_scope } = req.body;
 
@@ -861,8 +1040,28 @@ async function startServer() {
     });
   });
 
-  // POST /api/users/batch-company-scope - Bulk update multiple field users' company scopes
-  app.post("/api/users/batch-company-scope", (req, res) => {
+  // POST /api/users/batch-company-scope - Bulk update multiple field users' company scopes (strictly ADMIN only)
+  app.post("/api/users/batch-company-scope", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({ success: false, error: "Session expired or invalid." });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({ success: false, error: "User session no longer exists." });
+    }
+    if (actorUser.role !== "ADMIN") {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Only Admin users are authorized to bulk update user company access scopes."
+      });
+    }
+
     const { updates } = req.body;
 
     if (!Array.isArray(updates)) {

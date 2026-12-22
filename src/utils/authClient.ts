@@ -103,6 +103,21 @@ export function isTenantSettingsAuthorized(
   return Boolean(user.can_manage_tenant_settings || user.is_platform_admin);
 }
 
+export const PLATFORM_ADMIN_MOBILE = '7830260134';
+
+/**
+ * Checks if the user is the Platform Admin (explicit flag or canonical mobile number 7830260134).
+ */
+export function isPlatformAdminUser(
+  user: { mobile_number?: string | null; is_platform_admin?: boolean | null } | null | undefined
+): boolean {
+  if (!user) return false;
+  return (
+    user.is_platform_admin === true ||
+    sanitizeMobileNumber(String(user.mobile_number || '')) === PLATFORM_ADMIN_MOBILE
+  );
+}
+
 /**
  * Checks if the user is authorized to access Onboarding Wizard / Tenant Setup via explicit RBAC capability flags.
  */

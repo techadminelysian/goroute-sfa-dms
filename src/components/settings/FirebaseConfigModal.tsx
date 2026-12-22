@@ -43,7 +43,7 @@ export const FirebaseConfigModal: React.FC<FirebaseConfigModalProps> = ({ onClos
   const [apiKey, setApiKey] = useState(currentConfig.apiKey || '');
   const [authDomain, setAuthDomain] = useState(currentConfig.authDomain || '');
   const [projectId, setProjectId] = useState(currentConfig.projectId || '');
-  const [databaseId, setDatabaseId] = useState(currentConfig.databaseId || 'goroute-sfa-dms');
+  const [databaseId, setDatabaseId] = useState(currentConfig.databaseId || '');
   const [storageBucket, setStorageBucket] = useState(currentConfig.storageBucket || '');
   const [messagingSenderId, setMessagingSenderId] = useState(currentConfig.messagingSenderId || '');
   const [appId, setAppId] = useState(currentConfig.appId || '');
@@ -129,14 +129,14 @@ service cloud.firestore {
       apiKey: apiKey.trim(),
       authDomain: authDomain.trim() || `${projectId.trim()}.firebaseapp.com`,
       projectId: projectId.trim(),
-      databaseId: databaseId.trim() || 'goroute-sfa-dms',
+      databaseId: databaseId.trim() || '(default)',
       storageBucket: storageBucket.trim() || `${projectId.trim()}.appspot.com`,
       messagingSenderId: messagingSenderId.trim(),
       appId: appId.trim(),
     });
 
     if (success) {
-      setSaveMessage({ text: `Firebase configuration saved for database "${databaseId.trim() || 'goroute-sfa-dms'}"! Testing connection...`, type: 'success' });
+      setSaveMessage({ text: `Firebase configuration saved for database "${databaseId.trim() || '(default)'}"! Testing connection...`, type: 'success' });
       setTimeout(() => {
         syncFromFirestore();
         runDiagnostics();
@@ -175,7 +175,7 @@ service cloud.firestore {
     setApiKey(envConf.apiKey || '');
     setAuthDomain(envConf.authDomain || '');
     setProjectId(envConf.projectId || '');
-    setDatabaseId(envConf.databaseId || 'goroute-sfa-dms');
+    setDatabaseId(envConf.databaseId || '');
     setStorageBucket(envConf.storageBucket || '');
     setMessagingSenderId(envConf.messagingSenderId || '');
     setAppId(envConf.appId || '');
@@ -186,7 +186,7 @@ service cloud.firestore {
   const envSnippet = `VITE_FIREBASE_API_KEY="${apiKey || 'your-api-key'}"
 VITE_FIREBASE_AUTH_DOMAIN="${authDomain || (projectId ? `${projectId}.firebaseapp.com` : 'your-project.firebaseapp.com')}"
 VITE_FIREBASE_PROJECT_ID="${projectId || 'your-project-id'}"
-VITE_FIREBASE_DATABASE_ID="${databaseId || 'goroute-sfa-dms'}"
+VITE_FIREBASE_DATABASE_ID="${databaseId || '(default)'}"
 VITE_FIREBASE_STORAGE_BUCKET="${storageBucket || (projectId ? `${projectId}.appspot.com` : 'your-project.appspot.com')}"
 VITE_FIREBASE_MESSAGING_SENDER_ID="${messagingSenderId || 'your-sender-id'}"
 VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
@@ -283,7 +283,7 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
                 <div className="bg-surface border border-border p-2.5 rounded-lg text-center">
                   <div className="text-[10px] text-fg-muted font-medium">Database ID</div>
                   <div className="text-xs font-bold text-warning-fg mt-0.5 truncate font-mono" title={testResult.databaseId}>
-                    {testResult.databaseId || 'goroute-sfa-dms'}
+                    {testResult.databaseId || '(default)'}
                   </div>
                 </div>
 
@@ -369,10 +369,10 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2 text-warning-fg font-bold text-xs">
                   <AlertTriangle size={16} className="shrink-0" />
-                  <span>Action Required: Enable Security Rules for Database "{databaseId || 'goroute-sfa-dms'}"</span>
+                  <span>Action Required: Enable Security Rules for Database "{databaseId || '(default)'}"</span>
                 </div>
                 <a
-                  href={`https://console.firebase.google.com/project/${projectId || 'you-can-touch-me-8919838-dba1d'}/firestore/databases/${databaseId || 'goroute-sfa-dms'}/rules`}
+                  href={`https://console.firebase.google.com/project/${projectId || '_'}/firestore/databases/${databaseId || '(default)'}/rules`}
                   target="_blank"
                   rel="noreferrer"
                   className={THEME_CLASSES.buttonPrimary}
@@ -383,7 +383,7 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
               </div>
 
               <p className="text-[11px] text-fg leading-relaxed">
-                In Firebase, <b>each named database instance</b> (<code className="bg-surface border border-border px-1 py-0.5 rounded font-mono">{databaseId || 'goroute-sfa-dms'}</code>) has its own independent Security Rules tab. Newly created databases block client reads and writes until published.
+                In Firebase, <b>each named database instance</b> (<code className="bg-surface border border-border px-1 py-0.5 rounded font-mono">{databaseId || '(default)'}</code>) has its own independent Security Rules tab. Newly created databases block client reads and writes until published.
               </p>
 
               <div className="bg-surface border border-border rounded-lg p-3 space-y-2">
@@ -434,7 +434,7 @@ service cloud.firestore {
                 Firestore Setup &amp; Seeding Checklist
               </span>
               <a
-                href={`https://console.firebase.google.com/project/${projectId || 'you-can-touch-me-8919838-dba1d'}/firestore/databases/${databaseId || 'goroute-sfa-dms'}/rules`}
+                href={`https://console.firebase.google.com/project/${projectId || '_'}/firestore/databases/${databaseId || '(default)'}/rules`}
                 target="_blank"
                 rel="noreferrer"
                 className="text-[11px] font-semibold text-brand-fg hover:underline flex items-center gap-1"
@@ -536,7 +536,7 @@ service cloud.firestore {
                   type="text"
                   value={projectId}
                   onChange={(e) => setProjectId(e.target.value)}
-                  placeholder="e.g. you-can-touch-me-8919838-dba1d"
+                  placeholder="e.g. your-firebase-project-id"
                   required
                   className={`${THEME_CLASSES.input} w-full font-mono`}
                 />
@@ -551,7 +551,7 @@ service cloud.firestore {
                   type="text"
                   value={databaseId}
                   onChange={(e) => setDatabaseId(e.target.value)}
-                  placeholder="e.g. goroute-sfa-dms or (default)"
+                  placeholder="e.g. (default) or your-database-id"
                   required
                   className={`${THEME_CLASSES.input} w-full font-mono border-warning-border`}
                 />
