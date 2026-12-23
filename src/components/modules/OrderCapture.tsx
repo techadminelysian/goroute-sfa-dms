@@ -685,7 +685,7 @@ export const OrderCapture: React.FC = () => {
           }`}
         >
           <FileSpreadsheet size={15} />
-          1. Warehouse Fulfillment & Net PO Sheet
+          1. Stock Allocation & Net PO
         </button>
 
         <button

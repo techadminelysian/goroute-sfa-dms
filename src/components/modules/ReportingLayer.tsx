@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAppStore } from '../../data/store';
 import { KPICard } from '../common/KPICard';
 import { PageHeader } from '../common/PageHeader';
@@ -138,9 +138,10 @@ const BE_REPORT_TABS: ReadonlySet<ReportTabId> = new Set([
 
 interface ReportingLayerProps {
   initialTab?: string;
+  onConsumeInitialTab?: () => void;
 }
 
-export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) => {
+export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab, onConsumeInitialTab }) => {
   const {
     activeTenant,
     activeTenantSettings,
@@ -255,18 +256,24 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
     return isBillingScoped ? 'BE_BILLING_REGISTER' : 'SALES_VS_COLLECTION';
   });
 
+  const consumedInitialTabRef = useRef<string | undefined>(undefined);
+
   useEffect(() => {
-    if (initialTab && VALID_REPORT_TABS.has(initialTab as ReportTabId)) {
+    if (initialTab && initialTab !== consumedInitialTabRef.current && VALID_REPORT_TABS.has(initialTab as ReportTabId)) {
+      consumedInitialTabRef.current = initialTab;
       const requested = initialTab as ReportTabId;
       if (!isBillingScoped || BE_REPORT_TABS.has(requested)) {
         setActiveReportTab(requested);
-        return;
+        onConsumeInitialTab?.();
       }
     }
+  }, [initialTab, isBillingScoped, onConsumeInitialTab]);
+
+  useEffect(() => {
     if (isBillingScoped && !BE_REPORT_TABS.has(activeReportTab)) {
       setActiveReportTab('BE_BILLING_REGISTER');
     }
-  }, [initialTab, isBillingScoped, activeReportTab]);
+  }, [isBillingScoped, activeReportTab]);
 
   // Global Business Owner Filters
   const [dateRangePreset, setDateRangePreset] = useState<DateRangePreset>('ALL');

@@ -262,7 +262,10 @@ export default function App() {
                   {activeModule === 'claims' && <ClaimsDashboard />}
 
                   {activeModule === 'reports' && (
-                    <ReportingLayer initialTab={reportInitialTab} />
+                    <ReportingLayer
+                      initialTab={reportInitialTab}
+                      onConsumeInitialTab={() => setReportInitialTab(undefined)}
+                    />
                   )}
 
                   {activeModule === 'setup' && (

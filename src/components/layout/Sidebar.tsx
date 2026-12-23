@@ -91,7 +91,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'orders',
-      label: 'Orders',
+      label: 'Sales Orders',
       icon: ShoppingCart,
       allowedRoles: ['ADMIN', 'SUB_ADMIN', 'ORDER_PUNCHER'],
       badge: pendingOrdersCount > 0 ? `${pendingOrdersCount}` : null,
@@ -99,7 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'inventory',
-      label: 'Dispatch & Depot',
+      label: 'Warehouse & Dispatch',
       icon: Boxes,
       allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'DISPATCHER'],
       badge: pendingDeliveryCount > 0 ? `${pendingDeliveryCount}` : null,
@@ -107,7 +107,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'billing',
-      label: 'Billing',
+      label: 'Billing & Invoices',
       icon: Receipt,
       allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ACCOUNTANT'],
       badge: pendingCreditNoteCount > 0 ? `${pendingCreditNoteCount}` : null,
@@ -115,7 +115,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'credit',
-      label: 'Credit',
+      label: 'Credit Control',
       icon: AlertTriangle,
       allowedRoles: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'],
       badge: overLimitPartiesCount > 0 ? `${overLimitPartiesCount}` : null,
