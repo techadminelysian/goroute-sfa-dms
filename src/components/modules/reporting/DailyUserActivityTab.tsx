@@ -42,6 +42,7 @@ interface DailyUserActivityTabProps {
   salesRepRemittanceLedger: SalesRepRemittanceEntry[];
   partyCreditRecords: PartyCreditRecord[];
   defaultCreditLimit?: number;
+  isBillingScoped?: boolean;
 }
 
 const ROLE_BADGE_CLASSES: Record<TrackedReportRole, string> = {
@@ -63,6 +64,7 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
   salesRepRemittanceLedger,
   partyCreditRecords,
   defaultCreditLimit,
+  isBillingScoped = false,
 }) => {
   const todayIST = useMemo(() => getISTDateStringSafe(), []);
   const [targetDate, setTargetDate] = useState<string>(todayIST);
@@ -70,11 +72,22 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sectionView, setSectionView] = useState<ActivitySectionView>('BOTH');
 
+  const effectiveUsers = useMemo(
+    () =>
+      isBillingScoped
+        ? users.filter((u) => u.role === 'COMMISSION_AGENT' || u.role === 'DISTRIBUTOR')
+        : users,
+    [isBillingScoped, users]
+  );
+
+  const effectiveRoleFilter: ActivityRoleFilter =
+    isBillingScoped && roleFilter === 'SALES_EXECUTIVE' ? 'ALL' : roleFilter;
+
   const activity = useMemo(
     () =>
       computeDailyUserActivity({
         targetDateIST: targetDate || todayIST,
-        users,
+        users: effectiveUsers,
         distributors,
         retailers,
         orders,
@@ -87,7 +100,7 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
     [
       targetDate,
       todayIST,
-      users,
+      effectiveUsers,
       distributors,
       retailers,
       orders,
@@ -100,7 +113,8 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
   );
 
   const filterRow = (row: (typeof activity.activeRows)[number]) => {
-    if (roleFilter !== 'ALL' && row.role !== roleFilter) return false;
+    if (isBillingScoped && row.role === 'SALES_EXECUTIVE') return false;
+    if (effectiveRoleFilter !== 'ALL' && row.role !== effectiveRoleFilter) return false;
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       if (!row.name.toLowerCase().includes(q) && !row.code.toLowerCase().includes(q)) {
@@ -113,13 +127,13 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
   const filteredActive = useMemo(
     () => activity.activeRows.filter(filterRow),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activity.activeRows, roleFilter, searchQuery]
+    [activity.activeRows, isBillingScoped, effectiveRoleFilter, searchQuery]
   );
 
   const filteredInactive = useMemo(
     () => activity.inactiveRows.filter(filterRow),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activity.inactiveRows, roleFilter, searchQuery]
+    [activity.inactiveRows, isBillingScoped, effectiveRoleFilter, searchQuery]
   );
 
   const filteredTotal = filteredActive.length + filteredInactive.length;
@@ -182,9 +196,6 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
               <Users size={16} className="text-sky-700 dark:text-sky-300" />
               Daily Active vs. Inactive Ordering Users
             </h2>
-            <p className="text-xs text-fg-muted mt-0.5">
-              Canonical non-cancelled order attribution across Sales Reps, CFS partners, and Distributors.
-            </p>
           </div>
           <button
             type="button"
@@ -211,12 +222,12 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
             </label>
 
             <select
-              value={roleFilter}
+              value={effectiveRoleFilter}
               onChange={(e) => setRoleFilter(e.target.value as ActivityRoleFilter)}
               className={`${THEME_CLASSES.select} font-semibold`}
             >
               <option value="ALL">All Roles</option>
-              <option value="SALES_EXECUTIVE">Sales Rep</option>
+              {!isBillingScoped && <option value="SALES_EXECUTIVE">Sales Rep</option>}
               <option value="COMMISSION_AGENT">CFS</option>
               <option value="DISTRIBUTOR">Distributor</option>
             </select>
@@ -269,7 +280,7 @@ export const DailyUserActivityTab: React.FC<DailyUserActivityTabProps> = ({
             {filteredTotal}
           </div>
           <div className="text-[11px] text-fg-subtle">
-            Sales Rep, CFS &amp; Distributor universe
+            {isBillingScoped ? 'Mapped CFS & Distributor universe' : 'Sales Rep, CFS & Distributor universe'}
           </div>
         </div>
 

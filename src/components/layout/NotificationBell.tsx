@@ -43,6 +43,7 @@ const NOTIFICATION_CATEGORY_MAP: Record<NotificationType, string> = {
   CLAIM_SETTLED: 'Claim Settled',
   CLAIM_REJECTED: 'Claim Rejected',
   CLAIM_EXPORTED: 'Claim Exported',
+  BE_DELEGATION_UPDATED: 'Desk Delegation',
 };
 
 function resolveTargetModule(notif: WorkflowNotification): string | null {
@@ -70,6 +71,7 @@ function resolveTargetModule(notif: WorkflowNotification): string | null {
     case 'CREDIT_NOTE_REJECTED':
     case 'PARTIAL_DELIVERY_LOGGED':
     case 'DELIVERY_QTY_ADJUSTED':
+    case 'BE_DELEGATION_UPDATED':
       return 'billing';
     case 'PAYMENT_VERIFIED':
     case 'PAYMENT_SHORT_RECEIPT_PENDING':

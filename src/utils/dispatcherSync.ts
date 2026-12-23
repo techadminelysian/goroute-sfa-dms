@@ -19,7 +19,7 @@ import {
   StockTransferItem,
   StockTransferStatus,
 } from '../types';
-import { getOrderEffectiveDispatchDate } from './dispatchBatching';
+import { getISTDateString, getOrderEffectiveDispatchDate, normalizeTimestampToISO } from './dispatchBatching';
 import { resolveOrderPrimaryDispatchPointId, UNMAPPED_DISPATCH_POINT_ID } from './dispatchRouting';
 
 export function isStockAdditionEntry(entryType?: StockEntryType | string | null): boolean {
@@ -321,13 +321,21 @@ export function normalizeDispatchAllocation(
       ? (statusUpper as DispatchAllocationStatus)
       : 'QUEUED';
 
+  const normDispatchDate =
+    getISTDateString(raw.dispatch_date) || normalizeTimestampToISO(raw.dispatch_date) || '';
+  const normConfirmedAt = normalizeTimestampToISO(raw.confirmed_at);
+  const normDispatchedAt = normalizeTimestampToISO(raw.dispatched_at);
+  const normDeliveredAt = normalizeTimestampToISO(raw.delivered_at);
+  const normUpdatedAt = normalizeTimestampToISO(raw.updated_at) || new Date().toISOString();
+  const batchDatePart = normDispatchDate ? getISTDateString(normDispatchDate) : '';
+
   return {
     id: raw.id || docId,
     tenant_id: raw.tenant_id || 'tenant_ms_enterprises',
     dispatch_point_id: raw.dispatch_point_id || UNMAPPED_DISPATCH_POINT_ID,
     dispatch_point_name: raw.dispatch_point_name || null,
-    dispatch_batch_id: raw.dispatch_batch_id || (raw.dispatch_date ? `BATCH-${raw.dispatch_date}` : ''),
-    dispatch_date: raw.dispatch_date || '',
+    dispatch_batch_id: raw.dispatch_batch_id || (batchDatePart ? `BATCH-${batchDatePart}` : ''),
+    dispatch_date: normDispatchDate,
     order_id: raw.order_id || '',
     order_number: raw.order_number || '',
     status,
@@ -343,11 +351,11 @@ export function normalizeDispatchAllocation(
     total_quantity: Number(raw.total_quantity) || lines.reduce((s, l) => s + l.quantity, 0),
     total_amount: Number(raw.total_amount) || 0,
     lines,
-    confirmed_at: raw.confirmed_at || null,
-    dispatched_at: raw.dispatched_at || null,
-    delivered_at: raw.delivered_at || null,
+    confirmed_at: normConfirmedAt,
+    dispatched_at: normDispatchedAt,
+    delivered_at: normDeliveredAt,
     delivered_by: raw.delivered_by || null,
-    updated_at: raw.updated_at || new Date().toISOString(),
+    updated_at: normUpdatedAt,
   };
 }
 

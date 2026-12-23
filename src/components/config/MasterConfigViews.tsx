@@ -897,7 +897,8 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
     let parsedCfsMarginRate = 0;
     const parsedCompanyMarginRates: Record<string, number> = {};
     if (usrRole === 'COMMISSION_AGENT') {
-      const rawRate = Number(usrCfsMarginRate);
+      const trimmedBaseRate = String(usrCfsMarginRate ?? '').trim();
+      const rawRate = trimmedBaseRate === '' ? 0 : Number(trimmedBaseRate);
       if (Number.isNaN(rawRate) || rawRate < 0 || rawRate > 100) {
         setFormError('CFS Margin Rate (%) must be between 0 and 100.');
         return;
@@ -911,13 +912,6 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
           parsedCompanyMarginRates[compId] = Math.round(n * 100) / 100;
         }
       });
-      const hasPositiveOverride = Object.values(parsedCompanyMarginRates).some((r) => r > 0);
-      if (parsedCfsMarginRate <= 0 && !hasPositiveOverride) {
-        setFormError(
-          'CFS Margin Rate (%) must be greater than 0% (or set at least one positive per-company override) so CFS orders do not silently accrue ₹0 margin.'
-        );
-        return;
-      }
     }
 
     const newUser: User = {
@@ -3059,7 +3053,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                       )}
                                     </div>
                                     <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-border/60">
-                                      {isCfsMarginRateConfigured(u) ? (
+                                      {isCfsMarginRateConfigured(u) ||
+                                      (u.cfs_company_margin_rates &&
+                                        Object.values(u.cfs_company_margin_rates).some(
+                                          (r) => r !== undefined && r !== null && !Number.isNaN(Number(r)) && Number(r) >= 0
+                                        )) ? (
                                         <span className={THEME_CLASSES.badgeSuccess}>
                                           <Coins size={10} />
                                           <span className="font-mono tabular-nums">
@@ -3070,10 +3068,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                       ) : (
                                         <span
                                           className={THEME_CLASSES.badgePending}
-                                          title="CFS margin rate is unconfigured (0%). Configure before invoicing CFS orders."
+                                          title="CFS margin rate is unconfigured. Configure in Setup > Users (0% is valid)."
                                         >
                                           <AlertTriangle size={10} />
-                                          <span>Rate Unconfigured (0%)</span>
+                                          <span>Rate Unconfigured</span>
                                         </span>
                                       )}
                                       {u.cfs_company_margin_rates && Object.keys(u.cfs_company_margin_rates).length > 0 && (
@@ -3168,6 +3166,39 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                                     </span>
                                   ) : isAdmin ? (
                                     <>
+                                      {u.role === 'BILLING' && (
+                                        <button
+                                          type="button"
+                                          disabled={u.id === currentUser?.id}
+                                          onClick={() => {
+                                            const nextActive = u.is_active === false;
+                                            const res = updateUser(u.id, { is_active: nextActive });
+                                            if (res && !res.success) {
+                                              setUserRosterBanner({
+                                                type: 'error',
+                                                text: res.error || 'Failed to update BE status.',
+                                              });
+                                              return;
+                                            }
+                                            setUserRosterBanner({
+                                              type: 'success',
+                                              text: `${u.name} marked ${nextActive ? 'Active' : 'Inactive'}.`,
+                                            });
+                                          }}
+                                          className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer shrink-0 ${
+                                            u.is_active === false
+                                              ? 'bg-muted border-border text-fg-muted hover:text-fg-emphasized'
+                                              : 'bg-success-subtle border-success-border text-success-fg hover:opacity-90'
+                                          }`}
+                                          title={
+                                            u.is_active === false
+                                              ? `Activate Billing Executive ${u.name}`
+                                              : `Deactivate Billing Executive ${u.name}`
+                                          }
+                                        >
+                                          {u.is_active === false ? 'Inactive' : 'Active'}
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         onClick={() => handleOpenResetModal(u)}
@@ -4005,7 +4036,16 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!editingCfsMarginUser) return;
-                const parsedRate = Math.min(100, Math.max(0, Math.round((Number(editCfsMarginRateInput) || 0) * 100) / 100));
+                const rawInput = String(editCfsMarginRateInput ?? '').trim();
+                const numericRate = rawInput === '' ? 0 : Number(rawInput);
+                if (Number.isNaN(numericRate) || numericRate < 0 || numericRate > 100) {
+                  setUserRosterBanner({
+                    type: 'error',
+                    text: `Please enter a valid CFS Margin Rate between 0% and 100% for ${editingCfsMarginUser.name}.`,
+                  });
+                  return;
+                }
+                const parsedRate = Math.round(numericRate * 100) / 100;
                 const nextCompanyRates: Record<string, number> = {};
                 Object.entries(editCfsCompanyRatesInput).forEach(([cid, valStr]) => {
                   const trimmed = String(valStr || '').trim();
@@ -4015,14 +4055,6 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     nextCompanyRates[cid] = Math.round(n * 100) / 100;
                   }
                 });
-                const hasPositiveOverride = Object.values(nextCompanyRates).some((r) => r > 0);
-                if (parsedRate <= 0 && !hasPositiveOverride) {
-                  setUserRosterBanner({
-                    type: 'error',
-                    text: `Please enter a positive CFS Margin Rate (> 0%) or a positive company override for ${editingCfsMarginUser.name}.`,
-                  });
-                  return;
-                }
                 const updateRes = updateUser(editingCfsMarginUser.id, {
                   cfs_margin_rate_percent: parsedRate,
                   cfs_payout_cycle: editCfsPayoutCycleInput,

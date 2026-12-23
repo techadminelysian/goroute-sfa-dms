@@ -6,7 +6,16 @@ import { CompanyLogo } from '../common/CompanyLogo';
 import { StockDeliveryVarianceAudit } from '../common/StockDeliveryVarianceAudit';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { buildPartyCreditRecords } from '../../utils/creditLedger';
-import { resolveEffectiveOrderSourceRole } from '../../utils/caRoutingLogic';
+import {
+  getMappedCreditNoteRequestsForBE,
+  getMappedInvoicesForBE,
+  getMappedOrdersForBE,
+  getMappedPartyIdsForBE,
+  getMappedPaymentsForBE,
+  getOrderFinancialSummary,
+  resolveEffectiveBEId,
+  resolveEffectiveOrderSourceRole,
+} from '../../utils/caRoutingLogic';
 import { getStockLedgerEntrySignedDelta } from '../../utils/dispatcherSync';
 import { formatISTDateOnly, formatISTDateTime } from '../../utils/dateFormat';
 import {
@@ -39,7 +48,11 @@ import {
   ValuationBasis,
 } from './reporting/reportUtils';
 import {
+  BEBillingRegisterTab,
+  BillWiseOutstandingAgeingTab,
   ClaimsAgingTab,
+  DeliveredNotBilledAgeingTab,
+  DiscountCreditNoteVerificationAuditTab,
   ReturnableCrateRegisterTab,
   SkuPerformanceTab,
 } from './reporting/ReportingExtendedTabs';
@@ -66,6 +79,7 @@ import {
   PackageX,
   Boxes,
   Users,
+  Receipt,
 } from 'lucide-react';
 
 type ReportTabId =
@@ -79,7 +93,11 @@ type ReportTabId =
   | 'DISPATCH_BATCH_HISTORY'
   | 'VARIANCE_AUDIT'
   | 'COLLECTIONS_WITH_LEDGER'
-  | 'DAILY_USER_ACTIVITY';
+  | 'DAILY_USER_ACTIVITY'
+  | 'BILL_WISE_AGEING'
+  | 'DELIVERED_NOT_BILLED_AGEING'
+  | 'BE_BILLING_REGISTER'
+  | 'DISCOUNT_CN_AUDIT';
 
 const DATE_PRESETS: Array<{ id: DateRangePreset; label: string }> = [
   { id: 'TODAY', label: 'Today' },
@@ -101,6 +119,21 @@ const VALID_REPORT_TABS: ReadonlySet<ReportTabId> = new Set([
   'VARIANCE_AUDIT',
   'COLLECTIONS_WITH_LEDGER',
   'DAILY_USER_ACTIVITY',
+  'BILL_WISE_AGEING',
+  'DELIVERED_NOT_BILLED_AGEING',
+  'BE_BILLING_REGISTER',
+  'DISCOUNT_CN_AUDIT',
+]);
+
+const BE_REPORT_TABS: ReadonlySet<ReportTabId> = new Set([
+  'BE_BILLING_REGISTER',
+  'DELIVERED_NOT_BILLED_AGEING',
+  'BILL_WISE_AGEING',
+  'COLLECTIONS_WITH_LEDGER',
+  'OUTSTANDING_CREDIT',
+  'DAILY_USER_ACTIVITY',
+  'DISCOUNT_CN_AUDIT',
+  'DISPATCH_BATCH_HISTORY',
 ]);
 
 interface ReportingLayerProps {
@@ -116,29 +149,124 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
     companies,
     dispatchPoints = [],
     skus,
-    orders,
-    invoices,
-    payments = [],
+    orders: rawOrders,
+    invoices: rawInvoices,
+    payments: rawPayments = [],
     claims,
-    retailers,
-    distributors = [],
-    users = [],
+    retailers: rawRetailers,
+    distributors: rawDistributors = [],
+    users: rawUsers = [],
     stockLedger,
-    returnableAssetLedger = [],
-    salesRepRemittanceLedger = [],
+    returnableAssetLedger: rawReturnableAssetLedger = [],
+    salesRepRemittanceLedger: rawSalesRepRemittanceLedger = [],
+    creditNoteRequests: rawCreditNoteRequests = [],
   } = useAppStore();
 
-  const [activeReportTab, setActiveReportTab] = useState<ReportTabId>(
-    initialTab && VALID_REPORT_TABS.has(initialTab as ReportTabId)
-      ? (initialTab as ReportTabId)
-      : 'SALES_VS_COLLECTION'
+  const isBillingScoped = (activeRole || currentUser?.role) === 'BILLING';
+  const orders = useMemo(
+    () =>
+      isBillingScoped
+        ? getMappedOrdersForBE(currentUser?.id, rawOrders, rawUsers, rawDistributors)
+        : rawOrders,
+    [isBillingScoped, currentUser?.id, rawOrders, rawUsers, rawDistributors]
   );
+  const mappedPartyIdsForBE = useMemo(
+    () =>
+      isBillingScoped
+        ? getMappedPartyIdsForBE(currentUser?.id, orders, rawUsers, rawDistributors)
+        : null,
+    [isBillingScoped, currentUser?.id, orders, rawUsers, rawDistributors]
+  );
+  const invoices = useMemo(
+    () => (isBillingScoped ? getMappedInvoicesForBE(rawInvoices, orders, mappedPartyIdsForBE) : rawInvoices),
+    [isBillingScoped, rawInvoices, orders, mappedPartyIdsForBE]
+  );
+  const creditNoteRequests = useMemo(
+    () =>
+      isBillingScoped
+        ? getMappedCreditNoteRequestsForBE(currentUser?.id, rawCreditNoteRequests, invoices)
+        : rawCreditNoteRequests,
+    [isBillingScoped, currentUser?.id, rawCreditNoteRequests, invoices]
+  );
+  const payments = useMemo(
+    () =>
+      isBillingScoped && mappedPartyIdsForBE
+        ? getMappedPaymentsForBE(rawPayments, invoices, mappedPartyIdsForBE)
+        : rawPayments,
+    [isBillingScoped, rawPayments, invoices, mappedPartyIdsForBE]
+  );
+  const retailers = useMemo(
+    () =>
+      isBillingScoped && mappedPartyIdsForBE
+        ? rawRetailers.filter(
+            (r) =>
+              mappedPartyIdsForBE.has(r.id) ||
+              Boolean(r.onboarded_by_user_id && mappedPartyIdsForBE.has(r.onboarded_by_user_id))
+          )
+        : rawRetailers,
+    [isBillingScoped, rawRetailers, mappedPartyIdsForBE]
+  );
+  const distributors = useMemo(
+    () =>
+      isBillingScoped && mappedPartyIdsForBE
+        ? rawDistributors.filter(
+            (d) =>
+              (currentUser?.id && resolveEffectiveBEId(d.billing_executive_id, rawUsers) === currentUser.id) ||
+              mappedPartyIdsForBE.has(d.id)
+          )
+        : rawDistributors,
+    [isBillingScoped, rawDistributors, mappedPartyIdsForBE, currentUser?.id, rawUsers]
+  );
+  const users = useMemo(
+    () =>
+      isBillingScoped && mappedPartyIdsForBE
+        ? rawUsers.filter(
+            (u) =>
+              (currentUser?.id && resolveEffectiveBEId(u.billing_executive_id, rawUsers) === currentUser.id) ||
+              mappedPartyIdsForBE.has(u.id)
+          )
+        : rawUsers,
+    [isBillingScoped, rawUsers, mappedPartyIdsForBE, currentUser?.id]
+  );
+  const salesRepRemittanceLedger = useMemo(
+    () =>
+      isBillingScoped && mappedPartyIdsForBE
+        ? rawSalesRepRemittanceLedger.filter((e) => mappedPartyIdsForBE.has(e.sales_rep_id))
+        : rawSalesRepRemittanceLedger,
+    [isBillingScoped, rawSalesRepRemittanceLedger, mappedPartyIdsForBE]
+  );
+  const returnableAssetLedger = useMemo(
+    () =>
+      isBillingScoped && mappedPartyIdsForBE
+        ? rawReturnableAssetLedger.filter(
+            (e) =>
+              (e.holder_id && mappedPartyIdsForBE.has(e.holder_id)) ||
+              (e.linked_order_id && orders.some((o) => o.id === e.linked_order_id))
+          )
+        : rawReturnableAssetLedger,
+    [isBillingScoped, rawReturnableAssetLedger, mappedPartyIdsForBE, orders]
+  );
+
+  const [activeReportTab, setActiveReportTab] = useState<ReportTabId>(() => {
+    if (initialTab && VALID_REPORT_TABS.has(initialTab as ReportTabId)) {
+      const requested = initialTab as ReportTabId;
+      if (!isBillingScoped || BE_REPORT_TABS.has(requested)) return requested;
+    }
+    return isBillingScoped ? 'BE_BILLING_REGISTER' : 'SALES_VS_COLLECTION';
+  });
 
   useEffect(() => {
     if (initialTab && VALID_REPORT_TABS.has(initialTab as ReportTabId)) {
-      setActiveReportTab(initialTab as ReportTabId);
+      const requested = initialTab as ReportTabId;
+      if (!isBillingScoped || BE_REPORT_TABS.has(requested)) {
+        setActiveReportTab(requested);
+        return;
+      }
     }
-  }, [initialTab]);
+    if (isBillingScoped && !BE_REPORT_TABS.has(activeReportTab)) {
+      setActiveReportTab('BE_BILLING_REGISTER');
+    }
+  }, [initialTab, isBillingScoped, activeReportTab]);
 
   // Global Business Owner Filters
   const [dateRangePreset, setDateRangePreset] = useState<DateRangePreset>('ALL');
@@ -198,7 +326,15 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
     });
   }, [allNonCancelledOrders, dateRangePreset, todayIST, globalDepotFilter, globalCompanyFilter, companies, skus, dispatchPoints]);
 
-  // Verified B2B payments filtered by Date Range
+  // Verified B2B payments filtered by Date Range + Company + Depot
+  const invoiceById = useMemo(
+    () => new Map((invoices || []).map((inv) => [inv.id, inv])),
+    [invoices]
+  );
+  const orderById = useMemo(
+    () => new Map((orders || []).map((ord) => [ord.id, ord])),
+    [orders]
+  );
   const verifiedB2BPaymentsAll = useMemo(
     () =>
       (payments || []).filter(
@@ -208,10 +344,71 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
   );
   const filteredVerifiedPayments = useMemo(
     () =>
-      verifiedB2BPaymentsAll.filter((p) =>
-        isDateInPreset(p.verified_at || p.payment_date || p.created_at, dateRangePreset, todayIST)
-      ),
-    [verifiedB2BPaymentsAll, dateRangePreset, todayIST]
+      verifiedB2BPaymentsAll.filter((p) => {
+        if (!isDateInPreset(p.verified_at || p.payment_date || p.created_at, dateRangePreset, todayIST)) {
+          return false;
+        }
+        if (globalCompanyFilter === 'ALL' && globalDepotFilter === 'ALL') {
+          return true;
+        }
+
+        const linkedInvoiceIds = [
+          p.matched_invoice_id,
+          ...(p.allocations || []).map((a) => a.invoice_id),
+          (p as { invoice_id?: string | null }).invoice_id,
+        ].filter((id): id is string => Boolean(id));
+
+        const linkedInvoices = linkedInvoiceIds
+          .map((id) => invoiceById.get(id))
+          .filter((inv): inv is NonNullable<typeof inv> => Boolean(inv));
+
+        const linkedOrderIds = [
+          ...(p.linked_order_ids || []),
+          (p as { order_id?: string | null }).order_id,
+          ...linkedInvoices.map((inv) => inv.order_id),
+        ].filter((id): id is string => Boolean(id));
+
+        const linkedOrders = linkedOrderIds
+          .map((id) => orderById.get(id))
+          .filter((ord): ord is NonNullable<typeof ord> => Boolean(ord));
+
+        if (linkedInvoices.length === 0 && linkedOrders.length === 0) {
+          return false;
+        }
+
+        const matchesCompany =
+          globalCompanyFilter === 'ALL' ||
+          linkedInvoices.some((inv) => inv.company_id === globalCompanyFilter) ||
+          linkedOrders.some(
+            (ord) =>
+              ord.company_id === globalCompanyFilter ||
+              (ord.company_ids || []).includes(globalCompanyFilter) ||
+              (ord.lines || []).some(
+                (l) => getEffectiveLineCompanyId(l, ord, skus) === globalCompanyFilter
+              )
+          );
+
+        const matchesDepot =
+          globalDepotFilter === 'ALL' ||
+          linkedInvoices.some((inv) => inv.dispatch_point_id === globalDepotFilter) ||
+          linkedOrders.some((ord) =>
+            doesOrderBelongToDispatchPoint(ord, globalDepotFilter, companies, skus, dispatchPoints)
+          );
+
+        return matchesCompany && matchesDepot;
+      }),
+    [
+      verifiedB2BPaymentsAll,
+      dateRangePreset,
+      todayIST,
+      globalCompanyFilter,
+      globalDepotFilter,
+      invoiceById,
+      orderById,
+      skus,
+      companies,
+      dispatchPoints,
+    ]
   );
 
   // 100% Reconciled Company-Wise Sales & Total Sales Value (exact same line basis!)
@@ -303,7 +500,7 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
     Math.round(partyCreditRecords.reduce((sum, p) => sum + (p.total_liability || 0), 0) * 100) / 100;
   const overLimitParties = partyCreditRecords.filter(isPartyOverLimit);
 
-  // Scoped Claims Summary (for KPI strip)
+  // Scoped Claims Summary (for Admin/Sub-Admin KPI strip)
   const scopedClaimsSummary = useMemo(() => {
     const list = claims.filter((c) => globalCompanyFilter === 'ALL' || c.company_id === globalCompanyFilter);
     const settled = list.filter((c) => c.status === 'SETTLED');
@@ -314,6 +511,46 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
       settledCount: settled.length,
     };
   }, [claims, globalCompanyFilter]);
+
+  // BE-Scoped Delivered, Not Yet Billed Summary (for Billing KPI strip)
+  const deliveredNotBilledSummary = useMemo(() => {
+    const invoicedOrderIds = new Set((invoices || []).map((inv) => inv.order_id).filter(Boolean));
+    const list = allNonCancelledOrders.filter((ord) => {
+      if (ord.status !== 'DELIVERED' || invoicedOrderIds.has(ord.id)) return false;
+      if (
+        globalDepotFilter !== 'ALL' &&
+        !doesOrderBelongToDispatchPoint(ord, globalDepotFilter, companies, skus, dispatchPoints)
+      ) {
+        return false;
+      }
+      if (globalCompanyFilter !== 'ALL') {
+        const hasLine = (ord.lines || []).some(
+          (l) => getEffectiveLineCompanyId(l, ord, skus) === globalCompanyFilter
+        );
+        const matchesHeader =
+          ord.company_id === globalCompanyFilter ||
+          (ord.company_ids || []).includes(globalCompanyFilter);
+        if (!hasLine && !matchesHeader) return false;
+      }
+      return true;
+    });
+    const totalValue = list.reduce(
+      (sum, ord) => sum + (getOrderFinancialSummary(ord, skus).totalAmountWithGst || 0),
+      0
+    );
+    return {
+      count: list.length,
+      totalValue: Math.round(totalValue * 100) / 100,
+    };
+  }, [
+    allNonCancelledOrders,
+    invoices,
+    globalDepotFilter,
+    globalCompanyFilter,
+    companies,
+    skus,
+    dispatchPoints,
+  ]);
 
   // Tab 1: Sales vs Collection Trend Graph Data (Daily / Weekly)
   const trendData = useMemo(() => {
@@ -494,7 +731,7 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
     });
 
     filteredOrders.forEach((ord) => {
-      const sourceRole = resolveEffectiveOrderSourceRole(ord, users, distributors);
+      const sourceRole = resolveEffectiveOrderSourceRole(ord, rawUsers, rawDistributors);
       let key: string;
       if (sourceRole === 'COMMISSION_AGENT') key = 'COMMISSION_AGENT';
       else if (sourceRole === 'SALES_EXECUTIVE') key = 'SALES_EXECUTIVE';
@@ -539,7 +776,7 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
       sharePct: totalSalesValue > 0 ? (b.value / totalSalesValue) * 100 : 0,
       creditUtilPct: b.creditLimit > 0 ? Math.max(0, (b.liability / b.creditLimit) * 100) : 0,
     }));
-  }, [filteredOrders, users, distributors, globalCompanyFilter, skus, partyCreditRecords, retailers, totalSalesValue]);
+  }, [filteredOrders, rawUsers, rawDistributors, globalCompanyFilter, skus, partyCreditRecords, retailers, totalSalesValue]);
 
   // Tab 5: Filtered Credit Records
   const filteredCreditRecords = useMemo(() => {
@@ -557,21 +794,36 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
       .sort((a, b) => b.total_liability - a.total_liability);
   }, [partyCreditRecords, creditPartyFilter, creditOverLimitOnly, creditSearch]);
 
-  const reportTabs: Array<{ id: ReportTabId; label: string; icon?: React.ElementType }> = [
-    { id: 'SALES_VS_COLLECTION', label: '1. Sales vs Collection' },
-    { id: 'INVENTORY_VALUATION', label: '2. Closing Stock' },
-    { id: 'SKU_PERFORMANCE', label: '3. SKUs & Dead Stock', icon: PackageX },
-    { id: 'CHANNEL_PERFORMANCE', label: '4. Channels' },
-    { id: 'OUTSTANDING_CREDIT', label: '5. Credit Health' },
-    { id: 'CLAIMS_AGING', label: '6. Claims Aging' },
-    { id: 'CRATE_REGISTER', label: '7. Crate Register', icon: Boxes },
-    { id: 'DISPATCH_BATCH_HISTORY', label: '8. Dispatch Batches', icon: Truck },
-    ...((currentUser?.role || activeRole) === 'ADMIN' || (currentUser?.role || activeRole) === 'SUB_ADMIN'
-      ? [{ id: 'VARIANCE_AUDIT' as ReportTabId, label: '9. Variance Audit', icon: AlertTriangle }]
-      : []),
-    { id: 'COLLECTIONS_WITH_LEDGER', label: '10. Daily Collections & Due', icon: DollarSign },
-    { id: 'DAILY_USER_ACTIVITY', label: '11. Daily Active / Inactive Users', icon: Users },
-  ];
+  const reportTabs: Array<{ id: ReportTabId; label: string; icon?: React.ElementType }> = isBillingScoped
+    ? [
+        { id: 'BE_BILLING_REGISTER', label: '1. Billing Register', icon: FileSpreadsheet },
+        { id: 'DELIVERED_NOT_BILLED_AGEING', label: '2. Delivered Not Billed', icon: Clock },
+        { id: 'BILL_WISE_AGEING', label: '3. Bill-Wise Ageing', icon: Receipt },
+        { id: 'COLLECTIONS_WITH_LEDGER', label: '4. Daily Collections & Due', icon: DollarSign },
+        { id: 'OUTSTANDING_CREDIT', label: '5. Credit Health' },
+        { id: 'DAILY_USER_ACTIVITY', label: '6. Active / Inactive Users', icon: Users },
+        { id: 'DISCOUNT_CN_AUDIT', label: '7. Discount/CN & Audit', icon: ShieldAlert },
+        { id: 'DISPATCH_BATCH_HISTORY', label: '8. Dispatch Batches', icon: Truck },
+      ]
+    : [
+        { id: 'SALES_VS_COLLECTION', label: '1. Sales vs Collection' },
+        { id: 'INVENTORY_VALUATION', label: '2. Closing Stock' },
+        { id: 'SKU_PERFORMANCE', label: '3. SKUs & Dead Stock', icon: PackageX },
+        { id: 'CHANNEL_PERFORMANCE', label: '4. Channels' },
+        { id: 'OUTSTANDING_CREDIT', label: '5. Credit Health' },
+        { id: 'CLAIMS_AGING', label: '6. Claims Aging' },
+        { id: 'CRATE_REGISTER', label: '7. Crate Register', icon: Boxes },
+        { id: 'DISPATCH_BATCH_HISTORY', label: '8. Dispatch Batches', icon: Truck },
+        ...((currentUser?.role || activeRole) === 'ADMIN' || (currentUser?.role || activeRole) === 'SUB_ADMIN'
+          ? [{ id: 'VARIANCE_AUDIT' as ReportTabId, label: '9. Variance Audit', icon: AlertTriangle }]
+          : []),
+        { id: 'COLLECTIONS_WITH_LEDGER', label: '10. Daily Collections & Due', icon: DollarSign },
+        { id: 'DAILY_USER_ACTIVITY', label: '11. Daily Active / Inactive Users', icon: Users },
+        { id: 'BILL_WISE_AGEING', label: '12. Bill-Wise Ageing', icon: Receipt },
+        { id: 'DELIVERED_NOT_BILLED_AGEING', label: '13. Delivered Not Billed', icon: Clock },
+        { id: 'BE_BILLING_REGISTER', label: '14. Billing Register', icon: FileSpreadsheet },
+        { id: 'DISCOUNT_CN_AUDIT', label: '15. Discount/CN & Verification Audit', icon: ShieldAlert },
+      ];
 
   // Global CSV Export Handlers for inline tabs
   const handleExportSalesCsv = () => {
@@ -681,7 +933,6 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
       <PageHeader
         icon={BarChart3}
         title={`${activeTenant.name} — Business Reports & Financial Audits`}
-        subtitle="Reconciled sales, stock valuation, credit health, claims, crates, and dispatch batches across 8 live reports."
       />
 
       {/* Report Tabs & Global Filters */}
@@ -798,14 +1049,29 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
           subtext={`${filteredVerifiedPayments.length} verified receipts`}
           accentColor="#059669"
         />
-        <KPICard
-          title="Claims Portfolio"
-          value={`₹${Math.round(scopedClaimsSummary.totalVal).toLocaleString('en-IN')}`}
-          delta={{ value: `${scopedClaimsSummary.openCount} open`, isPositive: scopedClaimsSummary.openCount === 0, label: 'claims' }}
-          icon={ShieldAlert}
-          subtext={`${scopedClaimsSummary.settledCount} settled`}
-          accentColor="#f59e0b"
-        />
+        {isBillingScoped ? (
+          <KPICard
+            title="Delivered, Not Yet Billed"
+            value={`₹${Math.round(deliveredNotBilledSummary.totalValue).toLocaleString('en-IN')}`}
+            delta={{
+              value: `${deliveredNotBilledSummary.count} orders`,
+              isPositive: deliveredNotBilledSummary.count === 0,
+              label: 'unbilled',
+            }}
+            icon={Clock}
+            subtext={deliveredNotBilledSummary.count > 0 ? 'Awaiting invoice generation' : 'All delivered orders billed'}
+            accentColor="#f59e0b"
+          />
+        ) : (
+          <KPICard
+            title="Claims Portfolio"
+            value={`₹${Math.round(scopedClaimsSummary.totalVal).toLocaleString('en-IN')}`}
+            delta={{ value: `${scopedClaimsSummary.openCount} open`, isPositive: scopedClaimsSummary.openCount === 0, label: 'claims' }}
+            icon={ShieldAlert}
+            subtext={`${scopedClaimsSummary.settledCount} settled`}
+            accentColor="#f59e0b"
+          />
+        )}
         <KPICard
           title="Net Party Outstanding"
           value={`₹${Math.round(totalOutstandingValue).toLocaleString('en-IN')}`}
@@ -830,9 +1096,6 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
                   <TrendingUp size={16} className="text-brand-fg" />
                   Sales vs. Collection Trend ({trendGranularity === 'DAILY' ? 'Daily' : 'Weekly'})
                 </h2>
-                <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-                  Reconciled non-cancelled order-line sales (bars) vs. verified cash &amp; bank collections (line).
-                </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <div className="inline-flex rounded-lg border border-border overflow-hidden bg-muted">
@@ -998,9 +1261,6 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
                 <FileSpreadsheet size={16} className="text-success-fg" />
                 Closing Stock &amp; Inventory Valuation ({globalDepotFilter === 'ALL' ? 'All Depots' : dispatchPoints.find((d) => d.id === globalDepotFilter)?.name || 'Selected Depot'})
               </h2>
-              <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-                Purchase inflows and sales dispatches are separated from internal depot transfers so stock movement stays accurate.
-              </p>
             </div>
             <button type="button" onClick={handleExportInventoryCsv} className={THEME_CLASSES.buttonSecondary}>
               <Download size={14} /> Export CSV
@@ -1139,9 +1399,6 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
                   <PieChart size={16} className="text-brand-fg" />
                   Channel &amp; Party-Type Performance
                 </h2>
-                <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-                  Revenue share and live credit utilization across CFS, Distributors, Sales Executives, GT, MT, and Institutional orders.
-                </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted cursor-pointer">
@@ -1211,9 +1468,6 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
                 <AlertTriangle size={16} className="text-destructive-fg" />
                 Party-Wise Credit Health &amp; Outstanding Ledger
               </h2>
-              <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-                Live receivables, approved limits, verified payments, and credit status across all CFS partners, distributors, and retailers.
-              </p>
             </div>
             <button type="button" onClick={handleExportCreditCsv} className={THEME_CLASSES.buttonSecondary}>
               <Download size={14} /> Export CSV
@@ -1490,9 +1744,6 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
                   <Truck size={16} className="text-info-fg" />
                   Daily Dispatch Batch History &amp; Fulfillment Audit
                 </h2>
-                <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-                  Chronological history of daily dispatch batches across depots, with IST timestamps and reconciled batch totals.
-                </p>
               </div>
               <button
                 type="button"
@@ -1750,6 +2001,90 @@ export const ReportingLayer: React.FC<ReportingLayerProps> = ({ initialTab }) =>
           salesRepRemittanceLedger={salesRepRemittanceLedger}
           partyCreditRecords={partyCreditRecords}
           defaultCreditLimit={activeTenantSettings?.credit_limit_default}
+          isBillingScoped={isBillingScoped}
+        />
+      )}
+
+      {activeReportTab === 'BILL_WISE_AGEING' && (
+        <BillWiseOutstandingAgeingTab
+          invoices={invoices.filter((inv) => {
+            if (globalCompanyFilter !== 'ALL' && inv.company_id !== globalCompanyFilter) return false;
+            if (globalDepotFilter !== 'ALL' && inv.dispatch_point_id !== globalDepotFilter) return false;
+            return true;
+          })}
+          retailers={retailers}
+          distributors={distributors}
+          users={users}
+          dispatchPoints={dispatchPoints}
+          defaultCreditDays={activeTenantSettings?.credit_days_threshold ?? 15}
+        />
+      )}
+
+      {activeReportTab === 'DELIVERED_NOT_BILLED_AGEING' && (
+        <DeliveredNotBilledAgeingTab
+          orders={allNonCancelledOrders.filter((ord) => {
+            if (
+              globalDepotFilter !== 'ALL' &&
+              !doesOrderBelongToDispatchPoint(ord, globalDepotFilter, companies, skus, dispatchPoints)
+            ) {
+              return false;
+            }
+            if (globalCompanyFilter !== 'ALL') {
+              const hasLine = (ord.lines || []).some(
+                (l) => getEffectiveLineCompanyId(l, ord, skus) === globalCompanyFilter
+              );
+              const matchesHeader =
+                ord.company_id === globalCompanyFilter ||
+                (ord.company_ids || []).includes(globalCompanyFilter);
+              if (!hasLine && !matchesHeader) return false;
+            }
+            return true;
+          })}
+          invoices={invoices}
+          dispatchPoints={dispatchPoints}
+          companies={companies}
+          skus={skus}
+        />
+      )}
+
+      {activeReportTab === 'BE_BILLING_REGISTER' && (
+        <BEBillingRegisterTab
+          invoices={invoices.filter((inv) => {
+            if (!isDateInPreset(inv.created_at || inv.invoice_date, dateRangePreset, todayIST)) return false;
+            if (globalCompanyFilter !== 'ALL' && inv.company_id !== globalCompanyFilter) return false;
+            if (globalDepotFilter !== 'ALL' && inv.dispatch_point_id !== globalDepotFilter) return false;
+            return true;
+          })}
+          dispatchPoints={dispatchPoints}
+        />
+      )}
+
+      {activeReportTab === 'DISCOUNT_CN_AUDIT' && (
+        <DiscountCreditNoteVerificationAuditTab
+          creditNoteRequests={creditNoteRequests.filter((req) =>
+            isDateInPreset(req.requested_at || req.created_at, dateRangePreset, todayIST)
+          )}
+          orders={orders.filter((ord) => {
+            if (!isDateInPreset(getOrderBookDateInput(ord), dateRangePreset, todayIST)) return false;
+            if (
+              globalDepotFilter !== 'ALL' &&
+              !doesOrderBelongToDispatchPoint(ord, globalDepotFilter, companies, skus, dispatchPoints)
+            ) {
+              return false;
+            }
+            if (globalCompanyFilter !== 'ALL') {
+              const hasLine = (ord.lines || []).some(
+                (l) => getEffectiveLineCompanyId(l, ord, skus) === globalCompanyFilter
+              );
+              const matchesHeader =
+                ord.company_id === globalCompanyFilter ||
+                (ord.company_ids || []).includes(globalCompanyFilter);
+              if (!hasLine && !matchesHeader) return false;
+            }
+            return true;
+          })}
+          users={rawUsers}
+          currentUser={currentUser}
         />
       )}
     </div>

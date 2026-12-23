@@ -56,13 +56,20 @@ import {
   resolveOrderCrateHolder,
   upsertReturnableAssetLedgerEntries,
 } from './crateCustody';
-import { getCanonicalFirestoreDocId, normalizeFirestoreOrder, normalizeFirestoreUser } from '../firebase/firestoreService';
+import {
+  getCanonicalFirestoreDocId,
+  normalizeFirestoreOrder,
+  normalizeFirestoreStockLedgerEntry,
+  normalizeFirestoreUser,
+} from '../firebase/firestoreService';
 import {
   buildDispatchBatchHistorySummaries,
   computeNextDayDispatchAssignment,
+  getConsolidatedDispatchOrdersForDate,
   getISTDateString,
   getOrderEffectiveDispatchDate,
   isOrderStageEligibleForDispatchQueue,
+  normalizeTimestampToISO,
   partitionDispatchOrdersForDate,
 } from './dispatchBatching';
 import {
@@ -70,6 +77,7 @@ import {
   buildInwardReceiptFromPO,
   calculateSignedStockDelta,
   getStockLedgerEntrySignedDelta,
+  normalizeDispatchAllocation,
   normalizeStockTransfer,
 } from './dispatcherSync';
 import {
@@ -2261,6 +2269,200 @@ export function runDispatchRoutingTestSuite() {
       getCanonicalFirestoreDocId('returnable_asset_ledger', auditClose.ledgerEntry.id, auditClose.ledgerEntry) ===
         'ral_adj_cross_dp_audit_1',
     `dpA=${dpAAfterIssue.available_crates}, dpB=${dpBAfterAudit.available_crates}, auditBal=${auditClose.newPartyBalance}`
+  );
+
+  // ============================================================================
+  // SCENARIO Q: HISTORICAL CONSOLIDATED DISPATCH SHEET & TIMESTAMP HYDRATION
+  // ============================================================================
+  const nov18MorningUtc = Date.parse('2026-11-18T06:30:00.000Z'); // 2026-11-18 12:00 IST
+  const tsPlain = { seconds: Math.floor(nov18MorningUtc / 1000), nanoseconds: 0 };
+  const tsAdmin = { _seconds: Math.floor(nov18MorningUtc / 1000), _nanoseconds: 0 };
+  const tsObj = { toDate: () => new Date(nov18MorningUtc) };
+
+  const hydratedOrderQ = normalizeFirestoreOrder('ord_q_ts', {
+    id: 'ord_q_ts',
+    tenant_id: 't1',
+    order_number: 'ORD-Q-TS',
+    channel: 'GT',
+    company_id: 'comp_a',
+    retailer_id: 'ret_q1',
+    retailer_name_raw: 'Timestamp Hydrated Store',
+    beat_name: 'Beat Q',
+    order_date: tsPlain as any,
+    created_at: tsAdmin as any,
+    dispatch_date: tsObj as any,
+    dispatched_at: tsPlain as any,
+    delivered_at: tsObj as any,
+    status: 'DELIVERED',
+    fulfillment_source: 'PRINCIPAL_PO',
+    total_amount: 2400,
+    tax_amount: 0,
+    has_below_cost_lines: false,
+    lines: [
+      {
+        id: 'lq1',
+        tenant_id: 't1',
+        order_id: 'ord_q_ts',
+        sku_id: 'sku_a1',
+        sku_name: 'Milk Powder 1L',
+        company_id: 'comp_a',
+        quantity: 0,
+        issued_qty: 12,
+        unit_price: 200,
+        landing_price: 160,
+        total: 2400,
+        is_below_cost: false,
+        expected_claim_total: 0,
+      },
+    ],
+  });
+
+  const hydratedLedgerQ = normalizeFirestoreStockLedgerEntry('sl_q_1', {
+    id: 'sl_q_1',
+    tenant_id: 't1',
+    company_id: 'comp_a',
+    sku_id: 'sku_a1',
+    sku_name: 'Milk Powder 1L',
+    entry_type: 'DISPATCH_OUT',
+    quantity: -10,
+    linked_order_id: 'ord_q_ledger',
+    timestamp: tsPlain as any,
+    ack_status: 'ACKED',
+    ack_timestamp: tsObj as any,
+    created_by: 'Dispatcher',
+    notes: 'Loaded',
+  });
+
+  const hydratedAllocQ = normalizeDispatchAllocation('da_q_1', {
+    id: 'da_q_1',
+    tenant_id: 't1',
+    order_id: 'ord_q_alloc',
+    order_number: 'ORD-Q-ALLOC',
+    retailer_id: 'ret_q2',
+    retailer_name: 'Alloc History Mart',
+    dispatch_point_id: 'dp_a',
+    dispatch_date: tsObj as any,
+    status: 'DISPATCHED',
+    dispatched_at: tsPlain as any,
+    lines: [],
+    updated_at: tsAdmin as any,
+  } as any);
+
+  assert(
+    'Q1: Hardened IST Date Parsing & Firestore Timestamp Hydration Return Empty For Invalid Input & Parse Timestamps/DD-MM-YYYY',
+    /^\d{4}-\d{2}-\d{2}$/.test(getISTDateString()) &&
+      getISTDateString(null) === '' &&
+      getISTDateString(undefined) === '' &&
+      getISTDateString('') === '' &&
+      getISTDateString('not-a-date') === '' &&
+      getISTDateString(tsPlain) === '2026-11-18' &&
+      getISTDateString(tsAdmin) === '2026-11-18' &&
+      getISTDateString(tsObj) === '2026-11-18' &&
+      getISTDateString('18-11-2026') === '2026-11-18' &&
+      getISTDateString('18/11/2026') === '2026-11-18' &&
+      Boolean(normalizeTimestampToISO(tsPlain)) &&
+      hydratedOrderQ.dispatch_date === '2026-11-18' &&
+      getISTDateString(hydratedOrderQ.dispatched_at) === '2026-11-18' &&
+      getISTDateString(hydratedLedgerQ.timestamp) === '2026-11-18' &&
+      hydratedAllocQ.dispatch_date === '2026-11-18',
+    `hydratedOrderQ=${JSON.stringify({ dd: hydratedOrderQ.dispatch_date, da: hydratedOrderQ.dispatched_at })}`
+  );
+
+  // Q2: Historical Reconstruction for Yesterday (2026-11-18, todayIST=2026-11-20)
+  const ordQDispatchedOnPastDate: Order = {
+    ...hydratedOrderQ,
+    id: 'ord_q_disp_past',
+    order_number: 'ORD-Q-DISP',
+    status: 'DISPATCHED',
+    dispatch_date: '2026-11-19', // scheduled D+1, actually dispatched D-2
+    dispatched_at: '2026-11-18T11:00:00Z',
+    delivered_at: null,
+  };
+  const ordQDeliveredOnPastDate: Order = {
+    ...hydratedOrderQ,
+    id: 'ord_q_deliv_past',
+    order_number: 'ORD-Q-DELIV',
+    status: 'delivered' as any,
+    dispatch_date: '2026-11-17',
+    dispatched_at: '2026-11-17T14:00:00Z',
+    delivered_at: '2026-11-18T15:00:00Z',
+  };
+  const ordQPoGenUnconfirmedPast: Order = {
+    ...hydratedOrderQ,
+    id: 'ord_q_pogen',
+    order_number: 'ORD-Q-POGEN',
+    status: 'PO_GENERATED',
+    confirmed_at: null,
+    dispatch_date: null,
+    dispatched_at: null,
+    delivered_at: null,
+    order_date: '2026-11-18T05:00:00Z',
+    created_at: '2026-11-18T05:00:00Z',
+  };
+  const ordQViaAlloc: Order = {
+    ...hydratedOrderQ,
+    id: 'ord_q_alloc',
+    order_number: 'ORD-Q-ALLOC',
+    status: 'DISPATCHED',
+    dispatch_date: '2026-11-19',
+    dispatched_at: null,
+    delivered_at: null,
+    confirmed_at: '2026-11-17T08:00:00Z',
+    order_date: '2026-11-17T08:00:00Z',
+  };
+  const ordQViaLedger: Order = {
+    ...hydratedOrderQ,
+    id: 'ord_q_ledger',
+    order_number: 'ORD-Q-LEDGER',
+    status: 'DISPATCHED',
+    dispatch_date: '2026-11-19',
+    dispatched_at: null,
+    delivered_at: null,
+    confirmed_at: '2026-11-17T08:00:00Z',
+    order_date: '2026-11-17T08:00:00Z',
+  };
+  const ordQCancelledPast: Order = {
+    ...hydratedOrderQ,
+    id: 'ord_q_cancelled',
+    order_number: 'ORD-Q-CANC',
+    status: 'CANCELLED',
+    dispatch_date: '2026-11-18',
+    order_date: '2026-11-18T06:00:00Z',
+  };
+
+  const pastConsolidatedQ = getConsolidatedDispatchOrdersForDate({
+    orders: [
+      ordQDispatchedOnPastDate,
+      ordQDeliveredOnPastDate,
+      ordQPoGenUnconfirmedPast,
+      ordQViaAlloc,
+      ordQViaLedger,
+      ordQCancelledPast,
+    ],
+    targetDate: '2026-11-18',
+    includeAlreadyDispatched: true,
+    dispatchAllocations: [hydratedAllocQ],
+    stockLedger: [hydratedLedgerQ],
+    todayIST: '2026-11-20',
+  });
+
+  const matrixWithIssuedQtyQ = buildDispatchSkuPartyMatrix(
+    [ordQDispatchedOnPastDate],
+    'dp_a',
+    [compK],
+    [skuK],
+    [],
+    [dpK]
+  );
+
+  assert(
+    'Q2: Past Date Dispatch Sheet Reconstructs Event-Matched, Pre-Dispatch PO_GENERATED, Allocation/Ledger Orders & Issued Qty Matrix',
+    pastConsolidatedQ.isPastDate === true &&
+      pastConsolidatedQ.manifestOrders.map((o) => o.id).sort().join(',') ===
+        'ord_q_alloc,ord_q_deliv_past,ord_q_disp_past,ord_q_ledger,ord_q_pogen' &&
+      !pastConsolidatedQ.manifestOrders.some((o) => o.id === 'ord_q_cancelled') &&
+      matrixWithIssuedQtyQ.grandTotalQuantity === 12,
+    `manifest=${pastConsolidatedQ.manifestOrders.map((o) => o.id).join(',')}, matrixQty=${matrixWithIssuedQtyQ.grandTotalQuantity}`
   );
 
   const passedCount = results.filter((r) => r.passed).length;

@@ -3,11 +3,18 @@ import { useAppStore } from '../../data/store';
 import { Order, OrderInvoicingType } from '../../types';
 import { PageHeader } from '../common/PageHeader';
 import {
+  getCoveredAbsentBEs,
+  getMappedCreditNoteRequestsForBE,
+  getMappedInvoicesForBE,
+  getMappedOrdersForBE,
+  getMappedPartyIdsForBE,
   isOrderAssignedToBE,
   isOrderUnassignedToAnyBE,
   getOrderFinancialSummary,
+  resolveEffectiveBEId,
   resolveEffectiveOrderSourceRole,
   resolveLineTaxRate,
+  resolveOrderPrimaryOwnerBEId,
 } from '../../utils/caRoutingLogic';
 import { buildPartyCreditRecords, resolveOrderCreditExposure } from '../../utils/creditLedger';
 import { isOnboardingAuthorized } from '../../utils/authClient';
@@ -30,7 +37,13 @@ import {
   detectClosingTransferDiscrepancies,
   getDepotAvailableStockMap,
 } from '../../utils/stockAvailability';
-import { formatBestISTDateTime, sortNewestFirst } from '../../utils/dateFormat';
+import {
+  formatBestISTDateTime,
+  formatISTDateTime,
+  parseTimestampMs,
+  sortNewestFirst,
+  sortOldestFirst,
+} from '../../utils/dateFormat';
 import { KPICard } from '../common/KPICard';
 import { CompanyLogo } from '../common/CompanyLogo';
 import { AdminOwnerAnalytics, DASHBOARD_PERIOD_LABELS, DashboardPeriod, isPartyOverLimit, isSellableSku } from './AdminOwnerAnalytics';
@@ -40,7 +53,6 @@ import { addDaysToYYYYMMDD, getISTDateString } from '../../utils/dispatchBatchin
 import { computeTodayPulseSummary } from '../../utils/dailyBusinessReports';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { resolveDisplayUserCode } from '../../utils/userCode';
-import { BEDistributorOnboardingModal } from '../common/BEDistributorOnboardingModal';
 import { BEDistributorOrderPunchModal } from '../common/BEDistributorOrderPunchModal';
 import {
   Home,
@@ -76,17 +88,21 @@ import {
   FileSpreadsheet,
   Target,
   Wallet,
-  Users
+  Users,
+  Search,
+  Filter
 } from 'lucide-react';
 
 interface HomeViewProps {
   onNavigate: (module: string) => void;
+  onOpenBillingOrder?: (orderId: string) => void;
   onOpenReportTab?: (tabId: 'COLLECTIONS_WITH_LEDGER' | 'DAILY_USER_ACTIVITY') => void;
   onOpenOnboarding: () => void;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
   onNavigate,
+  onOpenBillingOrder,
   onOpenReportTab,
   onOpenOnboarding,
 }) => {
@@ -116,6 +132,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     users = [],
     currentUser,
     updateOrderStatus,
+    markOrdersDelivered,
     updateClaimStatus,
     addOrder,
     updateOrder,
@@ -125,13 +142,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [selectedOrderForReview, setSelectedOrderForReview] = useState<Order | null>(null);
   const [homeReviewInvoicingType, setHomeReviewInvoicingType] = useState<OrderInvoicingType>('REGISTERED_GST');
   const [homeReviewError, setHomeReviewError] = useState<string | null>(null);
-  const [isBEOnboardOpen, setIsBEOnboardOpen] = useState(false);
   const [isBEPunchOpen, setIsBEPunchOpen] = useState(false);
   const [selectedBEClientId, setSelectedBEClientId] = useState<string | undefined>(undefined);
   const [homeBanner, setHomeBanner] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
   const [triageTab, setTriageTab] = useState<'ALL' | 'GRN' | 'PARTIAL' | 'EXCESS' | 'TRANSFER' | 'TYPO'>('ALL');
   const [previewProofUrl, setPreviewProofUrl] = useState<string | null>(null);
   const [dashboardPeriod, setDashboardPeriod] = useState<DashboardPeriod>('ALL');
+  const [beLookupQuery, setBeLookupQuery] = useState('');
+  const [beBlockedOnlyFilter, setBeBlockedOnlyFilter] = useState(false);
+  const [beCnTrackerFilter, setBeCnTrackerFilter] = useState<'ALL' | 'PENDING_ADMIN_APPROVAL' | 'APPROVED' | 'REJECTED'>('ALL');
 
   // Strict access gate: Tenant Setup is restricted to authorized platform administrators
   const isOnboardingAdmin = isOnboardingAuthorized(currentUser);
@@ -294,13 +313,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
       buildSalesRepRemittanceSummaries({
         tenantId: activeTenant?.id || 'tenant_ms_enterprises',
         users,
-        orders: safeOrders,
+        orders:
+          activeRole === 'BILLING'
+            ? getMappedOrdersForBE(currentUser?.id, safeOrders, users, distributors)
+            : safeOrders,
         payments,
         remittanceLedger: salesRepRemittanceLedger,
         companies,
         dispatchPoints,
+        billingExecutiveIdFilter:
+          activeRole === 'BILLING' ? currentUser?.id || '__none__' : null,
       }),
-    [activeTenant?.id, users, safeOrders, payments, salesRepRemittanceLedger, companies, dispatchPoints]
+    [activeTenant?.id, activeRole, currentUser?.id, users, safeOrders, distributors, payments, salesRepRemittanceLedger, companies, dispatchPoints]
   );
   const totalSalesRepPendingRemittance = salesRepSummaries.reduce((s, r) => s + r.pendingRemittance, 0);
   const pendingSalesRepRemittancesCount = payments.filter(
@@ -576,7 +600,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
         <PageHeader
           icon={Home}
           title="Operational Overview"
-          subtitle="Live sales, stock valuation, collections, credit health, and dispatch readiness across your business."
           actions={
             <div
               className="inline-flex items-center rounded-lg border border-border bg-muted p-0.5"
@@ -1030,9 +1053,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     <AlertTriangle size={15} className="text-warning-fg" />
                     Unassigned BE Mapping Exception Queue ({unassignedOrders.length})
                   </h2>
-                  <p className="text-[11px] text-fg-muted mt-0.5">
-                    Orders without a mapped Billing Executive are isolated here instead of leaking to a default BE desk.
-                  </p>
                 </div>
                 <button
                   type="button"
@@ -1118,9 +1138,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 />
                 Unified Approvals &amp; Discrepancy Workspace ({totalOperationalVariancesCount})
               </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                Audit PO inward variances, delivery adjustments, excess dispatches, closing transfers, and pending verifications in one view.
-              </p>
             </div>
             <div className="flex items-center gap-2">
               {pendingStockCorrections.length > 0 && (
@@ -1485,60 +1502,312 @@ export const HomeView: React.FC<HomeViewProps> = ({
   // 2. BILLING EXECUTIVE HOME (Billing Queue)
   // ---------------------------------------------------------------------------
   if (activeRole === 'BILLING') {
-    const billingExecutives = users.filter((u) => u.role === 'BILLING');
-
-    // Determine effective current Billing Executive:
-    // Strictly scoped to the logged-in Billing Executive's profile
+    // Strictly scoped to the signed-in Billing Executive's user ID (no fallback to another BE or 'usr_billing_1')
     const currentBEUser =
-      (currentUser?.role === 'BILLING'
+      currentUser?.role === 'BILLING'
         ? currentUser
-        : users.find((u) => u.id === currentUser?.id && u.role === 'BILLING')) ||
-      billingExecutives.find((u) => u.role === 'BILLING') ||
-      billingExecutives[0];
+        : users.find((u) => u.id === currentUser?.id && u.role === 'BILLING') || null;
 
-    const effectiveCurrentBEId = currentBEUser?.id || 'usr_billing_1';
+    const effectiveCurrentBEId = currentBEUser?.id || '';
     const currentBEName = currentBEUser?.name || 'Unassigned BE';
+    const isSelfOnLeave = currentBEUser?.leave_status === 'ON_LEAVE';
+    const selfCoverBE = currentBEUser?.delegate_be_id
+      ? users.find((u) => u.id === currentBEUser.delegate_be_id)
+      : undefined;
 
-    // Commission Agents assigned to this Billing Executive
+    // Absent BEs whose desk is currently delegated to this BE
+    const coveredAbsentBEs = getCoveredAbsentBEs(effectiveCurrentBEId, users);
+
+    // Commission Agents assigned to this BE (or covered absent BEs)
     const assignedCAs = users.filter(
-      (u) => u.role === 'COMMISSION_AGENT' && u.billing_executive_id === effectiveCurrentBEId
+      (u) =>
+        u.role === 'COMMISSION_AGENT' &&
+        resolveEffectiveBEId(u.billing_executive_id, users) === effectiveCurrentBEId
     );
 
-    // Filter orders to those taken by this BE's assigned raisers (CFS, SE, Distributors) or tagged to this BE
-    const beQueueOrders = safeOrders.filter((o) =>
-      isOrderAssignedToBE(o, effectiveCurrentBEId, users, distributors)
+    // Unified Single Source of Truth BE-scoped datasets
+    const beQueueOrders = getMappedOrdersForBE(
+      effectiveCurrentBEId,
+      safeOrders,
+      users,
+      distributors
+    );
+    const beMappedPartyIds = getMappedPartyIdsForBE(
+      effectiveCurrentBEId,
+      beQueueOrders,
+      users,
+      distributors
+    );
+    const beInvoices = getMappedInvoicesForBE(safeInvoices, beQueueOrders, beMappedPartyIds);
+    const beCreditNoteRequests = getMappedCreditNoteRequestsForBE(
+      effectiveCurrentBEId,
+      creditNoteRequests || [],
+      beInvoices
     );
 
-    const postVerifiedStatuses = ['VERIFIED', 'VERIFIED_BY_BILLING', 'CONFIRMED', 'APPROVED', 'PO_GENERATED', 'PUNCHED_TO_PRINCIPAL', 'PRINCIPAL_DISPATCHED'];
-    const pendingVerificationOrders = beQueueOrders.filter((o) => {
-      const isVerified = postVerifiedStatuses.includes(o.status) || Boolean(o.verified_at);
-      const isTerminated = ['CANCELLED', 'INVOICED', 'DISPATCHED', 'DELIVERED'].includes(o.status);
-      return !isVerified && !isTerminated;
-    });
-    const readyToInvoiceOrders = beQueueOrders.filter(
-      (o) => o.status === 'DELIVERED'
-    );
+    // Helper: identify whether an order belongs to a delegated absent BE desk
+    const getCoverSourceBE = (ord: Order) => {
+      const ownerId = resolveOrderPrimaryOwnerBEId(ord, users, distributors);
+      if (!ownerId || ownerId === effectiveCurrentBEId) return null;
+      return coveredAbsentBEs.find((b) => b.id === ownerId) || null;
+    };
 
-    const directBEOrders = safeOrders.filter(
+    const formatAgeCompact = (tsInput?: string | number | null): string => {
+      const ms = parseTimestampMs(tsInput);
+      if (!ms) return '—';
+      const diffMins = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+      if (diffMins < 60) return `${diffMins}m`;
+      const hours = Math.floor(diffMins / 60);
+      const mins = diffMins % 60;
+      if (hours < 24) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+      const days = Math.floor(hours / 24);
+      const remHours = hours % 24;
+      return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+    };
+
+    const beInvoiceOrderIds = new Set(beInvoices.map((inv) => inv.order_id));
+
+    // Exclude CANCELLED and INVOICED orders from active Home work queues
+    const activeWorkOrders = beQueueOrders.filter(
       (o) =>
-        o.is_direct_be_order ||
-        o.channel === 'DISTRIBUTOR' ||
-        o.channel === 'INSTITUTIONAL' ||
-        !o.commission_agent_id
+        o.status !== 'CANCELLED' &&
+        o.status !== 'INVOICED' &&
+        o.status !== 'VERIFIED_AND_INVOICED' &&
+        !beInvoiceOrderIds.has(o.id)
     );
 
-    // Invoices relevant to this BE's orders
-    const beInvoices = safeInvoices.filter((inv) => {
-      const relatedOrder = safeOrders.find((o) => o.id === inv.order_id);
-      if (relatedOrder) {
-        return isOrderAssignedToBE(relatedOrder, effectiveCurrentBEId, users, distributors);
-      }
-      return true;
+    // Step 1: Orders Pending Verification (FIFO Oldest-First)
+    const postVerifiedStatuses = [
+      'VERIFIED',
+      'VERIFIED_BY_BILLING',
+      'CONFIRMED',
+      'APPROVED',
+      'PO_GENERATED',
+      'PUNCHED_TO_PRINCIPAL',
+      'PRINCIPAL_DISPATCHED',
+    ];
+    const pendingVerificationOrders = sortOldestFirst(
+      activeWorkOrders.filter((o) => {
+        const isVerified = postVerifiedStatuses.includes(o.status) || Boolean(o.verified_at);
+        const isDispatchedOrDelivered = ['DISPATCHED', 'DELIVERED'].includes(o.status);
+        return !isVerified && !isDispatchedOrDelivered;
+      }),
+      (o) => o.created_at || o.order_date
+    );
+
+    let overLimitCount = 0;
+    let priceVarianceCount = 0;
+    let missingModeCount = 0;
+    const verificationBlockFlagsByOrderId = new Map<
+      string,
+      { overLimit: boolean; priceGap: boolean; missingMode: boolean; isBlocked: boolean }
+    >();
+
+    pendingVerificationOrders.forEach((ord) => {
+      const fin = getOrderFinancialSummary(ord, safeSkus);
+      const exp = resolveOrderCreditExposure({
+        order: ord,
+        overrideOrderValue: fin.totalAmountWithGst,
+        retailers: safeRetailers,
+        distributors,
+        users,
+        orders: safeOrders,
+        invoices: safeInvoices,
+        payments,
+        defaultCreditLimit: creditThreshold,
+      });
+      const overLimit = exp.creditTracked !== false && exp.isExceeded;
+      const priceGap =
+        Boolean(ord.has_below_cost_lines) ||
+        (ord.lines || []).some((l) => l.is_below_cost || l.unit_price < l.landing_price);
+      const missingMode = !ord.order_invoicing_type;
+      const isBlocked = overLimit || priceGap || missingMode;
+
+      if (overLimit) overLimitCount += 1;
+      if (priceGap) priceVarianceCount += 1;
+      if (missingMode) missingModeCount += 1;
+
+      verificationBlockFlagsByOrderId.set(ord.id, {
+        overLimit,
+        priceGap,
+        missingMode,
+        isBlocked,
+      });
     });
-    const beInvoicedValue = beInvoices.reduce((sum, inv) => sum + (inv.total_amount || 0), 0);
+
+    const blockedHeldOrders = pendingVerificationOrders.filter(
+      (o) => verificationBlockFlagsByOrderId.get(o.id)?.isBlocked
+    );
+    const displayedVerificationOrders = beBlockedOnlyFilter
+      ? blockedHeldOrders
+      : pendingVerificationOrders;
+
+    const oldestPendingAge =
+      pendingVerificationOrders.length > 0
+        ? formatAgeCompact(
+            pendingVerificationOrders[0].created_at || pendingVerificationOrders[0].order_date
+          )
+        : '—';
+
+    // Step 2: Out for Delivery (FIFO Oldest-First)
+    const dispatchedMappedOrders = sortOldestFirst(
+      activeWorkOrders.filter(
+        (o) => o.status === 'DISPATCHED' || o.status === 'PRINCIPAL_DISPATCHED'
+      ),
+      (o) => o.dispatched_at || o.dispatch_date || o.updated_at || o.created_at || o.order_date
+    );
+    const oldestDispatchedAge =
+      dispatchedMappedOrders.length > 0
+        ? formatAgeCompact(
+            dispatchedMappedOrders[0].dispatched_at ||
+              dispatchedMappedOrders[0].dispatch_date ||
+              dispatchedMappedOrders[0].updated_at ||
+              dispatchedMappedOrders[0].created_at ||
+              dispatchedMappedOrders[0].order_date
+          )
+        : '—';
+
+    // Step 3: Delivered, Not Yet Billed (Strictly DELIVERED & Uninvoiced, FIFO Oldest-First)
+    const readyToInvoiceOrders = sortOldestFirst(
+      activeWorkOrders.filter((o) => o.status === 'DELIVERED'),
+      (o) => o.delivered_at || o.updated_at || o.dispatched_at || o.created_at || o.order_date
+    );
+    const readyToInvoiceTotalValue = readyToInvoiceOrders.reduce(
+      (sum, ord) => sum + (getOrderFinancialSummary(ord, safeSkus).totalAmountWithGst || 0),
+      0
+    );
+    const oldestDeliveredAge =
+      readyToInvoiceOrders.length > 0
+        ? formatAgeCompact(
+            readyToInvoiceOrders[0].delivered_at ||
+              readyToInvoiceOrders[0].updated_at ||
+              readyToInvoiceOrders[0].created_at ||
+              readyToInvoiceOrders[0].order_date
+          )
+        : '—';
+
+    // Step 4: Today's Billing & Admin Approvals (strictly by inv.created_at when available)
+    const todayIST = getISTDateString(new Date());
+    const invoicesRaisedToday = beInvoices.filter((inv) => {
+      const dateSource = inv.created_at || inv.invoice_date;
+      return Boolean(dateSource) && getISTDateString(dateSource) === todayIST;
+    });
+    const pendingBECNApprovalsCount = beCreditNoteRequests.filter(
+      (r) => r.status === 'PENDING_ADMIN_APPROVAL'
+    ).length;
+
+    // CN Request Tracker counts & filtered rows
+    const sortedBECnRequests = sortNewestFirst(beCreditNoteRequests, (r) => r.requested_at || r.created_at);
+    const cnApprovedCount = beCreditNoteRequests.filter((r) => r.status === 'APPROVED').length;
+    const cnRejectedCount = beCreditNoteRequests.filter((r) => r.status === 'REJECTED').length;
+    const filteredBECnRequests =
+      beCnTrackerFilter === 'ALL'
+        ? sortedBECnRequests
+        : sortedBECnRequests.filter((r) => r.status === beCnTrackerFilter);
+
+    // Read-Only Tenant-Wide Order & Invoice Status Lookup (no action buttons for non-mapped records)
+    const trimmedLookup = beLookupQuery.trim().toLowerCase();
+    const lookupOrderMatches =
+      trimmedLookup.length >= 2
+        ? sortNewestFirst(
+            safeOrders.filter(
+              (o) =>
+                o.order_number.toLowerCase().includes(trimmedLookup) ||
+                o.retailer_name_raw.toLowerCase().includes(trimmedLookup)
+            )
+          ).slice(0, 6)
+        : [];
+    const lookupInvoiceMatches =
+      trimmedLookup.length >= 2
+        ? sortNewestFirst(
+            safeInvoices.filter(
+              (inv) =>
+                inv.invoice_number.toLowerCase().includes(trimmedLookup) ||
+                inv.retailer_name.toLowerCase().includes(trimmedLookup)
+            ),
+            (inv) => inv.created_at || inv.invoice_date
+          ).slice(0, 6)
+        : [];
+    const mappedOrderIdSet = new Set(beQueueOrders.map((o) => o.id));
+    const mappedInvoiceIdSet = new Set(beInvoices.map((i) => i.id));
+
+    // Strictly scoped direct Distributor / Institutional orders (NO Universal BE Queue leak)
+    const directBEOrders = sortNewestFirst(
+      activeWorkOrders.filter(
+        (o) =>
+          o.is_direct_be_order ||
+          o.channel === 'DISTRIBUTOR' ||
+          o.channel === 'INSTITUTIONAL' ||
+          o.source_type === 'BE_DIRECT'
+      )
+    );
+
+    const handleInlineVerifyOrder = async (ord: Order) => {
+      if (!effectiveCurrentBEId) {
+        setHomeBanner({
+          type: 'error',
+          message: 'Your Billing Executive profile is missing or unassigned. Contact Admin.',
+        });
+        return;
+      }
+      const fin = getOrderFinancialSummary(ord, safeSkus);
+      const exposure = resolveOrderCreditExposure({
+        order: ord,
+        overrideOrderValue: fin.totalAmountWithGst,
+        retailers: safeRetailers,
+        distributors,
+        users,
+        orders: safeOrders,
+        invoices: safeInvoices,
+        payments,
+        defaultCreditLimit: creditThreshold,
+      });
+      const ret = safeRetailers.find(
+        (r) => r.id === ord.retailer_id || r.name.toLowerCase() === ord.retailer_name_raw.toLowerCase()
+      );
+      const invType: OrderInvoicingType =
+        ord.order_invoicing_type || (ret?.gstin ? 'REGISTERED_GST' : 'UNREGISTERED_CASH');
+      const isOverCredit = exposure.creditTracked !== false && exposure.isExceeded;
+      const reason = isOverCredit
+        ? `Billing Executive Authorized: Credit variance (Shortage ₹${exposure.fundShortage.toLocaleString('en-IN')}) approved (${invType === 'REGISTERED_GST' ? 'Registered GST' : 'Unregistered Cash'}).`
+        : `Verified & Approved by Billing Executive (${invType === 'REGISTERED_GST' ? 'Registered GST' : 'Unregistered Cash'})`;
+
+      const res = await verifyAndApproveOrderByBilling(ord.id, effectiveCurrentBEId, reason, undefined, invType);
+      if (!res.success) {
+        setHomeBanner({
+          type: 'error',
+          message: res.error || `Unable to verify order ${ord.order_number}.`,
+        });
+        return;
+      }
+      setHomeBanner({
+        type: 'success',
+        message: `Order ${ord.order_number} verified and queued for Dispatch / PO confirmation.`,
+      });
+    };
+
+    const handleInlineMarkDelivered = (ord: Order) => {
+      const res = markOrdersDelivered({
+        orderIds: [ord.id],
+        deliveredByName: currentUser?.name || 'Billing Executive',
+        deliveredByRole: 'BILLING',
+        proofRef: 'PAPER-SHEET-HOME',
+      });
+      if (!res.success) {
+        setHomeBanner({
+          type: 'error',
+          message: res.message || `Failed to mark ${ord.order_number} delivered.`,
+        });
+        return;
+      }
+      setHomeBanner({
+        type: 'success',
+        message: `Order ${ord.order_number} marked DELIVERED and unlocked in Ready to Invoice.`,
+      });
+    };
 
     return (
-      <div className="space-y-6">
+      <div className="space-y-4">
         {homeBanner && (
           <div
             className={`p-3 rounded-xl border flex items-center justify-between gap-3 text-xs ${
@@ -1566,231 +1835,608 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </button>
           </div>
         )}
-        {/* Billing Executive Desk Header */}
-        <div className={`flex flex-wrap items-center justify-between gap-4 ${THEME_CLASSES.card} p-4`}>
-          <div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
-              <Home size={16} /> Home — Billing Work Queue
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className={THEME_CLASSES.heading1}>
-                Billing Console & Accounting Sync
-              </h1>
-              <span className={THEME_CLASSES.badgeBrand}>
-                <UserCheck size={12} />
-                <span>Desk: {currentBEName}</span>
+
+        {/* Active Leave Status Banner (Self on leave) */}
+        {isSelfOnLeave && (
+          <div className="p-3.5 rounded-xl bg-warning-subtle border border-warning-border text-warning-fg text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold">
+              <Calendar size={15} className="shrink-0" />
+              <span>
+                Your desk is currently marked <strong>ON LEAVE</strong>
+                {selfCoverBE ? ` and delegated to ${selfCoverBE.name} (${resolveDisplayUserCode(selfCoverBE)})` : ' with no active cover assigned'}.
               </span>
             </div>
-
-            {/* Assigned CAs */}
-            <div className="text-xs text-fg-muted mt-1 flex flex-wrap items-center gap-1.5">
-              <span className="text-fg-subtle font-semibold">Assigned Commission Agents ({assignedCAs.length}):</span>
-              {assignedCAs.length > 0 ? (
-                assignedCAs.map((ca) => (
-                  <span
-                    key={ca.id}
-                    className={THEME_CLASSES.badgeNeutral}
-                  >
-                    {ca.name} ({resolveDisplayUserCode(ca)})
-                  </span>
-                ))
-              ) : (
-                <span className="text-warning-fg italic text-[11px]">No Field Agents currently assigned</span>
-              )}
-            </div>
-
-            <p className="text-[11px] text-fg-muted mt-1">
-              Showing strictly orders from your assigned Field Agents • Accounting Sync:{' '}
-              <span className="text-success-fg font-semibold">{activeTenantSettings?.accounting_integration || 'ZOHO'}</span>
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              onClick={() => setIsBEOnboardOpen(true)}
-              className={THEME_CLASSES.buttonSecondary}
-            >
-              <Building2 size={14} className="text-brand-fg" />
-              <span>Onboard Distributor/Institution</span>
-            </button>
-            <button
-              onClick={() => {
-                setSelectedBEClientId(undefined);
-                setIsBEPunchOpen(true);
-              }}
-              className={THEME_CLASSES.buttonPrimary}
-            >
-              <ShoppingCart size={14} />
-              <span>+ New Direct Order</span>
-            </button>
-            <button
-              onClick={() => onNavigate('billing')}
-              className={THEME_CLASSES.buttonSecondary}
-            >
-              Billing Ledger →
-            </button>
-          </div>
-        </div>
-
-        {/* Billing Task KPIs */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <KPICard
-            title="My Orders Pending Verification"
-            value={pendingVerificationOrders.length}
-            delta={{ value: `${assignedCAs.length} CAs`, isPositive: true, label: 'in your queue' }}
-            icon={Receipt}
-            subtext="Assigned commission agent orders"
-            accentColor="#9333ea"
-          />
-          <KPICard
-            title="Invoices Raised Today"
-            value={beInvoices.length}
-            delta={{ value: `₹${(beInvoicedValue || 0).toLocaleString('en-IN')}`, isPositive: true, label: 'total value' }}
-            icon={CheckCircle2}
-            subtext="GST + Cash Non-GST"
-            accentColor="#10b981"
-          />
-          <KPICard
-            title="Accounting Sync Engine"
-            value={activeTenantSettings?.accounting_integration || 'ZOHO'}
-            delta={{ value: 'Connected', isPositive: true, label: 'real-time sync' }}
-            icon={RefreshCw}
-            subtext="Swappable per tenant"
-          />
-        </div>
-
-        {/* Read-Only Sales Rep Pending Remittance & Targets Card (BE Visibility Only) */}
-        {salesRepSummaries.length > 0 && (
-          <div className={`${THEME_CLASSES.card} p-4 space-y-2.5`}>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-bold text-fg-emphasized">
-                <Coins size={15} className="text-info-fg" />
-                <span>Sales Rep Pending Remittance (Read-Only)</span>
-                <span className={THEME_CLASSES.badgeNeutral}>
-                  <Lock size={10} className="text-warning-fg" /> Accountant / Admin Verifies Remittances
-                </span>
-              </div>
-              <span className="font-mono tabular-nums font-bold text-xs text-warning-fg">
-                Total Pending: ₹{totalSalesRepPendingRemittance.toLocaleString('en-IN')}
-              </span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
-              {salesRepSummaries.map((rep) => (
-                <div
-                  key={rep.rep.id}
-                  className="p-2.5 bg-muted border border-border rounded-xl flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="font-semibold text-fg-emphasized truncate flex items-center gap-1.5">
-                      <span className="truncate">{rep.rep.name}</span>
-                      <span className="text-[10px] font-mono font-bold text-brand-fg shrink-0">
-                        {resolveDisplayUserCode(rep.rep)}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-fg-muted font-mono tabular-nums">
-                      Picked: ₹{rep.totalDispatchedStockValue.toLocaleString('en-IN')}
-                    </div>
-                  </div>
-                  <div className={`font-mono tabular-nums font-bold ${rep.pendingRemittance > 0 ? 'text-warning-fg' : 'text-success-fg'}`}>
-                    ₹{rep.pendingRemittance.toLocaleString('en-IN')}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <span className="text-[11px] opacity-90">
+              Admin can restore your desk from Setup &gt; BE Leave Cover.
+            </span>
           </div>
         )}
 
-        {/* Store Orders Pending Verification Queue */}
-        <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-                <Receipt size={16} className="text-brand-fg" />
-                Store Orders Pending Verification ({pendingVerificationOrders.length} Orders in Desk Queue)
-              </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                Orders taken by your assigned Commission Agents awaiting line-rate review & credit approval
-              </p>
+        {/* Covering Absent Desk Banner */}
+        {coveredAbsentBEs.length > 0 && (
+          <div className="p-3 rounded-xl bg-info-subtle border border-info-border text-info-fg text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold">
+              <Users size={15} className="shrink-0" />
+              <span>
+                Covering Absent Desk:{' '}
+                {coveredAbsentBEs
+                  .map((b) => `${b.name}${b.leave_until ? ` (until ${b.leave_until})` : ''}`)
+                  .join(', ')}
+              </span>
             </div>
-            <button
-              onClick={() => onNavigate('billing')}
-              className="text-xs text-brand-fg hover:underline font-semibold cursor-pointer"
-            >
-              Verify All in Billing Queue →
-            </button>
+            <span className="text-[11px] opacity-90">
+              Delegated orders are tagged with a Cover badge below.
+            </span>
+          </div>
+        )}
+
+        {/* Billing Executive Desk Header + Read-Only Status Lookup */}
+        <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
+                <Home size={15} /> Billing Executive Console
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className={THEME_CLASSES.heading1}>
+                  Billing Operations Queue
+                </h1>
+                <span className={THEME_CLASSES.badgeBrand}>
+                  <UserCheck size={12} />
+                  <span>Desk: {currentBEName}</span>
+                </span>
+              </div>
+              <div className="text-[11px] text-fg-muted mt-1 flex flex-wrap items-center gap-1.5">
+                <span className="text-fg-subtle font-semibold">Mapped CFS ({assignedCAs.length}):</span>
+                {assignedCAs.length > 0 ? (
+                  assignedCAs.map((ca) => (
+                    <span key={ca.id} className={THEME_CLASSES.badgeNeutral}>
+                      {ca.name} ({resolveDisplayUserCode(ca)})
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-warning-fg italic">No CFS assigned</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="relative">
+                <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-subtle" />
+                <input
+                  type="text"
+                  value={beLookupQuery}
+                  onChange={(e) => setBeLookupQuery(e.target.value)}
+                  placeholder="Read-only lookup: Order #, Inv #, Party..."
+                  className={`${THEME_CLASSES.input} pl-8 pr-7 w-64 text-xs`}
+                />
+                {beLookupQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setBeLookupQuery('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-subtle hover:text-fg-emphasized cursor-pointer"
+                    title="Clear lookup"
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedBEClientId(undefined);
+                  setIsBEPunchOpen(true);
+                }}
+                className={THEME_CLASSES.buttonPrimary}
+              >
+                <ShoppingCart size={14} />
+                <span>+ Direct Order</span>
+              </button>
+            </div>
           </div>
 
-          {pendingVerificationOrders.length === 0 ? (
-            <div className="p-6 text-center text-fg-muted text-xs bg-muted rounded-xl border border-border space-y-1">
-              <div className="font-semibold text-fg">All Clear — No Pending Orders in {currentBEName}&apos;s Queue</div>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-              {pendingVerificationOrders.slice(0, 6).map((ord, idx) => {
-                const raiserRole = resolveEffectiveOrderSourceRole(ord, users, distributors);
-                const raiserUser = users.find(
-                  (u) =>
-                    u.id === ord.created_by_user_id ||
-                    (raiserRole === 'COMMISSION_AGENT' && u.id === ord.commission_agent_id)
-                );
-                const raiserName =
-                  ord.order_raiser_name ||
-                  (raiserRole === 'COMMISSION_AGENT' ? ord.commission_agent_name : undefined) ||
-                  raiserUser?.name ||
-                  'Assigned Raiser';
-                const raiserLabel =
-                  raiserRole === 'SALES_EXECUTIVE'
-                    ? 'Sales Rep'
-                    : raiserRole === 'DISTRIBUTOR'
-                      ? 'Distributor'
-                      : raiserRole === 'BE_DIRECT'
-                        ? 'Direct'
-                        : 'CFS';
-
-                return (
-                  <div
-                    key={`${ord.id || ord.order_number}_${idx}`}
-                    className="p-3 bg-muted border border-border rounded-xl flex items-center justify-between gap-3"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
-                        <span>{ord.order_number}</span>
-                        <span className={getStatusBadgeClasses(ord.status)}>
-                          {ord.status}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-fg font-medium truncate">
-                        {ord.retailer_name_raw} | <strong className="text-success-fg font-mono tabular-nums">₹{getOrderFinancialSummary(ord, safeSkus).totalAmountWithGst.toLocaleString('en-IN')}</strong>
-                      </div>
-                      <div className="text-[11px] text-brand-fg flex items-center gap-1.5">
-                        <UserCheck size={11} className="shrink-0" />
-                        <span className="truncate">
-                          {raiserLabel}: <strong className="text-fg-emphasized">{raiserName}</strong>
-                          {raiserUser ? (
-                            <span className="ml-1 font-mono font-bold text-brand-fg">
-                              ({resolveDisplayUserCode(raiserUser)})
+          {trimmedLookup.length > 0 && (
+            <div className="p-3 rounded-xl bg-muted border border-border space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-fg-emphasized flex items-center gap-1.5">
+                  <Eye size={13} className="text-info-fg" />
+                  Read-Only Order &amp; Invoice Status Lookup
+                </span>
+                <span className="text-[11px] text-fg-muted">
+                  {trimmedLookup.length < 2
+                    ? 'Type at least 2 characters'
+                    : `${lookupOrderMatches.length} order(s) • ${lookupInvoiceMatches.length} invoice(s)`}
+                </span>
+              </div>
+              {trimmedLookup.length >= 2 &&
+                lookupOrderMatches.length === 0 &&
+                lookupInvoiceMatches.length === 0 && (
+                  <div className="text-[11px] text-fg-muted">
+                    No matching orders or invoices found for &ldquo;{beLookupQuery.trim()}&rdquo;.
+                  </div>
+                )}
+              {(lookupOrderMatches.length > 0 || lookupInvoiceMatches.length > 0) && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {lookupOrderMatches.map((ord) => {
+                    const isMyDesk = mappedOrderIdSet.has(ord.id);
+                    const dpName = safeDispatchPoints.find(
+                      (dp) =>
+                        dp.id ===
+                        resolveOrderPrimaryDispatchPointId(ord, companies, safeSkus, safeDispatchPoints)
+                    )?.name;
+                    return (
+                      <div
+                        key={`lk_ord_${ord.id}`}
+                        className="p-2.5 rounded-lg bg-surface border border-border flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                            <span>{ord.order_number}</span>
+                            <span className={getStatusBadgeClasses(ord.status)}>{ord.status}</span>
+                            <span className={isMyDesk ? THEME_CLASSES.badgeBrand : THEME_CLASSES.badgeNeutral}>
+                              {isMyDesk ? 'My Desk' : 'Other Desk (Read-Only)'}
                             </span>
-                          ) : null}
+                          </div>
+                          <div className="text-[11px] text-fg-muted truncate mt-0.5">
+                            {ord.retailer_name_raw}
+                            {dpName ? ` • ${dpName}` : ''}
+                            {ord.order_date ? ` • ${ord.order_date}` : ''}
+                          </div>
+                        </div>
+                        <span className="font-mono tabular-nums font-bold text-fg-emphasized shrink-0">
+                          ₹{getOrderFinancialSummary(ord, safeSkus).totalAmountWithGst.toLocaleString('en-IN')}
                         </span>
-                        {ord.beat_name && <span className="text-fg-subtle truncate">• {ord.beat_name}</span>}
+                      </div>
+                    );
+                  })}
+                  {lookupInvoiceMatches.map((inv) => {
+                    const isMyDesk = mappedInvoiceIdSet.has(inv.id);
+                    const balanceDue = Math.max(
+                      0,
+                      (Number(inv.total_amount) || 0) - (Number(inv.paid_amount) || 0)
+                    );
+                    return (
+                      <div
+                        key={`lk_inv_${inv.id}`}
+                        className="p-2.5 rounded-lg bg-surface border border-border flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                            <span>{inv.invoice_number}</span>
+                            <span className={getStatusBadgeClasses(inv.status)}>{inv.status}</span>
+                            <span className={isMyDesk ? THEME_CLASSES.badgeBrand : THEME_CLASSES.badgeNeutral}>
+                              {isMyDesk ? 'My Desk' : 'Other Desk (Read-Only)'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-fg-muted truncate mt-0.5">
+                            {inv.retailer_name} • Due: ₹{balanceDue.toLocaleString('en-IN')}
+                          </div>
+                        </div>
+                        <span className="font-mono tabular-nums font-bold text-success-fg shrink-0">
+                          ₹{(inv.total_amount || 0).toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Top 5 Actionable KPI Cards (Uniform height, single sub-line) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="flex flex-col justify-between p-4 rounded-xl bg-white dark:bg-surface border border-slate-200/80 dark:border-border">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-fg-muted">
+              <span className="truncate">Pending Verification</span>
+              <Receipt size={15} className="text-brand-fg shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-fg-emphasized font-mono tabular-nums mt-2">
+              {pendingVerificationOrders.length}
+            </div>
+            <div className="text-[11px] text-fg-muted mt-1 truncate">
+              {pendingVerificationOrders.length > 0
+                ? `${pendingVerificationOrders.length} orders • Oldest: ${oldestPendingAge}`
+                : 'All clear • 0 pending'}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setBeBlockedOnlyFilter((prev) => !prev)}
+            className={`text-left flex flex-col justify-between p-4 rounded-xl border transition-colors cursor-pointer ${
+              beBlockedOnlyFilter
+                ? 'bg-warning-subtle/40 border-warning-border ring-2 ring-warning-border'
+                : 'bg-white dark:bg-surface border-slate-200/80 dark:border-border hover:border-warning-border'
+            }`}
+            title="Click to toggle Blocked Only filter in Verification Queue"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-fg-muted">
+              <span className="truncate">Blocked / Held Orders</span>
+              <AlertTriangle size={15} className="text-warning-fg shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-fg-emphasized font-mono tabular-nums mt-2">
+              {blockedHeldOrders.length}
+            </div>
+            <div className="text-[11px] text-fg-muted mt-1 truncate">
+              {overLimitCount} Limit • {priceVarianceCount} Price • {missingModeCount} Mode
+            </div>
+          </button>
+
+          <div className="flex flex-col justify-between p-4 rounded-xl bg-white dark:bg-surface border border-slate-200/80 dark:border-border">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-fg-muted">
+              <span className="truncate">Out for Delivery</span>
+              <Truck size={15} className="text-info-fg shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-fg-emphasized font-mono tabular-nums mt-2">
+              {dispatchedMappedOrders.length}
+            </div>
+            <div className="text-[11px] text-fg-muted mt-1 truncate">
+              {dispatchedMappedOrders.length > 0
+                ? `Oldest dispatch: ${oldestDispatchedAge}`
+                : 'Awaiting delivery confirmation'}
+            </div>
+          </div>
+
+          <div className="flex flex-col justify-between p-4 rounded-xl bg-white dark:bg-surface border border-slate-200/80 dark:border-border">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-fg-muted">
+              <span className="truncate">Delivered, Not Yet Billed</span>
+              <CheckCircle2 size={15} className="text-success-fg shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-fg-emphasized font-mono tabular-nums mt-2">
+              {readyToInvoiceOrders.length}
+            </div>
+            <div className="text-[11px] text-fg-muted mt-1 truncate font-mono tabular-nums">
+              {readyToInvoiceOrders.length > 0
+                ? `${readyToInvoiceOrders.length} orders • Oldest: ${oldestDeliveredAge} • ₹${Math.round(readyToInvoiceTotalValue).toLocaleString('en-IN')}`
+                : '₹0 unbilled value'}
+            </div>
+          </div>
+
+          <div className="flex flex-col justify-between p-4 rounded-xl bg-white dark:bg-surface border border-slate-200/80 dark:border-border">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-fg-muted">
+              <span className="truncate">Today&apos;s Billing &amp; Approvals</span>
+              <ShieldAlert size={15} className="text-warning-fg shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-fg-emphasized font-mono tabular-nums mt-2">
+              {invoicesRaisedToday.length}
+            </div>
+            <div className="text-[11px] text-fg-muted mt-1 truncate">
+              {pendingBECNApprovalsCount} Discounts/CNs pending Admin
+            </div>
+          </div>
+        </div>
+
+        {/* Primary 2-Column Triage Workspace (Above the Fold) */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          {/* LEFT: Orders Pending Verification (FIFO Oldest-First) */}
+          <div className={`lg:col-span-6 ${THEME_CLASSES.card} p-4 space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
+              <div>
+                <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                  <Receipt size={15} className="text-brand-fg" />
+                  Orders Pending Verification ({displayedVerificationOrders.length}
+                  {beBlockedOnlyFilter ? ` / ${pendingVerificationOrders.length}` : ''})
+                </h2>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setBeBlockedOnlyFilter((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+                    beBlockedOnlyFilter
+                      ? 'bg-warning-subtle border-warning-border text-warning-fg'
+                      : 'bg-muted border-border text-fg-muted hover:text-fg-emphasized'
+                  }`}
+                >
+                  <Filter size={11} />
+                  Blocked Only ({blockedHeldOrders.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('billing')}
+                  className="text-[11px] text-brand-fg hover:underline font-semibold cursor-pointer"
+                >
+                  Full Queue →
+                </button>
+              </div>
+            </div>
+
+            {displayedVerificationOrders.length === 0 ? (
+              <div className="p-8 text-center text-fg-muted text-xs bg-muted rounded-xl border border-border">
+                {beBlockedOnlyFilter
+                  ? 'No blocked or held orders match this filter.'
+                  : `All Clear — No pending orders in ${currentBEName}'s queue.`}
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1 text-xs">
+                {displayedVerificationOrders.map((ord, idx) => {
+                  const coverBE = getCoverSourceBE(ord);
+                  const fin = getOrderFinancialSummary(ord, safeSkus);
+                  const flags = verificationBlockFlagsByOrderId.get(ord.id);
+                  const ageLabel = formatAgeCompact(ord.created_at || ord.order_date);
+                  const raiserRole = resolveEffectiveOrderSourceRole(ord, users, distributors);
+                  const raiserUser = users.find(
+                    (u) =>
+                      u.id === ord.created_by_user_id ||
+                      (raiserRole === 'COMMISSION_AGENT' && u.id === ord.commission_agent_id)
+                  );
+                  const raiserName =
+                    ord.order_raiser_name ||
+                    (raiserRole === 'COMMISSION_AGENT' ? ord.commission_agent_name : undefined) ||
+                    raiserUser?.name ||
+                    'Assigned Raiser';
+
+                  return (
+                    <div
+                      key={`${ord.id || ord.order_number}_${idx}`}
+                      className="p-3 bg-muted border border-border rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                          <span>{ord.order_number}</span>
+                          <span className={getStatusBadgeClasses(ord.status)}>{ord.status}</span>
+                          <span className={THEME_CLASSES.badgeNeutral} title="Age in queue">
+                            <Clock size={10} /> {ageLabel}
+                          </span>
+                          {flags?.overLimit && (
+                            <span className={THEME_CLASSES.badgeAlert}>Over-Limit</span>
+                          )}
+                          {flags?.priceGap && (
+                            <span className={THEME_CLASSES.badgePending}>Price Gap</span>
+                          )}
+                          {flags?.missingMode && (
+                            <span className={THEME_CLASSES.badgeInfo}>No Sale Mode</span>
+                          )}
+                          {coverBE && (
+                            <span className={THEME_CLASSES.badgeInfo}>
+                              Cover: {coverBE.name}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-fg font-medium truncate">
+                          {ord.retailer_name_raw} •{' '}
+                          <strong className="text-success-fg font-mono tabular-nums">
+                            ₹{fin.totalAmountWithGst.toLocaleString('en-IN')}
+                          </strong>
+                        </div>
+                        <div className="text-[11px] text-fg-muted truncate">
+                          Raiser: <strong className="text-fg-emphasized">{raiserName}</strong>
+                          {ord.beat_name ? ` • ${ord.beat_name}` : ''}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleInlineVerifyOrder(ord)}
+                          className={`${THEME_CLASSES.buttonSuccess} py-1.5 px-2.5 text-[11px]`}
+                        >
+                          <CheckCircle2 size={12} /> Verify / Approve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedOrderForReview(ord)}
+                          className={`${THEME_CLASSES.buttonSecondary} py-1.5 px-2.5 text-[11px]`}
+                        >
+                          <Eye size={12} /> Amend &amp; Verify
+                        </button>
                       </div>
                     </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        onClick={() => setSelectedOrderForReview(ord)}
-                        className={THEME_CLASSES.buttonPrimary}
-                        title="Inspect order line details and verify"
+          {/* RIGHT: Paper Sheet Delivery & Delivered, Not Yet Billed */}
+          <div className="lg:col-span-6 space-y-4">
+            {/* Paper Sheet Delivery Entry (FIFO Oldest-First) */}
+            <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-border">
+                <div>
+                  <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                    <Truck size={15} className="text-info-fg" />
+                    Paper Sheet Delivery Entry ({dispatchedMappedOrders.length})
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('inventory')}
+                  className="text-[11px] text-info-fg hover:underline font-semibold cursor-pointer shrink-0"
+                >
+                  Dispatch &amp; Depot →
+                </button>
+              </div>
+
+              {dispatchedMappedOrders.length === 0 ? (
+                <div className="p-5 text-center text-fg-muted text-xs bg-muted rounded-xl border border-border">
+                  No dispatched orders awaiting paper delivery entry.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[240px] overflow-y-auto pr-1 text-xs">
+                  {dispatchedMappedOrders.map((ord, idx) => {
+                    const coverBE = getCoverSourceBE(ord);
+                    const dispatchAge = formatAgeCompact(
+                      ord.dispatched_at || ord.dispatch_date || ord.updated_at || ord.created_at || ord.order_date
+                    );
+                    return (
+                      <div
+                        key={`${ord.id || ord.order_number}_${idx}`}
+                        className="p-2.5 bg-muted border border-border rounded-xl flex items-center justify-between gap-2.5"
                       >
-                        <Eye size={13} /> View
-                      </button>
-                      <button
-                        onClick={() => onNavigate('billing')}
-                        className={THEME_CLASSES.buttonSecondary}
-                        title="Open Billing Ledger"
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                            <span>{ord.order_number}</span>
+                            <span className={THEME_CLASSES.badgeNeutral}>
+                              <Clock size={10} /> {dispatchAge}
+                            </span>
+                            {coverBE && (
+                              <span className={THEME_CLASSES.badgeInfo}>
+                                Cover: {coverBE.name}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-fg-muted truncate tabular-nums">
+                            {ord.retailer_name_raw} • ₹{getOrderFinancialSummary(ord, safeSkus).totalAmountWithGst.toLocaleString('en-IN')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleInlineMarkDelivered(ord)}
+                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-800 text-white cursor-pointer"
+                        >
+                          <CheckCircle2 size={12} /> Mark Delivered
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Delivered, Not Yet Billed (FIFO Oldest-First) */}
+            <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-border">
+                <div>
+                  <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                    <CheckCircle2 size={15} className="text-success-fg" />
+                    Delivered, Not Yet Billed ({readyToInvoiceOrders.length})
+                  </h2>
+                </div>
+              </div>
+
+              {readyToInvoiceOrders.length === 0 ? (
+                <div className="p-5 text-center text-fg-muted text-xs bg-muted rounded-xl border border-border">
+                  No delivered orders awaiting invoicing currently.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[240px] overflow-y-auto pr-1 text-xs">
+                  {readyToInvoiceOrders.map((ord, idx) => {
+                    const coverBE = getCoverSourceBE(ord);
+                    const deliveryAge = formatAgeCompact(
+                      ord.delivered_at || ord.updated_at || ord.created_at || ord.order_date
+                    );
+                    return (
+                      <div
+                        key={`${ord.id || ord.order_number}_${idx}`}
+                        className="p-2.5 bg-muted border border-border rounded-xl flex items-center justify-between gap-2.5"
                       >
-                        Edit/Bill
-                      </button>
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                            <span>{ord.order_number}</span>
+                            <span className={THEME_CLASSES.badgePending} title="Time since delivery">
+                              <Clock size={10} /> {deliveryAge} since delivery
+                            </span>
+                            {coverBE && (
+                              <span className={THEME_CLASSES.badgeInfo}>
+                                Cover: {coverBE.name}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-fg-muted truncate tabular-nums">
+                            {ord.retailer_name_raw} • ₹{getOrderFinancialSummary(ord, safeSkus).totalAmountWithGst.toLocaleString('en-IN')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (onOpenBillingOrder) {
+                              onOpenBillingOrder(ord.id);
+                            } else {
+                              onNavigate('billing');
+                            }
+                          }}
+                          className={`${THEME_CLASSES.buttonPrimary} py-1.5 px-2.5 text-[11px] shrink-0`}
+                        >
+                          <Receipt size={12} /> Generate Invoice
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Bottom Tracker: My Discount & Credit-Note Requests */}
+        <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
+            <div>
+              <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                <ShieldAlert size={15} className="text-brand-fg" />
+                My Discount &amp; Credit-Note Requests ({beCreditNoteRequests.length})
+              </h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+              {(
+                [
+                  { id: 'ALL', label: `All (${beCreditNoteRequests.length})` },
+                  { id: 'PENDING_ADMIN_APPROVAL', label: `Pending Admin (${pendingBECNApprovalsCount})` },
+                  { id: 'APPROVED', label: `Approved (${cnApprovedCount})` },
+                  { id: 'REJECTED', label: `Rejected (${cnRejectedCount})` },
+                ] as const
+              ).map((pill) => (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => setBeCnTrackerFilter(pill.id)}
+                  className={`px-2.5 py-1 rounded-lg border cursor-pointer transition-colors ${
+                    beCnTrackerFilter === pill.id
+                      ? 'bg-brand-solid text-white border-brand-solid'
+                      : 'bg-muted text-fg-muted border-border hover:text-fg-emphasized'
+                  }`}
+                >
+                  {pill.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredBECnRequests.length === 0 ? (
+            <div className="p-4 text-center text-fg-muted text-xs bg-muted rounded-xl border border-border">
+              No credit-note or discount requests in this status.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+              {filteredBECnRequests.slice(0, 9).map((req) => {
+                const reqAmt = Number(req.requested_discount_amount ?? req.discount_amount) || 0;
+                return (
+                  <div
+                    key={req.id}
+                    className="p-3 bg-muted border border-border rounded-xl flex flex-col justify-between gap-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                          <span>{req.credit_note_number}</span>
+                          <span className={getStatusBadgeClasses(req.status)}>
+                            {req.status === 'PENDING_ADMIN_APPROVAL'
+                              ? 'Pending Admin'
+                              : req.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-fg-muted truncate mt-0.5">
+                          {req.invoice_number} • {req.party_name}
+                        </div>
+                      </div>
+                      <span className="font-mono tabular-nums font-bold text-brand-fg shrink-0">
+                        -₹{reqAmt.toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-fg-muted truncate" title={req.reason}>
+                      {req.reason}
+                    </div>
+                    <div className="text-[10px] text-fg-subtle flex items-center justify-between gap-2">
+                      <span>{formatISTDateTime(req.requested_at || req.created_at)}</span>
+                      {req.reviewed_by_name && (
+                        <span className="truncate">
+                          {req.status === 'REJECTED' && req.rejection_reason
+                            ? `Rejected (${req.reviewed_by_name}): ${req.rejection_reason}`
+                            : `${req.status === 'APPROVED' ? 'Approved' : 'Reviewed'} by ${req.reviewed_by_name}`}
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -1799,170 +2445,51 @@ export const HomeView: React.FC<HomeViewProps> = ({
           )}
         </div>
 
-        {/* Ready to Invoice Queue (Strictly DELIVERED orders) */}
-        <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
-          <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-            <Receipt size={16} className="text-brand-fg" />
-            Ready to Invoice Queue — Delivered Orders ({readyToInvoiceOrders.length})
-          </h2>
-
-          {readyToInvoiceOrders.length === 0 ? (
-            <div className="p-6 text-center text-fg-muted text-xs bg-muted rounded-xl border border-border">
-              No delivered orders awaiting invoicing currently.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-              {readyToInvoiceOrders.map((ord, idx) => (
-                <div
-                  key={`${ord.id || ord.order_number}_${idx}`}
-                  className="p-3 bg-muted border border-border rounded-xl flex items-center justify-between gap-3"
-                >
-                  <div className="space-y-0.5">
-                    <div className="font-mono font-bold text-fg-emphasized">{ord.order_number}</div>
-                    <div className="text-[11px] text-fg-muted tabular-nums">
-                      {ord.retailer_name_raw} | ₹{getOrderFinancialSummary(ord, safeSkus).totalAmountWithGst.toLocaleString('en-IN')}
-                    </div>
-                    <div className="text-[11px] text-fg-subtle">
-                      {(() => {
-                        const rRole = resolveEffectiveOrderSourceRole(ord, users, distributors);
-                        const rUser = users.find(
-                          (u) =>
-                            u.id === ord.created_by_user_id ||
-                            (rRole === 'COMMISSION_AGENT' && u.id === ord.commission_agent_id)
-                        );
-                        const rName =
-                          ord.order_raiser_name ||
-                          (rRole === 'COMMISSION_AGENT' ? ord.commission_agent_name : undefined) ||
-                          rUser?.name ||
-                          (rRole === 'SALES_EXECUTIVE' ? 'Sales Rep' : rRole === 'DISTRIBUTOR' ? 'Distributor' : 'CFS');
-                        const rLabel =
-                          rRole === 'SALES_EXECUTIVE'
-                            ? 'Sales Rep'
-                            : rRole === 'DISTRIBUTOR'
-                              ? 'Distributor'
-                              : rRole === 'BE_DIRECT'
-                                ? 'Direct'
-                                : 'CFS';
-                        const codeSuffix = rUser ? ` (${resolveDisplayUserCode(rUser)})` : '';
-                        return `${rLabel}: ${rName}${codeSuffix}`;
-                      })()}
-                    </div>
-                  </div>
-
-                  <button
-                    onClick={() => onNavigate('billing')}
-                    className={THEME_CLASSES.buttonPrimary}
-                  >
-                    Generate Invoice
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Distributors & Institutions Direct Orders Section */}
-        <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
+        {/* Strictly BE-Scoped Direct Distributor & Institutional Orders */}
+        {directBEOrders.length > 0 && (
+          <div className={`${THEME_CLASSES.card} p-4 space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 flex-wrap">
-                <Building2 size={16} className="text-brand-fg" />
+                <Building2 size={15} className="text-brand-fg" />
                 <h2 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider">
-                  Distributors & Institutions Direct Orders ({directBEOrders.length} Orders Placed)
+                  My Active Direct Orders ({directBEOrders.length})
                 </h2>
-                <span className={THEME_CLASSES.badgeBrand}>
-                  Universal BE Queue • Verification Required
-                </span>
               </div>
-            </div>
-
-            <div className="flex items-center gap-2">
               <button
-                onClick={() => setIsBEOnboardOpen(true)}
-                className="text-xs text-brand-fg hover:underline font-semibold flex items-center gap-1 cursor-pointer"
-              >
-                <Plus size={13} /> Onboard Client
-              </button>
-              <span className="text-border-strong">|</span>
-              <button
-                onClick={() => onNavigate('orders')}
+                type="button"
+                onClick={() => onNavigate('billing')}
                 className="text-xs text-brand-fg hover:underline font-semibold cursor-pointer"
               >
-                View in Orders Console →
+                View in Billing →
               </button>
             </div>
-          </div>
-
-          {directBEOrders.length === 0 ? (
-            <div className="p-6 text-center text-fg-muted text-xs bg-muted rounded-xl border border-border space-y-2">
-              <Building2 size={24} className="mx-auto text-fg-subtle" />
-              <div className="font-semibold text-fg">No Direct Client Orders Placed Yet</div>
-              <button
-                onClick={() => {
-                  setSelectedBEClientId(undefined);
-                  setIsBEPunchOpen(true);
-                }}
-                className={THEME_CLASSES.buttonPrimary}
-              >
-                <Plus size={13} /> Punch Direct Order
-              </button>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
-              {directBEOrders.slice(0, 6).map((ord, idx) => (
-                <div
-                  key={`${ord.id || ord.order_number}_${idx}`}
-                  className="p-3 bg-muted border border-border rounded-xl flex flex-col justify-between gap-2.5"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono font-bold text-fg-emphasized">{ord.order_number}</span>
-                      <span className={getStatusBadgeClasses(ord.status)}>
-                        {ord.status}
-                      </span>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+              {directBEOrders.slice(0, 6).map((ord, idx) => {
+                const coverBE = getCoverSourceBE(ord);
+                return (
+                  <div
+                    key={`${ord.id || ord.order_number}_${idx}`}
+                    className="p-3 bg-muted border border-border rounded-xl flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-mono font-bold text-fg-emphasized flex items-center gap-1.5 flex-wrap">
+                        <span>{ord.order_number}</span>
+                        <span className={getStatusBadgeClasses(ord.status)}>{ord.status}</span>
+                        {coverBE && (
+                          <span className={THEME_CLASSES.badgeInfo}>Cover: {coverBE.name}</span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-fg-muted truncate">{ord.retailer_name_raw}</div>
                     </div>
-                    <div className="font-semibold text-fg text-xs truncate">
-                      {ord.retailer_name_raw}
-                    </div>
-                    <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
-                      <span className={THEME_CLASSES.badgeBrand}>
-                        {ord.channel}
-                      </span>
-                      <span>• {ord.lines?.length || 0} SKUs</span>
-                      <span>• {ord.order_date}</span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between pt-2 border-t border-border text-[11px]">
-                    <span className="font-mono tabular-nums font-bold text-success-fg text-sm">
+                    <span className="font-mono tabular-nums font-bold text-success-fg shrink-0">
                       ₹{(ord.total_amount || 0).toLocaleString('en-IN')}
                     </span>
-                    {ord.status === 'DELIVERED' ? (
-                      <button
-                        onClick={() => onNavigate('billing')}
-                        className={THEME_CLASSES.buttonPrimary}
-                      >
-                        Generate Invoice
-                      </button>
-                    ) : ord.status === 'INVOICED' || ord.status === 'VERIFIED_AND_INVOICED' ? (
-                      <span className={THEME_CLASSES.badgeSuccess}>
-                        <CheckCircle2 size={11} /> Invoiced
-                      </span>
-                    ) : ['CONFIRMED', 'APPROVED', 'DISPATCHED', 'PUNCHED_TO_PRINCIPAL', 'PRINCIPAL_DISPATCHED'].includes(ord.status) ? (
-                      <span className={THEME_CLASSES.badgeInfo}>
-                        Awaiting Delivery
-                      </span>
-                    ) : (
-                      <span className={THEME_CLASSES.badgePending}>
-                        {ord.status === 'VERIFIED' || ord.status === 'VERIFIED_BY_BILLING' ? 'Awaiting Principal PO / Stock' : 'Pending BE Verification'}
-                      </span>
-                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* ORDER DETAILS & VERIFICATION MODAL FOR BILLING EXECUTIVE */}
         {selectedOrderForReview && (
@@ -1983,9 +2510,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         {selectedOrderForReview.status}
                       </span>
                     </div>
-                    <p className="text-[11px] text-fg-muted">
-                      Billing Executive Order Review & Verification Audit
-                    </p>
                   </div>
                 </div>
 
@@ -2463,7 +2987,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       const fin = getOrderFinancialSummary(selectedOrderForReview, safeSkus);
                       const exposure = resolveOrderCreditExposure({
                         order: selectedOrderForReview,
@@ -2483,7 +3007,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         : `Verified & Approved by Billing Executive (${homeReviewInvoicingType === 'REGISTERED_GST' ? 'Registered GST' : 'Unregistered Cash'})`;
 
                       // Uniform backend logic & status with Billing Verification Queue
-                      const res = verifyAndApproveOrderByBilling(
+                      const res = await verifyAndApproveOrderByBilling(
                         selectedOrderForReview.id,
                         effectiveCurrentBEId,
                         reason,
@@ -2518,20 +3042,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         )}
 
-        {/* MODAL: ONBOARD DISTRIBUTOR / INSTITUTION */}
-        {isBEOnboardOpen && (
-          <BEDistributorOnboardingModal
-            isOpen={isBEOnboardOpen}
-            onClose={() => setIsBEOnboardOpen(false)}
-            onSuccess={(client, proceedToOrder) => {
-              if (proceedToOrder) {
-                setSelectedBEClientId(client.id);
-                setIsBEPunchOpen(true);
-              }
-            }}
-          />
-        )}
-
         {/* MODAL: DIRECT BE ORDER PUNCH DESK */}
         {isBEPunchOpen && (
           <BEDistributorOrderPunchModal
@@ -2541,10 +3051,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
               setSelectedBEClientId(undefined);
             }}
             initialClientId={selectedBEClientId}
-            onOpenOnboarding={() => {
-              setIsBEPunchOpen(false);
-              setIsBEOnboardOpen(true);
-            }}
           />
         )}
       </div>
@@ -2814,9 +3320,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <Coins size={15} className="text-info-fg" />
                   Sales Executive Pending Remittances ({pendingSalesRepRemittancesCount} Awaiting Verification)
                 </h2>
-                <p className="text-[11px] text-fg-muted mt-0.5">
-                  Verify Sales Rep cash/UPI deposits in Credit Management Tab 4 to credit their running remittance balance.
-                </p>
               </div>
               <button
                 onClick={() => onNavigate('credit')}
@@ -2929,9 +3432,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <Users size={15} className="text-brand-fg" />
                 Party-Wise Receivable &amp; Credit Summary ({sortedPartyRecords.length} Parties)
               </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                Live net balance across all non-cancelled orders (incl. un-invoiced), verified B2B payments, and approved credit notes.
-              </p>
             </div>
             <button
               type="button"
@@ -3047,9 +3547,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <div className="p-6 text-center bg-muted border border-dashed border-border-strong rounded-xl space-y-1 text-xs">
               <CheckCircle2 size={24} className="mx-auto text-success-fg" />
               <div className="font-bold text-fg-emphasized">All generated invoices are collected</div>
-              <p className="text-[11px] text-fg-muted">
-                Any open liability shown above comes from un-invoiced orders tracked live in the Party-Wise Receivable &amp; Credit Summary table.
-              </p>
             </div>
           ) : (
             <div className="space-y-2 text-xs">

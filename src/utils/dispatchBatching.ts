@@ -1,4 +1,4 @@
-import { Company, DispatchPoint, Order, SKU } from '../types';
+import { Company, DispatchAllocation, DispatchPoint, Order, SKU, StockLedgerEntry } from '../types';
 import {
   resolveOrderPrimaryDispatchPointId,
   UNMAPPED_DISPATCH_POINT_ID,
@@ -6,32 +6,171 @@ import {
 } from './dispatchRouting';
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DMY_REGEX = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[\s,T]+(.*))?$/;
 
-/**
- * Converts a Date or ISO timestamp into YYYY-MM-DD in IST (Asia/Kolkata, UTC+5:30).
- * Pure YYYY-MM-DD strings are preserved verbatim without timezone drift.
- */
-export function getISTDateString(input?: string | Date | null): string {
+export type DateInputLike =
+  | string
+  | number
+  | Date
+  | { toDate?: () => Date; seconds?: number; nanoseconds?: number; _seconds?: number; _nanoseconds?: number }
+  | null
+  | undefined;
+
+function formatValidCalendarYMD(y: number, m: number, d: number): string {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return '';
+  if (y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return '';
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    return '';
+  }
+  return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+function extractEpochMs(input: DateInputLike): number | null {
+  if (input === null || input === undefined || input === '') return null;
+
+  if (input instanceof Date) {
+    const ms = input.getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  if (typeof input === 'number') {
+    return Number.isFinite(input) && !Number.isNaN(new Date(input).getTime()) ? input : null;
+  }
+
+  if (typeof input === 'object') {
+    const obj = input as Record<string, any>;
+    if (typeof obj.toDate === 'function') {
+      try {
+        const dt = obj.toDate();
+        if (dt instanceof Date && !Number.isNaN(dt.getTime())) {
+          return dt.getTime();
+        }
+      } catch {
+        return null;
+      }
+    }
+    const rawSeconds =
+      typeof obj.seconds === 'number'
+        ? obj.seconds
+        : typeof obj._seconds === 'number'
+        ? obj._seconds
+        : null;
+    if (rawSeconds !== null && Number.isFinite(rawSeconds)) {
+      const rawNanos =
+        typeof obj.nanoseconds === 'number'
+          ? obj.nanoseconds
+          : typeof obj._nanoseconds === 'number'
+          ? obj._nanoseconds
+          : 0;
+      const ms = rawSeconds * 1000 + Math.round((Number.isFinite(rawNanos) ? rawNanos : 0) / 1e6);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    return null;
+  }
+
   if (typeof input === 'string') {
     const trimmed = input.trim();
-    if (DATE_ONLY_REGEX.test(trimmed)) {
-      return trimmed;
+    if (!trimmed) return null;
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+
+  return null;
+}
+
+/**
+ * Normalizes Firestore Timestamp objects, Date instances, epoch ms, and DD-MM-YYYY / YYYY-MM-DD / ISO
+ * strings into clean ISO-8601 (or preserved YYYY-MM-DD) strings during store/Firestore hydration.
+ */
+export function normalizeTimestampToISO(input: unknown): string | null {
+  if (input === null || input === undefined || input === '') return null;
+
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+
+    const ymdMatch = DATE_ONLY_REGEX.exec(trimmed);
+    if (ymdMatch) {
+      const validYmd = formatValidCalendarYMD(Number(ymdMatch[1]), Number(ymdMatch[2]), Number(ymdMatch[3]));
+      return validYmd || null;
+    }
+
+    const dmyMatch = DMY_REGEX.exec(trimmed);
+    if (dmyMatch) {
+      const validYmd = formatValidCalendarYMD(Number(dmyMatch[3]), Number(dmyMatch[2]), Number(dmyMatch[1]));
+      if (validYmd) {
+        const timePart = (dmyMatch[4] || '').trim();
+        if (timePart) {
+          const parsedWithIsoDate = Date.parse(`${validYmd} ${timePart}`);
+          if (!Number.isNaN(parsedWithIsoDate)) {
+            return new Date(parsedWithIsoDate).toISOString();
+          }
+        }
+        return validYmd;
+      }
+    }
+
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? null : trimmed;
+  }
+
+  const ms = extractEpochMs(input as DateInputLike);
+  if (ms === null) return null;
+  return new Date(ms).toISOString();
+}
+
+/**
+ * Converts a Date, Firestore Timestamp, epoch ms, YYYY-MM-DD, DD-MM-YYYY / DD/MM/YYYY, or ISO
+ * string into YYYY-MM-DD in IST (Asia/Kolkata, UTC+5:30).
+ * Returns '' when an explicit input is missing, empty, or unparseable so invalid past dates never
+ * silently coerce to Today. When invoked with 0 arguments, returns Today's IST YYYY-MM-DD.
+ */
+export function getISTDateString(input?: DateInputLike): string {
+  if (arguments.length === 0) {
+    return new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(0, 10);
+  }
+
+  if (input === null || input === undefined || input === '') {
+    return '';
+  }
+
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return '';
+
+    const ymdMatch = DATE_ONLY_REGEX.exec(trimmed);
+    if (ymdMatch) {
+      return formatValidCalendarYMD(Number(ymdMatch[1]), Number(ymdMatch[2]), Number(ymdMatch[3]));
+    }
+
+    const dmyMatch = DMY_REGEX.exec(trimmed);
+    if (dmyMatch) {
+      const validYmd = formatValidCalendarYMD(Number(dmyMatch[3]), Number(dmyMatch[2]), Number(dmyMatch[1]));
+      if (!validYmd) return '';
+      const timePart = (dmyMatch[4] || '').trim();
+      if (timePart) {
+        const parsedWithTime = Date.parse(`${validYmd}T${timePart}+05:30`);
+        if (!Number.isNaN(parsedWithTime)) {
+          return new Date(parsedWithTime + IST_OFFSET_MS).toISOString().slice(0, 10);
+        }
+        const parsedLoose = Date.parse(`${validYmd} ${timePart}`);
+        if (!Number.isNaN(parsedLoose)) {
+          return new Date(parsedLoose + IST_OFFSET_MS).toISOString().slice(0, 10);
+        }
+      }
+      return validYmd;
     }
   }
 
-  let utcMs: number;
-  if (input instanceof Date) {
-    utcMs = input.getTime();
-  } else if (typeof input === 'string' && input.trim()) {
-    const parsed = Date.parse(input.trim());
-    utcMs = Number.isNaN(parsed) ? Date.now() : parsed;
-  } else {
-    utcMs = Date.now();
-  }
-
-  if (Number.isNaN(utcMs)) {
-    utcMs = Date.now();
+  const utcMs = extractEpochMs(input);
+  if (utcMs === null || Number.isNaN(utcMs)) {
+    return '';
   }
 
   return new Date(utcMs + IST_OFFSET_MS).toISOString().slice(0, 10);
@@ -42,6 +181,9 @@ export function getISTDateString(input?: string | Date | null): string {
  */
 export function addDaysToYYYYMMDD(ymd: string, days: number): string {
   const normalized = DATE_ONLY_REGEX.test(ymd) ? ymd : getISTDateString(ymd);
+  if (!normalized) {
+    return getISTDateString(new Date(Date.now() + days * 86400000));
+  }
   const [yStr, mStr, dStr] = normalized.split('-');
   const y = Number(yStr);
   const m = Number(mStr);
@@ -80,7 +222,7 @@ export function computeNextDayDispatchAssignment(
       ? confirmationTimestamp.trim()
       : new Date().toISOString();
 
-  const confirmDayIST = getISTDateString(confirmedAtIso);
+  const confirmDayIST = getISTDateString(confirmedAtIso) || getTodayISTDateString();
   const dispatchDate = addDaysToYYYYMMDD(confirmDayIST, 1);
 
   return {
@@ -105,6 +247,7 @@ export const ORDER_FORWARD_STATUS_RANK: Record<string, number> = {
   APPROVED: 6,
   PO_GENERATED: 7,
   CONFIRMED: 10,
+  READY_FOR_DISPATCH: 10,
   PUNCHED_TO_PRINCIPAL: 10,
   PRINCIPAL_DISPATCHED: 10,
   DISPATCHED: 11,
@@ -151,59 +294,99 @@ export function formatAlreadyDeliveredConflictMessage(
   return `Order is already in ${liveOrder.status} status.`;
 }
 
-export function isOrderStageEligibleForDispatchQueue(order: Order): boolean {
+export function isOrderStageEligibleForDispatchQueue(
+  order: Order,
+  options?: { includePreDispatchVerified?: boolean }
+): boolean {
   if (!order) return false;
+  const st = String(order.status || '').trim().toUpperCase();
   if (
-    order.status === 'CANCELLED' ||
-    order.status === 'DISPATCHED' ||
-    order.status === 'DELIVERED' ||
-    order.status === 'INVOICED' ||
-    order.status === 'VERIFIED_AND_INVOICED' ||
-    Boolean(order.dispatched_at)
+    st === 'CANCELLED' ||
+    st === 'DISPATCHED' ||
+    st === 'DELIVERED' ||
+    Boolean(order.dispatched_at) ||
+    Boolean(order.delivered_at)
   ) {
     return false;
   }
 
-  return (
-    order.status === 'CONFIRMED' ||
-    order.status === 'PUNCHED_TO_PRINCIPAL' ||
-    order.status === 'APPROVED'
-  );
+  if (
+    st === 'CONFIRMED' ||
+    st === 'READY_FOR_DISPATCH' ||
+    st === 'PUNCHED_TO_PRINCIPAL' ||
+    st === 'PRINCIPAL_DISPATCHED' ||
+    st === 'APPROVED' ||
+    st === 'INVOICED' ||
+    st === 'VERIFIED_AND_INVOICED'
+  ) {
+    return true;
+  }
+
+  if (options?.includePreDispatchVerified) {
+    return (
+      st === 'PO_GENERATED' ||
+      st === 'VERIFIED' ||
+      st === 'VERIFIED_BY_BILLING'
+    );
+  }
+
+  return false;
 }
 
 /**
- * Checks whether an order has already been dispatched, delivered, or invoiced.
+ * Checks whether an order has already been dispatched or delivered.
+ * Note: INVOICED orders without dispatched_at/delivered_at remain eligible for physical dispatch.
  */
 export function isOrderAlreadyDispatched(order: Order): boolean {
   if (!order) return false;
+  const st = String(order.status || '').trim().toUpperCase();
   return (
-    order.status === 'DISPATCHED' ||
-    order.status === 'DELIVERED' ||
-    order.status === 'INVOICED' ||
-    order.status === 'VERIFIED_AND_INVOICED' ||
-    Boolean(order.dispatched_at)
+    st === 'DISPATCHED' ||
+    st === 'DELIVERED' ||
+    Boolean(order.dispatched_at) ||
+    Boolean(order.delivered_at)
   );
 }
 
 /**
  * Resolves the effective dispatch_date (YYYY-MM-DD in IST) for an order:
- * 1. Explicit `order.dispatch_date` if stamped at confirmation or carry-forward.
+ * 1. Explicit `order.dispatch_date` (normalized to IST YYYY-MM-DD even if stored as ISO timestamp or Firestore Timestamp).
  * 2. Derived `D + 1` (IST) from `order.confirmed_at`.
- * 3. Legacy fallback (`verified_at` or `order_date` + 1 day) for historical confirmed orders
+ * 3. `order.dispatched_at` IST date when present without dispatch_date/confirmed_at.
+ * 4. Legacy fallback (`verified_at`, `invoiced_at`, or `order_date` + 1 day) for historical confirmed orders
  *    created before dispatch_date stamping — cleanly isolating them into Prior Backlog.
  */
 export function getOrderEffectiveDispatchDate(order: Order): string {
-  if (order.dispatch_date && DATE_ONLY_REGEX.test(order.dispatch_date.trim())) {
-    return order.dispatch_date.trim();
+  const rawDispatchDate = (order as any).dispatch_date;
+  const explicitDispatchYmd =
+    typeof rawDispatchDate === 'string'
+      ? rawDispatchDate.trim()
+        ? getISTDateString(rawDispatchDate.trim())
+        : ''
+      : getISTDateString(rawDispatchDate);
+  if (explicitDispatchYmd) {
+    return explicitDispatchYmd;
   }
-  if (order.confirmed_at) {
-    return addDaysToYYYYMMDD(getISTDateString(order.confirmed_at), 1);
+
+  const confirmedYmd = getISTDateString(order.confirmed_at);
+  if (confirmedYmd) {
+    return addDaysToYYYYMMDD(confirmedYmd, 1);
   }
-  const legacyAnchor = order.verified_at || order.invoiced_at || order.order_date;
-  if (legacyAnchor) {
-    return addDaysToYYYYMMDD(getISTDateString(legacyAnchor), 1);
+
+  const dispatchedYmd = getISTDateString(order.dispatched_at);
+  if (dispatchedYmd) {
+    return dispatchedYmd;
   }
-  return getISTDateString();
+
+  const legacyAnchorYmd =
+    getISTDateString(order.verified_at) ||
+    getISTDateString(order.invoiced_at) ||
+    getISTDateString(order.order_date);
+  if (legacyAnchorYmd) {
+    return addDaysToYYYYMMDD(legacyAnchorYmd, 1);
+  }
+
+  return getTodayISTDateString();
 }
 
 export interface PartitionedDispatchOrders {
@@ -225,9 +408,9 @@ export function partitionDispatchOrdersForDate(
   orders: Order[],
   targetDispatchDate: string = getTomorrowISTDateString()
 ): PartitionedDispatchOrders {
-  const normalizedTarget = DATE_ONLY_REGEX.test(targetDispatchDate)
-    ? targetDispatchDate
-    : getISTDateString(targetDispatchDate);
+  const normalizedTarget =
+    (DATE_ONLY_REGEX.test(targetDispatchDate) ? targetDispatchDate : getISTDateString(targetDispatchDate)) ||
+    getTomorrowISTDateString();
 
   const freshBatchOrders: Order[] = [];
   const priorBacklogOrders: Order[] = [];
@@ -235,7 +418,7 @@ export function partitionDispatchOrdersForDate(
   const dispatchedForDateOrders: Order[] = [];
 
   for (const ord of orders || []) {
-    if (!ord || ord.status === 'CANCELLED') continue;
+    if (!ord || String(ord.status || '').trim().toUpperCase() === 'CANCELLED') continue;
 
     const effDate = getOrderEffectiveDispatchDate(ord);
 
@@ -265,6 +448,127 @@ export function partitionDispatchOrdersForDate(
     priorBacklogOrders,
     futureScheduledOrders,
     dispatchedForDateOrders,
+  };
+}
+
+export interface ConsolidatedDispatchSheetResult extends PartitionedDispatchOrders {
+  isPastDate: boolean;
+  manifestOrders: Order[];
+}
+
+/**
+ * Reconstructs the Consolidated Dispatch Sheet for any target IST date (past, today, or future).
+ * When viewing a past date (`targetDate < todayIST`), always includes all non-cancelled
+ * scheduled, verified/PO-generated, dispatched, delivered, and invoiced orders matching that IST date across
+ * order timestamps, dispatch allocations, and DISPATCH_OUT ledger entries.
+ */
+export function getConsolidatedDispatchOrdersForDate(params: {
+  orders: Order[];
+  targetDate: string;
+  includeAlreadyDispatched?: boolean;
+  dispatchAllocations?: DispatchAllocation[];
+  stockLedger?: StockLedgerEntry[];
+  todayIST?: string;
+}): ConsolidatedDispatchSheetResult {
+  const {
+    orders = [],
+    targetDate,
+    includeAlreadyDispatched = false,
+    dispatchAllocations = [],
+    stockLedger = [],
+    todayIST = getTodayISTDateString(),
+  } = params;
+
+  const normalizedTarget = getISTDateString(targetDate) || todayIST;
+  const isPastDate = normalizedTarget < todayIST;
+  const partitioned = partitionDispatchOrdersForDate(orders, normalizedTarget);
+
+  if (!isPastDate && !includeAlreadyDispatched) {
+    return {
+      ...partitioned,
+      isPastDate,
+      manifestOrders: partitioned.freshBatchOrders,
+    };
+  }
+
+  const allocationMatchedOrderIds = new Set<string>();
+  const allocationMatchedOrderNumbers = new Set<string>();
+  for (const alloc of dispatchAllocations) {
+    if (!alloc || String(alloc.status || '').trim().toUpperCase() === 'CANCELLED') continue;
+    const allocDispatchYmd = getISTDateString(alloc.dispatch_date);
+    const allocDispatchedYmd = getISTDateString(alloc.dispatched_at);
+    const allocDateMatches =
+      (allocDispatchYmd !== '' && allocDispatchYmd === normalizedTarget) ||
+      (allocDispatchedYmd !== '' && allocDispatchedYmd === normalizedTarget);
+    if (allocDateMatches) {
+      if (alloc.order_id) allocationMatchedOrderIds.add(alloc.order_id);
+      if (alloc.order_number) allocationMatchedOrderNumbers.add(alloc.order_number);
+    }
+  }
+
+  const ledgerMatchedOrderIds = new Set<string>();
+  const ledgerMatchedOrderNumbers = new Set<string>();
+  for (const st of stockLedger) {
+    if (!st || st.entry_type !== 'DISPATCH_OUT') continue;
+    const ledgerYmd = getISTDateString(st.timestamp);
+    if (!ledgerYmd || ledgerYmd !== normalizedTarget) continue;
+    if (st.linked_order_id) ledgerMatchedOrderIds.add(st.linked_order_id);
+    if (st.reference_doc_type === 'ORDER' && st.reference_doc_id) {
+      ledgerMatchedOrderNumbers.add(st.reference_doc_id);
+    }
+  }
+
+  const matchedManifestOrders: Order[] = [];
+  const seenIds = new Set<string>();
+
+  const pushUnique = (ord: Order) => {
+    const key = ord.id || ord.order_number;
+    if (!key || seenIds.has(key)) return;
+    seenIds.add(key);
+    matchedManifestOrders.push(ord);
+  };
+
+  partitioned.freshBatchOrders.forEach(pushUnique);
+  partitioned.dispatchedForDateOrders.forEach(pushUnique);
+
+  for (const ord of orders) {
+    if (!ord || String(ord.status || '').trim().toUpperCase() === 'CANCELLED') continue;
+    const isDispatchLifecycleOrder =
+      isOrderStageEligibleForDispatchQueue(ord, { includePreDispatchVerified: isPastDate }) ||
+      isOrderAlreadyDispatched(ord);
+    if (!isDispatchLifecycleOrder) continue;
+
+    const effDate = getOrderEffectiveDispatchDate(ord);
+    const matchesOrderDates =
+      effDate === normalizedTarget ||
+      getISTDateString(ord.dispatch_date) === normalizedTarget ||
+      getISTDateString(ord.dispatched_at) === normalizedTarget ||
+      (isPastDate &&
+        (getISTDateString(ord.delivered_at) === normalizedTarget ||
+          getISTDateString(ord.delivery_date) === normalizedTarget ||
+          getISTDateString(ord.confirmed_at) === normalizedTarget ||
+          getISTDateString(ord.invoiced_at) === normalizedTarget ||
+          getISTDateString(ord.order_date) === normalizedTarget ||
+          getISTDateString(ord.created_at) === normalizedTarget));
+
+    const matchesAllocOrLedger =
+      Boolean(ord.id && (allocationMatchedOrderIds.has(ord.id) || ledgerMatchedOrderIds.has(ord.id))) ||
+      Boolean(
+        ord.order_number &&
+          (allocationMatchedOrderNumbers.has(ord.order_number) ||
+            ledgerMatchedOrderNumbers.has(ord.order_number))
+      );
+
+    if (matchesOrderDates || matchesAllocOrLedger) {
+      pushUnique(ord);
+    }
+  }
+
+  return {
+    ...partitioned,
+    isPastDate,
+    dispatchedForDateOrders: matchedManifestOrders.filter((o) => isOrderAlreadyDispatched(o)),
+    manifestOrders: matchedManifestOrders,
   };
 }
 

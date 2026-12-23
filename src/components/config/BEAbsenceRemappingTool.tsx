@@ -9,6 +9,8 @@ import {
   AlertCircle,
   RefreshCw,
   Zap,
+  Calendar,
+  RotateCcw,
 } from 'lucide-react';
 
 interface UnifiedRaiserItem {
@@ -25,12 +27,27 @@ export const BEAbsenceRemappingTool: React.FC = () => {
   const {
     users,
     distributors = [],
+    setBEDelegation,
+    clearBEDelegation,
     updateCAAssignments,
   } = useAppStore();
 
   const billingExecutives = useMemo(
     () => users.filter((u) => u.role === 'BILLING'),
     [users]
+  );
+
+  const activeAvailableBEs = useMemo(
+    () =>
+      billingExecutives.filter(
+        (u) => u.is_active !== false && u.leave_status !== 'ON_LEAVE'
+      ),
+    [billingExecutives]
+  );
+
+  const onLeaveBEs = useMemo(
+    () => billingExecutives.filter((u) => u.leave_status === 'ON_LEAVE'),
+    [billingExecutives]
   );
 
   const allOrderRaisers = useMemo<UnifiedRaiserItem[]>(() => {
@@ -97,20 +114,27 @@ export const BEAbsenceRemappingTool: React.FC = () => {
     return list;
   }, [users, distributors]);
 
+  const [mode, setMode] = useState<'TEMPORARY' | 'PERMANENT'>('TEMPORARY');
   const [absentBEId, setAbsentBEId] = useState<string>('');
   const [targetBEId, setTargetBEId] = useState<string>('');
   const [selectedRaiserIds, setSelectedRaiserIds] = useState<string[]>([]);
   const [hasManuallyToggled, setHasManuallyToggled] = useState(false);
   const [absenceReason, setAbsenceReason] = useState<string>('Leave / Temporary Absence');
+  const [leaveUntil, setLeaveUntil] = useState<string>('');
   const [isExecuting, setIsExecuting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<{
-    count: number;
-    absentName: string;
-    targetName: string;
+    title: string;
+    detail: string;
   } | null>(null);
 
-  const activeAbsentBEId = absentBEId || (billingExecutives.length > 0 ? billingExecutives[0].id : '');
+  const activeAbsentBEId =
+    absentBEId ||
+    (activeAvailableBEs.length > 0
+      ? activeAvailableBEs[0].id
+      : billingExecutives.length > 0
+      ? billingExecutives[0].id
+      : '');
 
   const affectedRaisers = useMemo(() => {
     if (!activeAbsentBEId) return [];
@@ -121,12 +145,15 @@ export const BEAbsenceRemappingTool: React.FC = () => {
     ? selectedRaiserIds
     : affectedRaisers.map((a) => a.id);
 
+  // Strictly active and NOT ON_LEAVE candidates for cover / reassignment
   const replacementCandidates = useMemo(() => {
-    return billingExecutives.filter((b) => b.id !== activeAbsentBEId);
-  }, [billingExecutives, activeAbsentBEId]);
+    return activeAvailableBEs.filter((b) => b.id !== activeAbsentBEId);
+  }, [activeAvailableBEs, activeAbsentBEId]);
 
   const activeTargetBEId =
-    targetBEId && targetBEId !== activeAbsentBEId
+    targetBEId &&
+    targetBEId !== activeAbsentBEId &&
+    replacementCandidates.some((b) => b.id === targetBEId)
       ? targetBEId
       : replacementCandidates.length > 0
       ? replacementCandidates[0].id
@@ -138,11 +165,24 @@ export const BEAbsenceRemappingTool: React.FC = () => {
     setErrorMessage(null);
     setHasManuallyToggled(false);
     setSelectedRaiserIds([]);
-    const remaining = billingExecutives.filter((b) => b.id !== newAbsentId);
+    const remaining = activeAvailableBEs.filter((b) => b.id !== newAbsentId);
     setTargetBEId(remaining.length > 0 ? remaining[0].id : '');
   };
 
-  const handleExecuteReroute = (e: React.FormEvent) => {
+  const handleEndLeave = async (beId: string, beName: string) => {
+    setErrorMessage(null);
+    const res = await clearBEDelegation(beId);
+    if (!res.success) {
+      setErrorMessage(res.error || 'Failed to restore BE desk.');
+      return;
+    }
+    setSuccessMessage({
+      title: 'Leave Ended & Desk Restored',
+      detail: `${beName}'s desk is active again with all original orders and CA/Distributor mappings intact.`,
+    });
+  };
+
+  const handleExecuteReroute = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
     if (!activeAbsentBEId) {
@@ -150,30 +190,49 @@ export const BEAbsenceRemappingTool: React.FC = () => {
       return;
     }
     if (!activeTargetBEId) {
-      setErrorMessage('Please select a Stand-in / Replacement Billing Executive.');
+      setErrorMessage('Please select an active, available Stand-in / Target Billing Executive.');
       return;
     }
-    if (currentSelectedRaiserIds.length === 0) {
-      setErrorMessage('Please select at least one Order Raiser (CFS / SE / Distributor) to re-route.');
-      return;
-    }
-
-    setIsExecuting(true);
 
     const absentObj = billingExecutives.find((b) => b.id === activeAbsentBEId);
     const targetObj = billingExecutives.find((b) => b.id === activeTargetBEId);
 
-    updateCAAssignments(
-      currentSelectedRaiserIds,
-      activeTargetBEId,
-      null
-    );
+    setIsExecuting(true);
 
-    setSuccessMessage({
-      count: currentSelectedRaiserIds.length,
-      absentName: absentObj?.name || 'Absent BE',
-      targetName: targetObj?.name || 'Replacement BE',
-    });
+    if (mode === 'TEMPORARY') {
+      const res = await setBEDelegation({
+        absentBeId: activeAbsentBEId,
+        delegateBeId: activeTargetBEId,
+        reason: absenceReason.trim() || 'Leave / Temporary Absence',
+        leaveUntil: leaveUntil.trim() || null,
+      });
+      if (!res.success) {
+        setErrorMessage(res.error || 'Failed to set temporary BE delegation.');
+        setIsExecuting(false);
+        return;
+      }
+      setSuccessMessage({
+        title: 'Temporary Leave Cover Activated',
+        detail: `${absentObj?.name || 'Absent BE'}'s entire desk is now covered by ${targetObj?.name || 'Cover BE'}${leaveUntil ? ` until ${leaveUntil}` : ''}. Permanent CA/Distributor mappings remain untouched.`,
+      });
+      setLeaveUntil('');
+    } else {
+      if (currentSelectedRaiserIds.length === 0) {
+        setErrorMessage('Please select at least one Order Raiser (CFS / SE / Distributor) to reassign.');
+        setIsExecuting(false);
+        return;
+      }
+      const res = updateCAAssignments(currentSelectedRaiserIds, activeTargetBEId, null);
+      if (!res.success) {
+        setErrorMessage(res.error || 'Failed to permanently reassign order raisers.');
+        setIsExecuting(false);
+        return;
+      }
+      setSuccessMessage({
+        title: 'Permanent Roster Reassigned',
+        detail: `Permanently moved ${currentSelectedRaiserIds.length} order raiser(s) from ${absentObj?.name || 'Previous BE'} to ${targetObj?.name || 'New BE'}.`,
+      });
+    }
 
     setIsExecuting(false);
   };
@@ -189,14 +248,14 @@ export const BEAbsenceRemappingTool: React.FC = () => {
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm font-bold text-fg-emphasized">
-                BE Absence Quick Re-mapping &amp; Failover Tool
+                BE Leave Cover &amp; Desk Handover Tool
               </h2>
               <span className={getStatusBadgeClasses('PENDING')}>
-                High Availability
+                Non-Destructive Delegation
               </span>
             </div>
             <p className="text-xs text-fg-muted mt-0.5">
-              Instantly re-route verification queues from an absent Billing Executive (BE) to a substitute BE for all assigned CFS, Sales Executives, and Distributors.
+              Delegate an absent BE&apos;s queue temporarily without overwriting permanent mappings, or permanently transfer order raisers when rosters change.
             </p>
           </div>
         </div>
@@ -204,11 +263,57 @@ export const BEAbsenceRemappingTool: React.FC = () => {
         <div className="flex items-center gap-2 text-xs">
           <div className="bg-muted border border-border px-3 py-1.5 rounded-xl flex items-center gap-2">
             <Users size={14} className="text-brand-fg" />
-            <span className="text-fg-muted">Total BEs:</span>
-            <strong className="text-fg-emphasized font-mono tabular-nums">{billingExecutives.length}</strong>
+            <span className="text-fg-muted">Available BEs:</span>
+            <strong className="text-fg-emphasized font-mono tabular-nums">
+              {activeAvailableBEs.length} / {billingExecutives.length}
+            </strong>
           </div>
         </div>
       </div>
+
+      {/* Active BE Leave & Desk Handovers Banner */}
+      {onLeaveBEs.length > 0 && (
+        <div className="p-4 bg-warning-subtle/80 border border-warning-border rounded-2xl space-y-2.5 text-xs">
+          <div className="font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+            <Calendar size={14} className="text-warning-fg" />
+            Active BE Leave &amp; Desk Handovers ({onLeaveBEs.length})
+          </div>
+          <div className="space-y-2">
+            {onLeaveBEs.map((be) => {
+              const delegate = billingExecutives.find((u) => u.id === be.delegate_be_id);
+              return (
+                <div
+                  key={be.id}
+                  className="p-3 bg-surface border border-warning-border rounded-xl flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-fg-emphasized flex items-center gap-2 flex-wrap">
+                      <span>{be.name} ({resolveDisplayUserCode(be)})</span>
+                      <ArrowRight size={13} className="text-warning-fg" />
+                      <span className="text-brand-fg">
+                        Covered by: {delegate ? `${delegate.name} (${resolveDisplayUserCode(delegate)})` : 'No Active Cover'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-fg-muted">
+                      {be.leave_reason || 'Leave / Temporary Absence'}
+                      {be.leave_until ? ` • Until ${be.leave_until}` : ''}
+                      {be.delegated_by ? ` • By ${be.delegated_by}` : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleEndLeave(be.id, be.name)}
+                    className={`${THEME_CLASSES.buttonSecondary} text-xs inline-flex items-center gap-1.5 border-success-border text-success-fg hover:bg-success-subtle`}
+                  >
+                    <RotateCcw size={13} />
+                    <span>End Leave &amp; Restore Desk</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {errorMessage && (
         <div className="p-3 bg-destructive-subtle border border-destructive-border rounded-xl text-destructive-fg text-xs flex items-center justify-between gap-2 font-semibold">
@@ -229,13 +334,9 @@ export const BEAbsenceRemappingTool: React.FC = () => {
             </div>
             <div>
               <div className="font-bold text-fg-emphasized text-sm">
-                Queue Re-routed Successfully!
+                {successMessage.title}
               </div>
-              <div className="mt-0.5">
-                Re-routed <strong>{successMessage.count}</strong> order raiser(s) from{' '}
-                <strong>{successMessage.absentName}</strong> to stand-in BE{' '}
-                <strong>{successMessage.targetName}</strong>.
-              </div>
+              <div className="mt-0.5">{successMessage.detail}</div>
             </div>
           </div>
           <button
@@ -251,12 +352,31 @@ export const BEAbsenceRemappingTool: React.FC = () => {
       {/* Main Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-7 card-surface rounded-2xl p-5 space-y-4">
-          <div className="border-b border-border pb-3 flex items-center justify-between">
+          <div className="border-b border-border pb-3 flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-bold text-fg-emphasized text-xs uppercase tracking-wider flex items-center gap-2">
               <RefreshCw size={15} className="text-warning-fg" />
-              Configure Failover Routing
+              Configure Desk Handover
             </h3>
-            <span className="text-[11px] text-fg-muted">Admin Action</span>
+            <div className="flex items-center gap-1 bg-muted border border-border rounded-lg p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setMode('TEMPORARY')}
+                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                  mode === 'TEMPORARY' ? 'bg-brand-solid text-white' : 'text-fg-muted hover:text-fg-emphasized'
+                }`}
+              >
+                Temporary Leave Cover
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('PERMANENT')}
+                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors ${
+                  mode === 'PERMANENT' ? 'bg-warning-solid text-white' : 'text-fg-muted hover:text-fg-emphasized'
+                }`}
+              >
+                Permanent Roster Transfer
+              </button>
+            </div>
           </div>
 
           <form onSubmit={handleExecuteReroute} className="space-y-4 text-xs">
@@ -265,7 +385,11 @@ export const BEAbsenceRemappingTool: React.FC = () => {
                 <span className="w-5 h-5 rounded-full bg-warning-subtle text-warning-fg border border-warning-border flex items-center justify-center text-[10px] font-mono">
                   1
                 </span>
-                <span>Select Absent Billing Executive (BE on Leave):</span>
+                <span>
+                  {mode === 'TEMPORARY'
+                    ? 'Select Absent Billing Executive (BE on Leave):'
+                    : 'Select Source Billing Executive:'}
+                </span>
               </label>
 
               <select
@@ -276,105 +400,115 @@ export const BEAbsenceRemappingTool: React.FC = () => {
               >
                 {billingExecutives.map((be) => {
                   const count = allOrderRaisers.filter((a) => a.billing_executive_id === be.id).length;
+                  const statusTag =
+                    be.is_active === false
+                      ? ' • INACTIVE'
+                      : be.leave_status === 'ON_LEAVE'
+                      ? ' • ON LEAVE'
+                      : '';
                   return (
                     <option key={be.id} value={be.id}>
-                      {be.name} ({resolveDisplayUserCode(be)} • {count} Raisers Mapped)
+                      {be.name} ({resolveDisplayUserCode(be)} • {count} Raisers{statusTag})
                     </option>
                   );
                 })}
               </select>
             </div>
 
-            {/* Affected Raisers Selection Box */}
-            <div className="bg-muted border border-border rounded-xl p-3 space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-fg">
-                  Select Order Raisers to Re-route ({currentSelectedRaiserIds.length} of {affectedRaisers.length} Selected):
-                </span>
-                {affectedRaisers.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHasManuallyToggled(true);
-                      if (currentSelectedRaiserIds.length === affectedRaisers.length) {
-                        setSelectedRaiserIds([]);
-                      } else {
-                        setSelectedRaiserIds(affectedRaisers.map((a) => a.id));
-                      }
-                    }}
-                    className="text-[10px] text-brand-fg hover:underline font-semibold cursor-pointer"
-                  >
-                    {currentSelectedRaiserIds.length === affectedRaisers.length ? 'Deselect All' : 'Select All'}
-                  </button>
-                )}
-              </div>
-
-              {affectedRaisers.length === 0 ? (
-                <div className="py-3 text-center text-fg-muted text-xs italic">
-                  No order raisers (CFS, SE, or Distributor) are currently assigned to this Billing Executive.
+            {mode === 'PERMANENT' && (
+              <div className="bg-muted border border-border rounded-xl p-3 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-fg">
+                    Select Order Raisers to Permanently Move ({currentSelectedRaiserIds.length} of {affectedRaisers.length}):
+                  </span>
+                  {affectedRaisers.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHasManuallyToggled(true);
+                        if (currentSelectedRaiserIds.length === affectedRaisers.length) {
+                          setSelectedRaiserIds([]);
+                        } else {
+                          setSelectedRaiserIds(affectedRaisers.map((a) => a.id));
+                        }
+                      }}
+                      className="text-[10px] text-brand-fg hover:underline font-semibold cursor-pointer"
+                    >
+                      {currentSelectedRaiserIds.length === affectedRaisers.length ? 'Deselect All' : 'Select All'}
+                    </button>
+                  )}
                 </div>
-              ) : (
-                <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
-                  {affectedRaisers.map((raiser) => {
-                    const isChecked = currentSelectedRaiserIds.includes(raiser.id);
 
-                    return (
-                      <div
-                        key={raiser.id}
-                        onClick={() => {
-                          setHasManuallyToggled(true);
-                          setSelectedRaiserIds((prev) => {
-                            const baseList = hasManuallyToggled ? prev : affectedRaisers.map((a) => a.id);
-                            return isChecked ? baseList.filter((id) => id !== raiser.id) : [...baseList, raiser.id];
-                          });
-                        }}
-                        className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center justify-between cursor-pointer transition-colors ${
-                          isChecked
-                            ? 'bg-brand-subtle border-brand-border text-fg-emphasized'
-                            : 'bg-surface border-border text-fg-muted hover:text-fg'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => {}}
-                            className="rounded border-border-strong accent-brand-solid cursor-pointer"
-                          />
-                          <span className="font-semibold text-xs">{raiser.name}</span>
-                          <span className="text-[10px] text-brand-fg font-mono font-bold tabular-nums">
-                            {raiser.user_code}
+                {affectedRaisers.length === 0 ? (
+                  <div className="py-3 text-center text-fg-muted text-xs italic">
+                    No order raisers (CFS, SE, or Distributor) are currently assigned to this Billing Executive.
+                  </div>
+                ) : (
+                  <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
+                    {affectedRaisers.map((raiser) => {
+                      const isChecked = currentSelectedRaiserIds.includes(raiser.id);
+                      return (
+                        <div
+                          key={raiser.id}
+                          onClick={() => {
+                            setHasManuallyToggled(true);
+                            setSelectedRaiserIds((prev) => {
+                              const baseList = hasManuallyToggled ? prev : affectedRaisers.map((a) => a.id);
+                              return isChecked ? baseList.filter((id) => id !== raiser.id) : [...baseList, raiser.id];
+                            });
+                          }}
+                          className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center justify-between cursor-pointer transition-colors ${
+                            isChecked
+                              ? 'bg-brand-subtle border-brand-border text-fg-emphasized'
+                              : 'bg-surface border-border text-fg-muted hover:text-fg'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => {}}
+                              className="rounded border-border-strong accent-brand-solid cursor-pointer"
+                            />
+                            <span className="font-semibold text-xs">{raiser.name}</span>
+                            <span className="text-[10px] text-brand-fg font-mono font-bold tabular-nums">
+                              {raiser.user_code}
+                            </span>
+                          </div>
+                          <span
+                            className={
+                              raiser.role === 'COMMISSION_AGENT'
+                                ? THEME_CLASSES.badgeBrand
+                                : raiser.role === 'SALES_EXECUTIVE'
+                                ? THEME_CLASSES.badgeInfo
+                                : THEME_CLASSES.badgePending
+                            }
+                          >
+                            {raiser.roleTag}
                           </span>
                         </div>
-                        <span
-                          className={
-                            raiser.role === 'COMMISSION_AGENT'
-                              ? THEME_CLASSES.badgeBrand
-                              : raiser.role === 'SALES_EXECUTIVE'
-                              ? THEME_CLASSES.badgeInfo
-                              : THEME_CLASSES.badgePending
-                          }
-                        >
-                          {raiser.roleTag}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-3 pt-1">
               <label className="block font-bold text-fg-emphasized text-xs flex items-center gap-1.5">
                 <span className="w-5 h-5 rounded-full bg-success-subtle text-success-fg border border-success-border flex items-center justify-center text-[10px] font-mono">
                   2
                 </span>
-                <span>Assign Stand-in Replacement Billing Executive:</span>
+                <span>
+                  {mode === 'TEMPORARY'
+                    ? 'Assign Stand-in Cover Billing Executive:'
+                    : 'Assign New Permanent Billing Executive:'}
+                </span>
               </label>
 
               <div>
                 <label className="block text-[10px] font-semibold text-fg-muted mb-1">
-                  Stand-in Billing Executive *
+                  Active Available Billing Executive *
                 </label>
                 <select
                   value={activeTargetBEId}
@@ -383,7 +517,7 @@ export const BEAbsenceRemappingTool: React.FC = () => {
                   required
                 >
                   {replacementCandidates.length === 0 ? (
-                    <option value="">No other Billing Executives available</option>
+                    <option value="">No active, available Billing Executives</option>
                   ) : (
                     replacementCandidates.map((be) => (
                       <option key={be.id} value={be.id}>
@@ -394,18 +528,33 @@ export const BEAbsenceRemappingTool: React.FC = () => {
                 </select>
               </div>
 
-              <div>
-                <label className="block text-[10px] font-semibold text-fg-muted mb-1">
-                  Reason / Handover Note
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Priya Verma on 3-day leave, rerouting queue to Rohan Deshmukh"
-                  value={absenceReason}
-                  onChange={(e) => setAbsenceReason(e.target.value)}
-                  className={`${THEME_CLASSES.input} w-full`}
-                />
-              </div>
+              {mode === 'TEMPORARY' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[10px] font-semibold text-fg-muted mb-1">
+                      Reason / Handover Note
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Medical leave, cover desk for 3 days"
+                      value={absenceReason}
+                      onChange={(e) => setAbsenceReason(e.target.value)}
+                      className={`${THEME_CLASSES.input} w-full`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold text-fg-muted mb-1">
+                      Leave Until (Optional)
+                    </label>
+                    <input
+                      type="date"
+                      value={leaveUntil}
+                      onChange={(e) => setLeaveUntil(e.target.value)}
+                      className={`${THEME_CLASSES.input} w-full`}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="pt-2">
@@ -413,15 +562,17 @@ export const BEAbsenceRemappingTool: React.FC = () => {
                 type="submit"
                 disabled={
                   isExecuting ||
-                  affectedRaisers.length === 0 ||
-                  currentSelectedRaiserIds.length === 0 ||
-                  !activeTargetBEId
+                  !activeAbsentBEId ||
+                  !activeTargetBEId ||
+                  (mode === 'PERMANENT' && (affectedRaisers.length === 0 || currentSelectedRaiserIds.length === 0))
                 }
                 className={`${THEME_CLASSES.buttonPrimary} w-full py-2.5`}
               >
                 <Zap size={15} />
                 <span>
-                  Execute Re-routing for {currentSelectedRaiserIds.length} Order Raiser(s)
+                  {mode === 'TEMPORARY'
+                    ? 'Activate Temporary Leave Cover'
+                    : `Permanently Reassign ${currentSelectedRaiserIds.length} Order Raiser(s)`}
                 </span>
                 <ArrowRight size={14} />
               </button>
@@ -437,7 +588,7 @@ export const BEAbsenceRemappingTool: React.FC = () => {
               Current BE Workload Distribution
             </h3>
             <p className="text-[11px] text-fg-muted">
-              Live snapshot of CFS, Sales Executive, and Distributor allocations per Billing Executive.
+              Live snapshot of CFS, Sales Executive, and Distributor allocations and leave status.
             </p>
 
             <div className="space-y-2.5 pt-1">
@@ -445,6 +596,11 @@ export const BEAbsenceRemappingTool: React.FC = () => {
                 const assigned = allOrderRaisers.filter((a) => a.billing_executive_id === be.id);
                 const isSelectedAbsent = be.id === activeAbsentBEId;
                 const isSelectedTarget = be.id === activeTargetBEId;
+                const isOnLeave = be.leave_status === 'ON_LEAVE';
+                const isInactive = be.is_active === false;
+                const delegate = be.delegate_be_id
+                  ? billingExecutives.find((u) => u.id === be.delegate_be_id)
+                  : undefined;
 
                 const caCount = assigned.filter((a) => a.role === 'COMMISSION_AGENT').length;
                 const seCount = assigned.filter((a) => a.role === 'SALES_EXECUTIVE').length;
@@ -455,27 +611,34 @@ export const BEAbsenceRemappingTool: React.FC = () => {
                     key={be.id}
                     onClick={() => handleAbsentBEChange(be.id)}
                     className={`p-3 rounded-xl border transition-colors cursor-pointer ${
-                      isSelectedAbsent
+                      isOnLeave
+                        ? 'bg-warning-subtle/60 border-warning-border'
+                        : isInactive
+                        ? 'bg-muted/60 border-border opacity-70'
+                        : isSelectedAbsent
                         ? 'bg-warning-subtle border-warning-border'
                         : isSelectedTarget
                         ? 'bg-success-subtle border-success-border'
                         : 'bg-muted border-border hover:border-border-strong'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-lg bg-brand-subtle text-brand-fg border border-brand-border flex items-center justify-center text-xs font-bold">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="w-7 h-7 rounded-lg bg-brand-subtle text-brand-fg border border-brand-border flex items-center justify-center text-xs font-bold shrink-0">
                           {be.name.charAt(0)}
                         </div>
-                        <div>
+                        <div className="min-w-0">
                           <div className="font-bold text-fg-emphasized text-xs flex items-center gap-1.5 flex-wrap">
-                            <span>{be.name}</span>
-                            {isSelectedAbsent && (
+                            <span className="truncate">{be.name}</span>
+                            {isInactive && (
+                              <span className={THEME_CLASSES.badgeNeutral}>Inactive</span>
+                            )}
+                            {isOnLeave && (
                               <span className={getStatusBadgeClasses('PENDING')}>
-                                Absent
+                                On Leave
                               </span>
                             )}
-                            {isSelectedTarget && (
+                            {!isOnLeave && !isInactive && isSelectedTarget && (
                               <span className={getStatusBadgeClasses('ACTIVE')}>
                                 Stand-in
                               </span>
@@ -484,10 +647,15 @@ export const BEAbsenceRemappingTool: React.FC = () => {
                           <div className="text-[10px] text-brand-fg font-mono font-bold tabular-nums">
                             {resolveDisplayUserCode(be)}
                           </div>
+                          {isOnLeave && delegate && (
+                            <div className="text-[10px] text-warning-fg truncate">
+                              Covered by {delegate.name}
+                            </div>
+                          )}
                         </div>
                       </div>
 
-                      <div className="text-right">
+                      <div className="text-right shrink-0">
                         <div className="text-sm font-bold text-fg-emphasized font-mono tabular-nums">
                           {assigned.length}
                         </div>

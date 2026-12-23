@@ -3,7 +3,7 @@ import type { LucideIcon } from 'lucide-react';
 
 export interface PageHeaderProps {
   title: string;
-  subtitle: string;
+  subtitle?: string;
   icon?: LucideIcon;
   badge?: React.ReactNode;
   actions?: React.ReactNode;
@@ -39,7 +39,9 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
           </h1>
           {badge && <div className="shrink-0 flex items-center">{badge}</div>}
         </div>
-        <p className="text-xs text-fg-muted mt-0.5 leading-relaxed">{subtitle}</p>
+        {subtitle && (
+          <p className="text-xs text-fg-muted mt-0.5 leading-relaxed">{subtitle}</p>
+        )}
       </div>
       {actions && (
         <div className="shrink-0 flex flex-wrap items-center gap-2 justify-end">

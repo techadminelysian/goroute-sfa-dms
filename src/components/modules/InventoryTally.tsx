@@ -69,6 +69,8 @@ import {
   UNMAPPED_DISPATCH_POINT_ID,
 } from '../../utils/dispatchRouting';
 import {
+  addDaysToYYYYMMDD,
+  getConsolidatedDispatchOrdersForDate,
   getISTDateString,
   getOrderEffectiveDispatchDate,
   getTodayISTDateString,
@@ -88,6 +90,7 @@ import {
   isStockSubtractionEntry,
 } from '../../utils/dispatcherSync';
 import { getDepotAvailableStockMap } from '../../utils/stockAvailability';
+import { getMappedOrdersForBE, getMappedPartyIdsForBE } from '../../utils/caRoutingLogic';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 
 export const InventoryTally: React.FC = () => {
@@ -97,11 +100,13 @@ export const InventoryTally: React.FC = () => {
     activeRole,
     currentUser,
     dispatchPoints,
+    dispatchAllocations = [],
     companies,
     skus,
     stockLedger,
     orders,
-    retailers,
+    retailers: rawRetailers,
+    distributors = [],
     users,
     purchaseOrders,
     workflowNotifications,
@@ -135,7 +140,8 @@ export const InventoryTally: React.FC = () => {
   >(activeRole === 'BILLING' || activeRole === 'ORDER_PUNCHER' ? 'DELIVERY_ENTRY' : 'SNAPSHOT');
 
   // Offline Sheet & Delivery Entry State
-  const [deliveryBatchFilter, setDeliveryBatchFilter] = useState<'ALL' | 'TOMORROW' | 'TODAY'>('ALL');
+  const [deliveryBatchFilter, setDeliveryBatchFilter] = useState<'ALL' | 'TOMORROW' | 'TODAY' | 'DATE'>('ALL');
+  const [deliveryDateFilter, setDeliveryDateFilter] = useState<string>(() => getTodayISTDateString());
   const [deliveryDpScope, setDeliveryDpScope] = useState<'SELECTED' | 'ALL'>('ALL');
   const [deliverySearch, setDeliverySearch] = useState('');
   const [deliveryOrdersPage, setDeliveryOrdersPage] = useState<number>(1);
@@ -240,7 +246,9 @@ export const InventoryTally: React.FC = () => {
 
   // --- FORM STATE: OUTWARD CAPTURE ---
   const [outwardRecipientType, setOutwardRecipientType] = useState<RecipientType>('COMMISSION_AGENT');
-  const [outwardRecipientId, setOutwardRecipientId] = useState<string>(retailers[0]?.id || '');
+  const [outwardRecipientId, setOutwardRecipientId] = useState<string>(
+    activeRole === 'BILLING' ? '' : rawRetailers[0]?.id || ''
+  );
   const [outwardRecipientCustomName, setOutwardRecipientCustomName] = useState<string>('');
   const [outwardCompanyId, setOutwardCompanyId] = useState<string>(companies[0]?.id || '');
   const [outwardSkuId, setOutwardSkuId] = useState<string>(skus[0]?.id || '');
@@ -306,29 +314,100 @@ export const InventoryTally: React.FC = () => {
     return sum + qty * s.landing_price;
   }, 0);
 
-  const pendingAcksCount = depotLedger.filter(
+  const isBillingScoped = activeRole === 'BILLING';
+  const deliveryBaseOrders = isBillingScoped
+    ? getMappedOrdersForBE(currentUser?.id, orders, users, distributors)
+    : orders;
+  const mappedOrderIdsForBE = new Set(deliveryBaseOrders.map((o) => o.id).filter(Boolean));
+  const mappedOrderNumbersForBE = new Set(deliveryBaseOrders.map((o) => o.order_number).filter(Boolean));
+  const mappedPartyIdsForBE = isBillingScoped
+    ? getMappedPartyIdsForBE(currentUser?.id, deliveryBaseOrders, users, distributors)
+    : new Set<string>();
+  const retailers = isBillingScoped
+    ? rawRetailers.filter(
+        (r) =>
+          mappedPartyIdsForBE.has(r.id) ||
+          Boolean(r.onboarded_by_user_id && mappedPartyIdsForBE.has(r.onboarded_by_user_id))
+      )
+    : rawRetailers;
+
+  const doesLedgerEntryBelongToBE = (st: StockLedgerEntry): boolean => {
+    if (!isBillingScoped) return true;
+    if (st.linked_order_id && mappedOrderIdsForBE.has(st.linked_order_id)) return true;
+    if (
+      st.reference_doc_type === 'ORDER' &&
+      st.reference_doc_id &&
+      mappedOrderNumbersForBE.has(st.reference_doc_id)
+    ) {
+      return true;
+    }
+    if (st.recipient_id && mappedPartyIdsForBE.has(st.recipient_id)) return true;
+    return false;
+  };
+
+  const proofScopedDepotLedger = isBillingScoped
+    ? depotLedger.filter(doesLedgerEntryBelongToBE)
+    : depotLedger;
+
+  const pendingAcksCount = proofScopedDepotLedger.filter(
     (st) => st.entry_type === 'DISPATCH_OUT' && st.ack_status === 'PENDING'
   ).length;
 
-  const totalVariancesCount = depotLedger.filter((st) => (st.variance_quantity || 0) !== 0).length;
+  const totalVariancesCount = proofScopedDepotLedger.filter(
+    (st) => (st.variance_quantity || 0) !== 0
+  ).length;
 
-  // Orders awaiting Delivery confirmation (Confirmed / Dispatched via Offline Sheet or Mobile Dispatcher)
+  const yesterdayStr = addDaysToYYYYMMDD(todayStr, -1);
+  const tomorrowStr = getTomorrowISTDateString();
+
+  // Orders matching Dispatch Sheet & Delivery Queue (supports active queue & historical IST dates)
+  const dpScopedDeliveryOrders =
+    deliveryDpScope === 'SELECTED' && selectedDpId
+      ? deliveryBaseOrders.filter((o) => resolveEffectiveOrderDpId(o) === selectedDpId)
+      : deliveryBaseOrders;
+
+  const dpScopedConsolidatedOrders =
+    deliveryDpScope === 'SELECTED' && selectedDpId
+      ? orders.filter((o) => resolveEffectiveOrderDpId(o) === selectedDpId)
+      : orders;
+
+  const mappedOrderIdsSetForDeliveryGuard = new Set(deliveryBaseOrders.map((o) => o.id).filter(Boolean));
+  const isDeliveryAllowedForUser = (o: Order): boolean =>
+    !isBillingScoped || mappedOrderIdsSetForDeliveryGuard.has(o.id);
+
+  const isActionableDeliveryStage = (o: Order): boolean => {
+    const s = String(o.status || '').trim().toUpperCase();
+    return (
+      s === 'CONFIRMED' ||
+      s === 'READY_FOR_DISPATCH' ||
+      s === 'DISPATCHED' ||
+      s === 'PUNCHED_TO_PRINCIPAL' ||
+      s === 'PRINCIPAL_DISPATCHED' ||
+      s === 'APPROVED'
+    );
+  };
+
   const pendingDeliveryOrders = sortNewestFirst(
-    orders.filter((o) => {
-      const eligible =
-        o.status === 'CONFIRMED' ||
-        o.status === 'DISPATCHED' ||
-        o.status === 'PUNCHED_TO_PRINCIPAL' ||
-        o.status === 'PRINCIPAL_DISPATCHED' ||
-        o.status === 'APPROVED';
-      if (!eligible) return false;
-      if (deliveryDpScope === 'SELECTED' && selectedDpId) {
-        const resolvedDp = resolveEffectiveOrderDpId(o);
-        if (resolvedDp !== selectedDpId) return false;
-      }
-      const effDate = getOrderEffectiveDispatchDate(o);
-      if (deliveryBatchFilter === 'TOMORROW' && effDate !== getTomorrowISTDateString()) return false;
-      if (deliveryBatchFilter === 'TODAY' && effDate !== getTodayISTDateString()) return false;
+    (deliveryBatchFilter === 'DATE'
+      ? getConsolidatedDispatchOrdersForDate({
+          orders: dpScopedConsolidatedOrders,
+          targetDate: deliveryDateFilter,
+          includeAlreadyDispatched: true,
+          dispatchAllocations,
+          stockLedger,
+          todayIST: todayStr,
+        }).manifestOrders
+      : dpScopedDeliveryOrders.filter((o) => {
+          if (!isActionableDeliveryStage(o)) return false;
+          const effDate = getOrderEffectiveDispatchDate(o);
+          if (deliveryBatchFilter === 'TOMORROW' && effDate !== tomorrowStr) return false;
+          if (deliveryBatchFilter === 'TODAY') {
+            const dispatchedToday = Boolean(o.dispatched_at && getISTDateString(o.dispatched_at) === todayStr);
+            if (effDate !== todayStr && !dispatchedToday) return false;
+          }
+          return true;
+        })
+    ).filter((o) => {
       if (deliverySearch.trim()) {
         const q = deliverySearch.toLowerCase();
         return (
@@ -339,6 +418,10 @@ export const InventoryTally: React.FC = () => {
       }
       return true;
     })
+  );
+
+  const actionableDeliveryOrders = pendingDeliveryOrders.filter(
+    (o) => isActionableDeliveryStage(o) && isDeliveryAllowedForUser(o)
   );
 
   const totalDeliveryPages = Math.max(1, Math.ceil(pendingDeliveryOrders.length / deliveryOrdersPageSize));
@@ -355,10 +438,10 @@ export const InventoryTally: React.FC = () => {
   }, [deliveryOrdersPage, totalDeliveryPages]);
 
   const recentlyDeliveredOrders = sortNewestFirst(
-    orders.filter((o) => o.status === 'DELIVERED')
+    deliveryBaseOrders.filter((o) => o.status === 'DELIVERED')
   ).slice(0, 8);
 
-  // Filtered History Entries
+  // Filtered History Entries (Consolidated across tenant; proof queue & delivery actions stay BE-scoped)
   const filteredHistory = sortNewestFirst(
     depotLedger.filter((st) => {
       if (historyFilterType !== 'ALL' && st.entry_type !== historyFilterType) return false;
@@ -669,6 +752,13 @@ export const InventoryTally: React.FC = () => {
   };
 
   const commitOutwardEntry = (effectiveSkuId: string, recipientName: string) => {
+    if (!currentUser?.id) {
+      setDeliveryBanner({
+        type: 'error',
+        text: 'Authentication required: Please sign in before recording outward stock movements.',
+      });
+      return;
+    }
     const linkedOrder = outwardLinkedOrderId
       ? orders.find((o) => o.id === outwardLinkedOrderId)
       : undefined;
@@ -694,7 +784,7 @@ export const InventoryTally: React.FC = () => {
       recipient_name: recipientName || 'Recipient',
       linked_order_id: outwardLinkedOrderId || undefined,
       timestamp: new Date().toISOString(),
-      performed_by_user_id: 'usr_dispatcher',
+      performed_by_user_id: currentUser.id,
       dispatcher_name: resolveDispatchPointSupervisor(currentDepot, users).supervisorName,
       notes: outwardNotes || 'Outward stock allocated and handed over.',
       ack_status: 'PENDING',
@@ -777,6 +867,13 @@ export const InventoryTally: React.FC = () => {
       });
       return;
     }
+    if (!currentUser?.id) {
+      setDeliveryBanner({
+        type: 'error',
+        text: 'Authentication required: Please sign in before dispatching depot stock.',
+      });
+      return;
+    }
     (order.lines || []).forEach((line) => {
       const sku = skus.find((s) => s.id === line.sku_id);
 
@@ -795,7 +892,7 @@ export const InventoryTally: React.FC = () => {
         recipient_name: order.retailer_name_raw,
         linked_order_id: order.id,
         timestamp: new Date().toISOString(),
-        performed_by_user_id: 'usr_dispatcher',
+        performed_by_user_id: currentUser.id,
         dispatcher_name: resolveDispatchPointSupervisor(currentDepot, users).supervisorName,
         notes: `Hard Gate Verified: Order ${order.order_number} loaded & dispatched from ${currentDepot.name}`,
         ack_status: 'PENDING',
@@ -1079,14 +1176,14 @@ export const InventoryTally: React.FC = () => {
                   Pending Delivery: <strong>{pendingDeliveryOrders.length}</strong>
                 </span>
                 <span className={THEME_CLASSES.badgeSuccess}>
-                  Delivered &amp; Invoice-Ready: <strong>{orders.filter((o) => o.status === 'DELIVERED').length}</strong>
+                  Delivered &amp; Invoice-Ready: <strong>{deliveryBaseOrders.filter((o) => o.status === 'DELIVERED').length}</strong>
                 </span>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-border text-xs">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1 bg-muted border border-border rounded-lg p-1">
+                <div className="flex flex-wrap items-center gap-1 bg-muted border border-border rounded-lg p-1">
                   {(['ALL', 'TOMORROW', 'TODAY'] as const).map((scope) => (
                     <button
                       key={scope}
@@ -1104,6 +1201,42 @@ export const InventoryTally: React.FC = () => {
                       {scope === 'ALL' ? 'All Queued Batches' : scope === 'TOMORROW' ? 'Tomorrow (D+1)' : 'Today Dispatch'}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeliveryDateFilter(yesterdayStr);
+                      setDeliveryBatchFilter('DATE');
+                      setSelectedDeliveryIds([]);
+                      setDeliveryOrdersPage(1);
+                    }}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                      deliveryBatchFilter === 'DATE' && deliveryDateFilter === yesterdayStr
+                        ? 'bg-brand-solid text-white'
+                        : 'text-fg-muted hover:text-fg'
+                    }`}
+                  >
+                    Yesterday
+                  </button>
+                  <input
+                    type="date"
+                    value={deliveryBatchFilter === 'DATE' ? deliveryDateFilter : ''}
+                    onChange={(e) => {
+                      const nextDate = e.target.value;
+                      if (!nextDate) {
+                        setDeliveryBatchFilter('ALL');
+                        setDeliveryOrdersPage(1);
+                        return;
+                      }
+                      setDeliveryDateFilter(nextDate);
+                      setDeliveryBatchFilter('DATE');
+                      setSelectedDeliveryIds([]);
+                      setDeliveryOrdersPage(1);
+                    }}
+                    aria-label="Filter dispatch sheet by date"
+                    className={`bg-surface border rounded px-2 py-0.5 text-[11px] font-mono text-fg-emphasized cursor-pointer ${
+                      deliveryBatchFilter === 'DATE' ? 'border-brand-solid ring-1 ring-brand-solid/30' : 'border-border-strong'
+                    }`}
+                  />
                 </div>
 
                 <div className="flex items-center gap-1 bg-muted border border-border rounded-lg p-1">
@@ -1174,7 +1307,7 @@ export const InventoryTally: React.FC = () => {
                       const res = markOrdersDelivered({
                         orderIds: selectedDeliveryIds,
                         deliveredByName: currentUser?.name || 'Billing Executive',
-                        proofRef: deliveryProofInput || `SHEET-${new Date().toISOString().slice(0, 10)}`,
+                        proofRef: deliveryProofInput.trim() || null,
                         notes: deliveryNotesInput || 'Confirmed via Offline Dispatch Sheet entry',
                         onRemoteConflict: (msg) => setDeliveryBanner({ type: 'error', text: msg }),
                       });
@@ -1209,18 +1342,19 @@ export const InventoryTally: React.FC = () => {
                         <th className="py-2.5 px-3 w-8">
                           <input
                             type="checkbox"
+                            disabled={actionableDeliveryOrders.length === 0}
                             checked={
-                              pendingDeliveryOrders.length > 0 &&
-                              pendingDeliveryOrders.every((o) => selectedDeliveryIds.includes(o.id))
+                              actionableDeliveryOrders.length > 0 &&
+                              actionableDeliveryOrders.every((o) => selectedDeliveryIds.includes(o.id))
                             }
                             onChange={(e) => {
                               if (e.target.checked) {
-                                setSelectedDeliveryIds(pendingDeliveryOrders.map((o) => o.id));
+                                setSelectedDeliveryIds(actionableDeliveryOrders.map((o) => o.id));
                               } else {
                                 setSelectedDeliveryIds([]);
                               }
                             }}
-                            className="rounded border-border bg-surface cursor-pointer"
+                            className="rounded border-border bg-surface cursor-pointer disabled:opacity-40"
                           />
                         </th>
                         <th className="py-2.5 px-3">Order &amp; Batch Date</th>
@@ -1236,22 +1370,25 @@ export const InventoryTally: React.FC = () => {
                         const dpId = resolveEffectiveOrderDpId(ord);
                         const dpObj = dispatchPoints.find((d) => d.id === dpId);
                         const effDate = getOrderEffectiveDispatchDate(ord);
-                        const checked = selectedDeliveryIds.includes(ord.id);
+                        const isActionable = isActionableDeliveryStage(ord) && isDeliveryAllowedForUser(ord);
+                        const checked = isActionable && selectedDeliveryIds.includes(ord.id);
 
                         return (
                           <tr key={ord.id} className={`${THEME_CLASSES.tableRow} ${checked ? 'bg-brand-subtle/40' : ''}`}>
                             <td className="py-2.5 px-3">
                               <input
                                 type="checkbox"
+                                disabled={!isActionable}
                                 checked={checked}
                                 onChange={(e) => {
+                                  if (!isActionable) return;
                                   if (e.target.checked) {
                                     setSelectedDeliveryIds((prev) => [...prev, ord.id]);
                                   } else {
                                     setSelectedDeliveryIds((prev) => prev.filter((id) => id !== ord.id));
                                   }
                                 }}
-                                className="rounded border-border bg-surface cursor-pointer"
+                                className="rounded border-border bg-surface cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                               />
                             </td>
                             <td className="py-2.5 px-3">
@@ -1287,31 +1424,37 @@ export const InventoryTally: React.FC = () => {
                               </span>
                             </td>
                             <td className="py-2.5 px-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const initialLineQty: Record<string, number> = {};
-                                  (ord.lines || []).forEach((l) => {
-                                    initialLineQty[l.id] = Math.max(
-                                      0,
-                                      Number(l.verified_quantity ?? l.quantity) || 0
-                                    );
-                                  });
-                                  setDeliveryModalOrder(ord);
-                                  setModalLineDeliveredQty(initialLineQty);
-                                  setModalShortDeliveryReason('');
-                                  setModalProofPhotoUrl('');
-                                  setModalDeliveryError(null);
-                                  setModalProofRef('');
-                                  setModalDeliveredBy(currentUser?.name || 'Billing Executive');
-                                  setModalCratesIssued(ord.crates_issued || 0);
-                                  setModalCratesReturned(ord.crates_returned || 0);
-                                  setModalNotes('');
-                                }}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer"
-                              >
-                                <CheckCircle2 size={12} /> Record Delivery
-                              </button>
+                              {isActionable ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const initialLineQty: Record<string, number> = {};
+                                    (ord.lines || []).forEach((l) => {
+                                      initialLineQty[l.id] = Math.max(
+                                        0,
+                                        Number(l.verified_quantity ?? l.quantity) || 0
+                                      );
+                                    });
+                                    setDeliveryModalOrder(ord);
+                                    setModalLineDeliveredQty(initialLineQty);
+                                    setModalShortDeliveryReason('');
+                                    setModalProofPhotoUrl('');
+                                    setModalDeliveryError(null);
+                                    setModalProofRef('');
+                                    setModalDeliveredBy(currentUser?.name || 'Billing Executive');
+                                    setModalCratesIssued(ord.crates_issued || 0);
+                                    setModalCratesReturned(ord.crates_returned || 0);
+                                    setModalNotes('');
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer"
+                                >
+                                  <CheckCircle2 size={12} /> Record Delivery
+                                </button>
+                              ) : (
+                                <span className={THEME_CLASSES.badgeSuccess}>
+                                  <CheckCircle2 size={11} /> {formatHumanStatus(ord.status)}
+                                </span>
+                              )}
                             </td>
                           </tr>
                         );
@@ -2245,7 +2388,7 @@ export const InventoryTally: React.FC = () => {
                   className={`${THEME_CLASSES.select} w-full p-2.5 font-mono`}
                 >
                   <option value="">-- Direct Stock Issue (No Order) --</option>
-                  {orders.map((o) => (
+                  {deliveryBaseOrders.map((o) => (
                     <option key={o.id} value={o.id}>
                       {o.order_number} ({o.retailer_name_raw})
                     </option>
@@ -2638,30 +2781,36 @@ export const InventoryTally: React.FC = () => {
                                               </div>
                                             </td>
                                             <td className="py-2 px-3 text-right space-x-1 whitespace-nowrap">
-                                              {st.entry_type === 'DISPATCH_OUT' &&
-                                                st.ack_status === 'PENDING' && (
-                                                  <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                      setSelectedEntryForAckModal(st);
-                                                      setReceiverNameInput(st.recipient_name || '');
-                                                    }}
-                                                    className={`${THEME_CLASSES.buttonPrimary} !px-2 !py-1 !text-[10px]`}
-                                                  >
-                                                    Capture Proof
-                                                  </button>
-                                                )}
-                                              {st.ack_status !== 'DISPUTED' && (
-                                                <button
-                                                  type="button"
-                                                  onClick={() => {
-                                                    setDisputingEntry(st);
-                                                    setDisputeReasonText('');
-                                                  }}
-                                                  className={`${THEME_CLASSES.buttonDestructiveSubtle} !px-2 !py-1 !text-[10px]`}
-                                                >
-                                                  Flag Dispute
-                                                </button>
+                                              {(!isBillingScoped || doesLedgerEntryBelongToBE(st)) ? (
+                                                <>
+                                                  {st.entry_type === 'DISPATCH_OUT' &&
+                                                    st.ack_status === 'PENDING' && (
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                          setSelectedEntryForAckModal(st);
+                                                          setReceiverNameInput(st.recipient_name || '');
+                                                        }}
+                                                        className={`${THEME_CLASSES.buttonPrimary} !px-2 !py-1 !text-[10px]`}
+                                                      >
+                                                        Capture Proof
+                                                      </button>
+                                                    )}
+                                                  {st.ack_status !== 'DISPUTED' && (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                        setDisputingEntry(st);
+                                                        setDisputeReasonText('');
+                                                      }}
+                                                      className={`${THEME_CLASSES.buttonDestructiveSubtle} !px-2 !py-1 !text-[10px]`}
+                                                    >
+                                                      Flag Dispute
+                                                    </button>
+                                                  )}
+                                                </>
+                                              ) : (
+                                                <span className={THEME_CLASSES.badgeNeutral}>Other Desk</span>
                                               )}
                                             </td>
                                           </tr>

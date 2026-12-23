@@ -103,19 +103,14 @@ export function isTenantSettingsAuthorized(
   return Boolean(user.can_manage_tenant_settings || user.is_platform_admin);
 }
 
-export const PLATFORM_ADMIN_MOBILE = '7830260134';
-
 /**
- * Checks if the user is the Platform Admin (explicit flag or canonical mobile number 7830260134).
+ * Checks if the user is the Platform Admin strictly via the backend-verified flag.
  */
 export function isPlatformAdminUser(
-  user: { mobile_number?: string | null; is_platform_admin?: boolean | null } | null | undefined
+  user: { is_platform_admin?: boolean | null } | null | undefined
 ): boolean {
   if (!user) return false;
-  return (
-    user.is_platform_admin === true ||
-    sanitizeMobileNumber(String(user.mobile_number || '')) === PLATFORM_ADMIN_MOBILE
-  );
+  return user.is_platform_admin === true;
 }
 
 /**
@@ -310,3 +305,58 @@ export function hashClientPassword(password: string, salt: string = 'fmcg_salt_2
   }
   return Math.abs(hash).toString(16).padStart(16, '0') + '_' + salt.substring(0, 8);
 }
+
+export type SequentialDocType = 'INV' | 'CN' | 'ORD' | 'PAY';
+
+export function getClientIndianFiscalYearCode(date: Date = new Date()): string {
+  const istParts = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(date);
+  const year = Number(istParts.find((p) => p.type === 'year')?.value) || date.getUTCFullYear();
+  const month = Number(istParts.find((p) => p.type === 'month')?.value) || date.getUTCMonth() + 1;
+  const startYear = month >= 4 ? year : year - 1;
+  const endYear = startYear + 1;
+  return `${String(startYear).slice(-2)}${String(endYear).slice(-2)}`;
+}
+
+/**
+ * Allocates the next sequential per-tenant, per-Indian-FY document number
+ * from POST /api/counters/next (e.g., INV-2627-0001, CN-2627-0001, ORD-2627-0001, PAY-2627-0001).
+ */
+export async function fetchNextSequentialDocNumber(docType: SequentialDocType): Promise<string> {
+  const fy = getClientIndianFiscalYearCode();
+  const token = getSavedSession()?.token;
+  if (token) {
+    try {
+      const res = await fetch('/api/counters/next', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ docType }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success && typeof data?.number === 'string' && data.number.trim()) {
+          return data.number.trim();
+        }
+      }
+    } catch {
+      // Offline / network fallback handled below using monotonic local FY counter
+    }
+  }
+  const key = `gropulse_local_seq_${fy}_${docType}`;
+  let seq = 1;
+  try {
+    const prev = Number(localStorage.getItem(key) || '0') || 0;
+    seq = prev + 1;
+    localStorage.setItem(key, String(seq));
+  } catch {
+    seq = 1;
+  }
+  return `${docType}-${fy}-${String(seq).padStart(4, '0')}`;
+}
+

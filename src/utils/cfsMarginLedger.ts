@@ -128,13 +128,13 @@ export function isCfsMarginRateConfigured(
     cfsUser.cfs_company_margin_rates[companyId] !== null
   ) {
     const override = Number(cfsUser.cfs_company_margin_rates[companyId]);
-    if (!Number.isNaN(override) && override > 0) return true;
+    if (!Number.isNaN(override) && override >= 0) return true;
   }
   if (cfsUser.cfs_margin_rate_percent === undefined || cfsUser.cfs_margin_rate_percent === null) {
     return false;
   }
   const base = Number(cfsUser.cfs_margin_rate_percent);
-  return !Number.isNaN(base) && base > 0;
+  return !Number.isNaN(base) && base >= 0;
 }
 
 export function resolveCfsMarginRatePercent(

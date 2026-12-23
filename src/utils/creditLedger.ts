@@ -33,6 +33,8 @@ import {
   sortNewestFirst,
 } from './dateFormat';
 
+export const DEFAULT_PARTY_CREDIT_LIMIT = 50000;
+
 export const CREDIT_TRACKED_USER_ROLES: ReadonlyArray<UserRole> = [
   'DISTRIBUTOR',
   'COMMISSION_AGENT',

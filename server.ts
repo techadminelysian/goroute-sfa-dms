@@ -18,6 +18,7 @@ import {
 import {
   initDatabase,
   getDatabase,
+  getFirestoreMode,
   seedDatabase,
   getDbUsers,
   findDbUserByMobile,
@@ -28,6 +29,7 @@ import {
   addDbUser,
   updateDbUser,
   updateDbUserPassword,
+  getDbUserCredentialsLive,
   updateDbUserCompanyScope,
   batchUpdateDbUserCompanyScopes,
   deleteDbUser,
@@ -60,13 +62,24 @@ import {
   createMarginPayoutRequestInDb,
   approveMarginPayoutRequestInDb,
   rejectMarginPayoutRequestInDb,
-  disburseMarginPayoutRequestInDb
+  disburseMarginPayoutRequestInDb,
+  createAtomicInvoiceInDb,
+  nextSequentialDocNumber,
+  isLegacyRandomDocNumber
 } from "./server/dbService.js";
 import { splitOrderByDispatchPoint } from "./src/utils/dispatchRouting.js";
 import { isMobileOnlyRole, getWebPortalBlockedMessage, getPlatformForRole, sanitizeUserForClient, isPlatformAdminUser } from "./src/utils/authClient.js";
 import { isCreditTrackedUserRole, normalizeUserCreditGate, canApproveCreditNoteDiscount } from "./src/utils/creditLedger.js";
 import { normalizeCfsPayoutCycle } from "./src/utils/cfsMarginLedger.js";
-import { reconcileOrderAttribution, resolveOrderPrePoEditable } from "./src/utils/caRoutingLogic.js";
+import {
+  reconcileOrderAttribution,
+  resolveOrderPrePoEditable,
+  getMappedOrdersForBE,
+  getMappedPartyIdsForBE,
+  getMappedInvoicesForBE,
+  getMappedPaymentsForBE,
+  isOrderAssignedToBE
+} from "./src/utils/caRoutingLogic.js";
 
 async function startServer() {
   const app = express();
@@ -90,6 +103,31 @@ async function startServer() {
     return cleaned;
   };
 
+  // Helper to strictly authenticate requests via Bearer session token
+  const requireAuthenticatedActor = async (req: express.Request, res: express.Response) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+      return null;
+    }
+    const token = authHeader.substring(7).trim();
+    if (!token) {
+      res.status(401).json({ success: false, error: "Authentication required. Bearer token missing." });
+      return null;
+    }
+    const session = getSession(token);
+    if (!session) {
+      res.status(401).json({ success: false, error: "Session expired or invalid." });
+      return null;
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      res.status(401).json({ success: false, error: "User session no longer exists." });
+      return null;
+    }
+    return actorUser;
+  };
+
   // Health check API
   app.get("/api/health", (_req, res) => {
     const db = getDatabase();
@@ -100,6 +138,7 @@ async function startServer() {
       architecture: "Multi-Tenant SaaS (C&F, Super Stockist, TCD)",
       database: {
         status: "ONLINE",
+        mode: getFirestoreMode(),
         users_count: db.users.length,
         skus_count: db.skus.length,
         orders_count: db.orders.length,
@@ -191,50 +230,104 @@ async function startServer() {
     });
   });
 
-  // GET /api/bootstrap - Complete dynamic database state for client store initialization
-  app.get("/api/bootstrap", (_req, res) => {
+  // GET /api/bootstrap - Tenant-scoped (and BE desk-scoped for BILLING) database state
+  app.get("/api/bootstrap", async (req, res) => {
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
+
+    const tenantId = actorUser.tenant_id;
     const db = getDatabase();
+    const byTenant = <T extends { tenant_id?: string | null }>(arr: T[] | undefined): T[] =>
+      (arr || []).filter((item) => item && item.tenant_id === tenantId);
+
+    const tenantUsers = byTenant(db.users).map((u) => sanitizeUserForClient(u));
+    const tenantDistributors = byTenant(db.distributors);
+    let scopedOrders = byTenant(db.orders);
+    let scopedInvoices = byTenant(db.invoices);
+    let scopedPayments = byTenant(db.payments);
+
+    if (actorUser.role === "BILLING") {
+      scopedOrders = getMappedOrdersForBE(actorUser.id, scopedOrders, tenantUsers, tenantDistributors);
+      const mappedPartyIds = getMappedPartyIdsForBE(actorUser.id, scopedOrders, tenantUsers, tenantDistributors);
+      scopedInvoices = getMappedInvoicesForBE(scopedInvoices, scopedOrders, mappedPartyIds);
+      scopedPayments = getMappedPaymentsForBE(scopedPayments, scopedInvoices, mappedPartyIds);
+    }
+
+    const tenantSettings = db.tenantSettings?.[tenantId]
+      ? { [tenantId]: db.tenantSettings[tenantId] }
+      : {};
+
     res.json({
       success: true,
       database: {
         ...db,
-        users: (db.users || []).map((u) => sanitizeUserForClient(u)),
+        tenants: (db.tenants || []).filter((t) => t.id === tenantId),
+        tenantSettings,
+        companies: byTenant(db.companies),
+        dispatchPoints: byTenant(db.dispatchPoints),
+        skus: byTenant(db.skus),
+        beats: byTenant(db.beats),
+        retailers: byTenant(db.retailers),
+        distributors: tenantDistributors,
+        orders: scopedOrders,
+        purchaseOrders: byTenant(db.purchaseOrders),
+        inwardReceipts: byTenant(db.inwardReceipts),
+        dispatchAllocations: byTenant(db.dispatchAllocations),
+        stockTransfers: byTenant(db.stockTransfers),
+        workflowNotifications: byTenant(db.workflowNotifications),
+        stockLedger: byTenant(db.stockLedger),
+        returnableAssetLedger: byTenant(db.returnableAssetLedger),
+        stockCorrectionRequests: byTenant(db.stockCorrectionRequests),
+        invoices: scopedInvoices,
+        claims: byTenant(db.claims),
+        payments: scopedPayments,
+        partyLedger: byTenant(db.partyLedger),
+        cfsMarginLedger: byTenant(db.cfsMarginLedger),
+        marginPayoutRequests: byTenant(db.marginPayoutRequests),
+        creditNoteRequests: byTenant(db.creditNoteRequests),
+        salesRepRemittanceLedger: byTenant(db.salesRepRemittanceLedger),
+        users: tenantUsers,
       },
     });
   });
 
-  // GET /api/users - List users from DB
-  app.get("/api/users", (_req, res) => {
-    const users = getDbUsers().map((u) => {
-      const creditTracked = isCreditTrackedUserRole(u.role);
-      return sanitizeUserForClient({
-        id: u.id,
-        user_code: u.user_code || '',
-        firestore_doc_id: u.firestore_doc_id,
-        tenant_id: u.tenant_id,
-        name: u.name,
-        email: u.email,
-        mobile_number: u.mobile_number,
-        role: u.role,
-        company_scope: Array.isArray(u.company_scope) ? u.company_scope : [],
-        dispatch_point_id: u.dispatch_point_id,
-        billing_executive_id: u.billing_executive_id,
-        beat_id: u.beat_id,
-        beat_name: u.beat_name,
-        platform: u.platform,
-        is_active: u.is_active,
-        can_manage_tenant_settings: u.can_manage_tenant_settings === true ? true : undefined,
-        can_access_onboarding: u.can_access_onboarding === true ? true : undefined,
-        is_platform_admin: u.is_platform_admin === true ? true : undefined,
-        credit_limit: creditTracked ? u.credit_limit : undefined,
-        current_outstanding: creditTracked ? u.current_outstanding : undefined,
-        credit_gate_enabled: normalizeUserCreditGate(u.role, u.credit_gate_enabled),
-        distributor_id: u.distributor_id ?? null,
-        monthly_sales_target: u.monthly_sales_target,
-        target_month: u.target_month ?? null,
-        pending_remittance: u.role === "SALES_EXECUTIVE" ? (u.pending_remittance ?? 0) : undefined
+  // GET /api/users - List tenant-scoped users from DB (credentials strictly stripped)
+  app.get("/api/users", async (req, res) => {
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
+
+    const users = getDbUsers()
+      .filter((u) => u.tenant_id === actorUser.tenant_id)
+      .map((u) => {
+        const creditTracked = isCreditTrackedUserRole(u.role);
+        return sanitizeUserForClient({
+          id: u.id,
+          user_code: u.user_code || '',
+          firestore_doc_id: u.firestore_doc_id,
+          tenant_id: u.tenant_id,
+          name: u.name,
+          email: u.email,
+          mobile_number: u.mobile_number,
+          role: u.role,
+          company_scope: Array.isArray(u.company_scope) ? u.company_scope : [],
+          dispatch_point_id: u.dispatch_point_id,
+          billing_executive_id: u.billing_executive_id,
+          beat_id: u.beat_id,
+          beat_name: u.beat_name,
+          platform: u.platform,
+          is_active: u.is_active,
+          can_manage_tenant_settings: u.can_manage_tenant_settings === true ? true : undefined,
+          can_access_onboarding: u.can_access_onboarding === true ? true : undefined,
+          is_platform_admin: u.is_platform_admin === true ? true : undefined,
+          credit_limit: creditTracked ? u.credit_limit : undefined,
+          current_outstanding: creditTracked ? u.current_outstanding : undefined,
+          credit_gate_enabled: normalizeUserCreditGate(u.role, u.credit_gate_enabled),
+          distributor_id: u.distributor_id ?? null,
+          monthly_sales_target: u.monthly_sales_target,
+          target_month: u.target_month ?? null,
+          pending_remittance: u.role === "SALES_EXECUTIVE" ? (u.pending_remittance ?? 0) : undefined
+        });
       });
-    });
     res.json({ success: true, users });
   });
 
@@ -404,12 +497,30 @@ async function startServer() {
     const isCreditOrRemittanceOnly =
       updateKeys.length > 0 && updateKeys.every((k) => creditAndRemittanceFields.has(k));
 
+    const delegationFields = new Set([
+      "leave_status",
+      "delegate_be_id",
+      "leave_reason",
+      "leave_until",
+      "delegated_at",
+      "delegated_by",
+    ]);
+    const isDelegationOnly =
+      updateKeys.length > 0 && updateKeys.every((k) => delegationFields.has(k));
+
     if (isCreditOrRemittanceOnly) {
       const allowedSyncRoles = new Set(["ADMIN", "SUB_ADMIN", "ACCOUNTANT", "BILLING", "DISPATCHER"]);
       if (!allowedSyncRoles.has(actorUser.role)) {
         return res.status(403).json({
           success: false,
           error: "Permission denied: Not authorized to update user credit or remittance balances."
+        });
+      }
+    } else if (isDelegationOnly) {
+      if (actorUser.role !== "ADMIN" && actorUser.role !== "SUB_ADMIN") {
+        return res.status(403).json({
+          success: false,
+          error: "Permission denied: Only Admin or Sub-Admin users can manage BE leave delegation."
         });
       }
     } else if (actorUser.role !== "ADMIN") {
@@ -419,7 +530,18 @@ async function startServer() {
       });
     }
 
-    const updated = updateDbUser(userId, safeUpdates);
+    const targetUser = findDbUserById(userId) || (await findDbUserByIdLive(userId));
+    if (!targetUser) {
+      return res.status(404).json({ success: false, error: "User not found." });
+    }
+    if (targetUser.tenant_id !== actorUser.tenant_id) {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Cannot modify users belonging to another tenant."
+      });
+    }
+
+    const updated = updateDbUser(userId, { ...safeUpdates, tenant_id: targetUser.tenant_id });
     if (!updated) {
       return res.status(404).json({ success: false, error: "User not found." });
     }
@@ -514,11 +636,20 @@ async function startServer() {
   // ORDERS API ROUTES (Syncing Client & Server with order_invoicing_type)
   // ---------------------------------------------------------------------------
 
-  // GET /api/orders - List orders from database
-  app.get("/api/orders", (req, res) => {
-    let orders = getDbOrders();
-    const { status, billing_executive_id } = req.query;
+  // GET /api/orders - List tenant-scoped (and BE desk-scoped for BILLING) orders from database
+  app.get("/api/orders", async (req, res) => {
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
 
+    const db = getDatabase();
+    let orders = getDbOrders().filter((o) => o.tenant_id === actorUser.tenant_id);
+    if (actorUser.role === "BILLING") {
+      const tenantUsers = (db.users || []).filter((u) => u.tenant_id === actorUser.tenant_id);
+      const tenantDistributors = (db.distributors || []).filter((d) => d.tenant_id === actorUser.tenant_id);
+      orders = getMappedOrdersForBE(actorUser.id, orders, tenantUsers, tenantDistributors);
+    }
+
+    const { status, billing_executive_id } = req.query;
     if (status && typeof status === "string") {
       orders = orders.filter((o) => o.status === status);
     }
@@ -533,32 +664,62 @@ async function startServer() {
     });
   });
 
-  // GET /api/orders/:id - Get single order by ID
-  app.get("/api/orders/:id", (req, res) => {
+  // GET /api/orders/:id - Get single tenant-scoped order by ID
+  app.get("/api/orders/:id", async (req, res) => {
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
+
     const order = findDbOrderById(req.params.id);
     if (!order) {
       return res.status(404).json({ success: false, error: "Order not found." });
     }
+    if (order.tenant_id !== actorUser.tenant_id) {
+      return res.status(403).json({ success: false, error: "Permission denied: Order belongs to another tenant." });
+    }
+    if (actorUser.role === "BILLING") {
+      const db = getDatabase();
+      const tenantUsers = (db.users || []).filter((u) => u.tenant_id === actorUser.tenant_id);
+      const tenantDistributors = (db.distributors || []).filter((d) => d.tenant_id === actorUser.tenant_id);
+      if (!isOrderAssignedToBE(order, actorUser.id, tenantUsers, tenantDistributors)) {
+        return res.status(403).json({ success: false, error: "Permission denied: Order is not assigned to your billing desk." });
+      }
+    }
     res.json({ success: true, order });
   });
 
-  // POST /api/orders - Create or upsert order into database (with dynamic multi-Dispatch Point splitting)
-  app.post("/api/orders", (req, res) => {
+  // POST /api/orders - Create or upsert order into database (strictly scoped to caller's tenant)
+  app.post("/api/orders", async (req, res) => {
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
+
     const order = req.body;
     if (!order || !order.id) {
       return res.status(400).json({ success: false, error: "Valid order object with id is required." });
     }
+    if (order.tenant_id && order.tenant_id !== actorUser.tenant_id) {
+      return res.status(403).json({ success: false, error: "Permission denied: Cannot create orders in another tenant." });
+    }
+
     const db = getDatabase();
+    const resolvedOrderNumber = isLegacyRandomDocNumber(order.order_number, 'ORD')
+      ? await nextSequentialDocNumber({ tenantId: actorUser.tenant_id, docType: 'ORD' })
+      : String(order.order_number).trim();
+    const scopedOrder = {
+      ...order,
+      order_number: resolvedOrderNumber,
+      tenant_id: actorUser.tenant_id,
+      created_by_user_id: order.created_by_user_id || actorUser.id,
+    };
     const reconciledOrder = reconcileOrderAttribution(
-      order,
-      db.users || [],
-      db.distributors || []
+      scopedOrder,
+      (db.users || []).filter((u) => u.tenant_id === actorUser.tenant_id),
+      (db.distributors || []).filter((d) => d.tenant_id === actorUser.tenant_id)
     );
     const splitOrders = splitOrderByDispatchPoint(
       reconciledOrder,
-      db.companies || [],
-      db.skus || [],
-      db.dispatchPoints || []
+      (db.companies || []).filter((c) => c.tenant_id === actorUser.tenant_id),
+      (db.skus || []).filter((s) => s.tenant_id === actorUser.tenant_id),
+      (db.dispatchPoints || []).filter((dp) => dp.tenant_id === actorUser.tenant_id)
     );
     const savedOrders = splitOrders.map((splitOrd) => upsertDbOrder(splitOrd));
     res.json({
@@ -569,29 +730,36 @@ async function startServer() {
     });
   });
 
-  // PATCH /api/orders/:id/verify - BE Order Verification with mandatory order_invoicing_type & Pre-PO lock
+  // PATCH /api/orders/:id/verify - BE Order Verification with mandatory Bearer auth, tenant & desk checks
   app.patch("/api/orders/:id/verify", async (req, res) => {
-    const orderId = req.params.id;
-    const { order_invoicing_type, approverUserId, approvalReason, amendedLines } = req.body || {};
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
 
-    const authHeader = req.headers.authorization;
-    let resolvedApproverId = approverUserId;
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      const token = authHeader.substring(7).trim();
-      const session = getSession(token);
-      if (session) {
-        const actor = await findDbUserByIdLive(session.userId);
-        if (actor) {
-          resolvedApproverId = actor.id;
-          if (actor.role !== "BILLING" && actor.role !== "ADMIN" && actor.role !== "SUB_ADMIN") {
-            return res.status(403).json({
-              success: false,
-              error: `Access Denied: Role ${actor.role} cannot perform Stage 2 Billing Executive order verification.`,
-            });
-          }
-        }
+    if (actorUser.role !== "BILLING" && actorUser.role !== "ADMIN" && actorUser.role !== "SUB_ADMIN") {
+      return res.status(403).json({
+        success: false,
+        error: `Access Denied: Role ${actorUser.role} cannot perform Stage 2 Billing Executive order verification.`,
+      });
+    }
+
+    const orderId = req.params.id;
+    const existing = findDbOrderById(orderId);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "Order not found." });
+    }
+    if (existing.tenant_id !== actorUser.tenant_id) {
+      return res.status(403).json({ success: false, error: "Permission denied: Order belongs to another tenant." });
+    }
+    if (actorUser.role === "BILLING") {
+      const db = getDatabase();
+      const tenantUsers = (db.users || []).filter((u) => u.tenant_id === actorUser.tenant_id);
+      const tenantDistributors = (db.distributors || []).filter((d) => d.tenant_id === actorUser.tenant_id);
+      if (!isOrderAssignedToBE(existing, actorUser.id, tenantUsers, tenantDistributors)) {
+        return res.status(403).json({ success: false, error: "Permission denied: Order is not assigned to your billing desk." });
       }
     }
+
+    const { order_invoicing_type, approvalReason, amendedLines } = req.body || {};
 
     // Business Requirement: BE must mark type of the order ("Unregistered Cash" or "Registered GST") before approving
     if (!order_invoicing_type || (order_invoicing_type !== "UNREGISTERED_CASH" && order_invoicing_type !== "REGISTERED_GST")) {
@@ -603,7 +771,7 @@ async function startServer() {
 
     const result = verifyAndApproveDbOrder(orderId, {
       order_invoicing_type,
-      approverUserId: resolvedApproverId,
+      approverUserId: actorUser.id,
       approvalReason,
       amendedLines
     });
@@ -612,7 +780,7 @@ async function startServer() {
       return res.status(result.statusCode || 400).json({ success: false, error: result.error || "Failed to verify order." });
     }
 
-    console.log(`[ORDER VERIFICATION AUDIT] Order #${result.order.order_number} verified by BE (${result.order.verified_by_user_id}) as ${result.order.order_invoicing_type}`);
+    console.log(`[ORDER VERIFICATION AUDIT] Order #${result.order.order_number} verified by ${actorUser.role} (${actorUser.id}) as ${result.order.order_invoicing_type}`);
 
     res.json({
       success: true,
@@ -621,43 +789,52 @@ async function startServer() {
     });
   });
 
-  // PATCH /api/orders/:id - General update for an order (with strict Stage 2/3 role locks)
+  // PATCH /api/orders/:id - General update for an order (mandatory Bearer auth, tenant scope & Stage 2/3 role locks)
   app.patch("/api/orders/:id", async (req, res) => {
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
+
     const orderId = req.params.id;
-    const updates = req.body || {};
     const existing = findDbOrderById(orderId);
     if (!existing) {
       return res.status(404).json({ success: false, error: "Order not found." });
     }
-
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      const token = authHeader.substring(7).trim();
-      const session = getSession(token);
-      if (session) {
-        const actor = await findDbUserByIdLive(session.userId);
-        const touchesLineStructure =
-          updates.lines !== undefined ||
-          updates.items !== undefined ||
-          updates.total_amount !== undefined ||
-          updates.unit_price !== undefined;
-
-        if (actor?.role === "BILLING" && touchesLineStructure && !resolveOrderPrePoEditable(existing.status)) {
-          return res.status(403).json({
-            success: false,
-            error: `Billing Executive cannot modify SKU lines, quantities, or totals on Order #${existing.order_number} once it is in ${existing.status}.`,
-          });
-        }
-        if (actor?.role === "ORDER_PUNCHER" && touchesLineStructure) {
-          return res.status(403).json({
-            success: false,
-            error: "Order Puncher is strictly PO-Only and cannot modify SKU line items, quantities, or rates.",
-          });
-        }
-      }
+    if (existing.tenant_id !== actorUser.tenant_id) {
+      return res.status(403).json({ success: false, error: "Permission denied: Order belongs to another tenant." });
     }
 
-    const transitionResult = await transitionDbOrderForward(orderId, updates);
+    const { tenant_id: _ignoredTenantId, ...updates } = req.body || {};
+    const touchesLineStructure =
+      updates.lines !== undefined ||
+      updates.items !== undefined ||
+      updates.total_amount !== undefined ||
+      updates.unit_price !== undefined;
+
+    if (actorUser.role === "BILLING") {
+      const db = getDatabase();
+      const tenantUsers = (db.users || []).filter((u) => u.tenant_id === actorUser.tenant_id);
+      const tenantDistributors = (db.distributors || []).filter((d) => d.tenant_id === actorUser.tenant_id);
+      if (!isOrderAssignedToBE(existing, actorUser.id, tenantUsers, tenantDistributors)) {
+        return res.status(403).json({ success: false, error: "Permission denied: Order is not assigned to your billing desk." });
+      }
+      if (touchesLineStructure && !resolveOrderPrePoEditable(existing.status)) {
+        return res.status(403).json({
+          success: false,
+          error: `Billing Executive cannot modify SKU lines, quantities, or totals on Order #${existing.order_number} once it is in ${existing.status}.`,
+        });
+      }
+    }
+    if (actorUser.role === "ORDER_PUNCHER" && touchesLineStructure) {
+      return res.status(403).json({
+        success: false,
+        error: "Order Puncher is strictly PO-Only and cannot modify SKU line items, quantities, or rates.",
+      });
+    }
+
+    const transitionResult = await transitionDbOrderForward(orderId, {
+      ...updates,
+      tenant_id: existing.tenant_id,
+    });
     if (transitionResult.conflict) {
       return res.status(409).json({
         success: false,
@@ -723,15 +900,16 @@ async function startServer() {
       });
     }
 
-    // Check password strictly against hashed password stored in DB record (with trim fallback for pasted whitespace)
+    // Check password strictly against isolated server-only credentials store (auto-migrates legacy users docs)
+    const userCreds = await getDbUserCredentialsLive(user);
     let passwordMatches = false;
-    if (user.password_hash && user.salt) {
+    if (userCreds?.password_hash && userCreds?.salt) {
       const trimmedPassword = typeof password === "string" ? password.trim() : "";
       passwordMatches =
-        verifyPassword(password, user.password_hash, user.salt) ||
+        verifyPassword(password, userCreds.password_hash, userCreds.salt) ||
         (Boolean(trimmedPassword) &&
           trimmedPassword !== password &&
-          verifyPassword(trimmedPassword, user.password_hash, user.salt));
+          verifyPassword(trimmedPassword, userCreds.password_hash, userCreds.salt));
     }
 
     if (!passwordMatches) {
@@ -862,13 +1040,14 @@ async function startServer() {
       });
     }
 
+    const callerCreds = await getDbUserCredentialsLive(callerUser);
     const trimmedCurrent = currentPassword.trim();
     const currentMatches =
-      Boolean(callerUser.password_hash && callerUser.salt) &&
-      (verifyPassword(currentPassword, callerUser.password_hash!, callerUser.salt!) ||
+      Boolean(callerCreds?.password_hash && callerCreds?.salt) &&
+      (verifyPassword(currentPassword, callerCreds!.password_hash, callerCreds!.salt) ||
         (Boolean(trimmedCurrent) &&
           trimmedCurrent !== currentPassword &&
-          verifyPassword(trimmedCurrent, callerUser.password_hash!, callerUser.salt!)));
+          verifyPassword(trimmedCurrent, callerCreds!.password_hash, callerCreds!.salt)));
 
     if (!currentMatches) {
       return res.status(401).json({
@@ -1433,6 +1612,102 @@ async function startServer() {
       return res.status(result.statusCode || 400).json({ success: false, error: result.error });
     }
     return res.json(result);
+  });
+
+  // POST /api/invoices - Atomic invoice creation (invoice + order INVOICED + optional inline payment + CFS margin + CN request)
+  // POST /api/counters/next - Allocate sequential per-tenant, per-FY document number
+  app.post("/api/counters/next", async (req, res) => {
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
+
+    const rawDocType = String(req.body?.docType || "").trim().toUpperCase();
+    if (rawDocType !== "INV" && rawDocType !== "CN" && rawDocType !== "ORD" && rawDocType !== "PAY") {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid docType. Must be one of: INV, CN, ORD, PAY.",
+      });
+    }
+
+    try {
+      const number = await nextSequentialDocNumber({
+        tenantId: actorUser.tenant_id,
+        docType: rawDocType,
+      });
+      return res.json({ success: true, docType: rawDocType, number });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: err instanceof Error ? err.message : "Failed to allocate sequential document number.",
+      });
+    }
+  });
+
+  app.post("/api/invoices", async (req, res) => {
+    const actorUser = await requireAuthenticatedActor(req, res);
+    if (!actorUser) return;
+
+    if (actorUser.role !== "ADMIN" && actorUser.role !== "SUB_ADMIN" && actorUser.role !== "BILLING") {
+      return res.status(403).json({
+        success: false,
+        error: `Access Denied: Role ${actorUser.role} is not authorized to generate invoices.`,
+      });
+    }
+
+    const invoicePayload = req.body?.invoice || req.body;
+    const inlinePaymentPayload = req.body?.inlinePayment || null;
+    if (!invoicePayload || typeof invoicePayload !== "object" || !invoicePayload.id || !invoicePayload.order_id) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid invoice payload with id and order_id is required.",
+      });
+    }
+
+    const existingOrder = findDbOrderById(invoicePayload.order_id);
+    if (!existingOrder) {
+      return res.status(404).json({ success: false, error: "Order not found." });
+    }
+    if (existingOrder.tenant_id !== actorUser.tenant_id) {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Order belongs to another tenant.",
+      });
+    }
+    if (actorUser.role === "BILLING") {
+      const db = getDatabase();
+      const tenantUsers = (db.users || []).filter((u) => u.tenant_id === actorUser.tenant_id);
+      const tenantDistributors = (db.distributors || []).filter((d) => d.tenant_id === actorUser.tenant_id);
+      if (!isOrderAssignedToBE(existingOrder, actorUser.id, tenantUsers, tenantDistributors)) {
+        return res.status(403).json({
+          success: false,
+          error: "Permission denied: Order is not assigned to your billing desk (or an actively delegated absent BE desk).",
+        });
+      }
+    }
+
+    const result = await createAtomicInvoiceInDb({
+      invoice: invoicePayload,
+      inlinePayment: inlinePaymentPayload,
+      actorUser,
+    });
+
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({
+        success: false,
+        error: result.error,
+        liveOrder: result.liveOrder,
+      });
+    }
+
+    return res.status(201).json({
+      success: true,
+      invoice: result.invoice,
+      order: result.order,
+      payment: result.payment ?? null,
+      marginEntry: result.marginEntry ?? null,
+      creditNoteRequest: result.creditNoteRequest ?? null,
+      pendingApproval: result.pendingApproval ?? false,
+      requestId: result.requestId,
+    });
   });
 
   // POST /api/payments - Persist newly created B2B payment & canonical party_ledger entry (if VERIFIED)

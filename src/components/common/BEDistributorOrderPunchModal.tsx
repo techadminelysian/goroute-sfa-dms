@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useAppStore } from '../../data/store';
-import { SKU, Order, OrderLine, User } from '../../types';
+import { DistributorInstitution, SKU, Order, OrderLine, User } from '../../types';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import {
   calculateInclusiveLineTaxBreakdown,
@@ -8,6 +8,7 @@ import {
   getAllowedSkusForUser,
   isFieldScopedRole,
   isFieldUserAccessLocked,
+  resolveEffectiveBEId,
   resolveLineTaxRate,
 } from '../../utils/caRoutingLogic';
 import {
@@ -16,6 +17,7 @@ import {
   SplitDispatchBreakdown,
 } from '../../utils/dispatchRouting';
 import { isCreditTrackedUserRole, resolveOrderCreditExposure, sanitizeCreditPhone } from '../../utils/creditLedger';
+import { fetchNextSequentialDocNumber } from '../../utils/authClient';
 import { resolveDisplayUserCode } from '../../utils/userCode';
 import {
   X,
@@ -47,16 +49,33 @@ interface DraftLine {
   unit_price: number | string;
 }
 
-const ORDER_ELIGIBLE_USER_ROLES = new Set<User['role']>([
+interface EligiblePartyOption {
+  id: string;
+  firestoreDocId?: string | null;
+  kind: 'USER' | 'DISTRIBUTOR_ENTITY';
+  name: string;
+  role: string;
+  mobileNumber?: string | null;
+  code: string;
+  beatName?: string | null;
+  billingExecutiveId?: string | null;
+  creditGateEnabled: boolean;
+  user?: User;
+  distributor?: DistributorInstitution;
+}
+
+const ORDER_ELIGIBLE_USER_ROLES = new Set<string>([
   'SALES_EXECUTIVE',
   'COMMISSION_AGENT',
   'DISTRIBUTOR',
+  'RETAILER',
 ]);
 
-const getRoleDisplayLabel = (role: User['role']): string => {
+const getRoleDisplayLabel = (role: string): string => {
   if (role === 'SALES_EXECUTIVE') return 'Sales Rep';
   if (role === 'COMMISSION_AGENT') return 'CFS';
   if (role === 'DISTRIBUTOR') return 'Distributor';
+  if (role === 'RETAILER') return 'Retailer';
   return role;
 };
 
@@ -75,6 +94,7 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
   const {
     activeTenant,
     activeTenantSettings,
+    activeRole,
     companies,
     skus,
     retailers,
@@ -89,28 +109,9 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
   } = useAppStore();
 
   const tenantId = activeTenant?.id || 'tenant_ms_enterprises';
-
-  // Strictly populate Party Selector from active registered field/buyer users in Firestore (`users`)
-  const eligibleUsers = useMemo(() => {
-    const rolePriority: Record<string, number> = {
-      DISTRIBUTOR: 1,
-      COMMISSION_AGENT: 2,
-      SALES_EXECUTIVE: 3,
-    };
-
-    return (users || [])
-      .filter((u) => {
-        if (u.is_active === false) return false;
-        if (u.tenant_id && u.tenant_id !== tenantId) return false;
-        return ORDER_ELIGIBLE_USER_ROLES.has(u.role);
-      })
-      .sort((a, b) => {
-        const ra = rolePriority[a.role] ?? 9;
-        const rb = rolePriority[b.role] ?? 9;
-        if (ra !== rb) return ra - rb;
-        return (a.name || '').localeCompare(b.name || '');
-      });
-  }, [users, tenantId]);
+  const effectiveRole = activeRole || currentUser?.role;
+  const isBillingScoped = effectiveRole === 'BILLING';
+  const currentBeId = currentUser?.id || '';
 
   const getLinkedDistributorForUser = (user: User | undefined) => {
     if (!user || user.role !== 'DISTRIBUTOR') return undefined;
@@ -123,32 +124,123 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
     );
   };
 
-  const getUserDisplayCode = (user: User): string => {
-    const linkedDist = getLinkedDistributorForUser(user);
-    return resolveDisplayUserCode(user, linkedDist?.code || '—');
-  };
+  // Populate Party Selector from eligible Users + standalone DistributorInstitution records.
+  // When activeRole === 'BILLING', strictly restrict to parties whose BE resolves to currentUser.id.
+  const eligibleParties = useMemo<EligiblePartyOption[]>(() => {
+    const rolePriority: Record<string, number> = {
+      DISTRIBUTOR: 1,
+      COMMISSION_AGENT: 2,
+      SALES_EXECUTIVE: 3,
+      RETAILER: 4,
+    };
+
+    const options: EligiblePartyOption[] = [];
+    const representedDistributorIds = new Set<string>();
+    const representedPhones = new Set<string>();
+    const representedNames = new Set<string>();
+
+    (users || []).forEach((u) => {
+      if (u.is_active === false) return;
+      if (u.tenant_id && u.tenant_id !== tenantId) return;
+      const normalizedRole = String(u.role || '').toUpperCase();
+      if (!ORDER_ELIGIBLE_USER_ROLES.has(normalizedRole)) return;
+
+      const linkedDist = normalizedRole === 'DISTRIBUTOR' ? getLinkedDistributorForUser(u) : undefined;
+      const rawBeId = u.billing_executive_id || linkedDist?.billing_executive_id || null;
+      const resolvedBeId = resolveEffectiveBEId(rawBeId, users);
+
+      if (isBillingScoped && (!currentBeId || resolvedBeId !== currentBeId)) {
+        return;
+      }
+
+      if (u.distributor_id) representedDistributorIds.add(u.distributor_id);
+      if (linkedDist?.id) representedDistributorIds.add(linkedDist.id);
+      const cleanUserPhone = sanitizeCreditPhone(u.mobile_number);
+      if (cleanUserPhone) representedPhones.add(cleanUserPhone);
+      const normUserName = (u.name || '').trim().toLowerCase();
+      if (normUserName) representedNames.add(normUserName);
+
+      options.push({
+        id: u.id,
+        firestoreDocId: u.firestore_doc_id || null,
+        kind: 'USER',
+        name: u.name,
+        role: normalizedRole,
+        mobileNumber: u.mobile_number || linkedDist?.phone || null,
+        code: resolveDisplayUserCode(u, linkedDist?.code || '—'),
+        beatName: u.beat_name || linkedDist?.beat_name || null,
+        billingExecutiveId: rawBeId,
+        creditGateEnabled: u.credit_gate_enabled !== false,
+        user: u,
+        distributor: linkedDist,
+      });
+    });
+
+    (distributors || []).forEach((d) => {
+      if (d.phase_status === 'BLOCKED') return;
+      if (d.tenant_id && d.tenant_id !== tenantId) return;
+      const cleanDistPhone = sanitizeCreditPhone(d.phone);
+      const normDistName = (d.name || '').trim().toLowerCase();
+      if (
+        representedDistributorIds.has(d.id) ||
+        (cleanDistPhone && representedPhones.has(cleanDistPhone)) ||
+        (normDistName && representedNames.has(normDistName))
+      ) {
+        return;
+      }
+
+      const resolvedBeId = resolveEffectiveBEId(d.billing_executive_id, users);
+      if (isBillingScoped && (!currentBeId || resolvedBeId !== currentBeId)) {
+        return;
+      }
+
+      options.push({
+        id: d.id,
+        kind: 'DISTRIBUTOR_ENTITY',
+        name: d.name,
+        role: 'DISTRIBUTOR',
+        mobileNumber: d.phone || null,
+        code: d.code || '—',
+        beatName: d.beat_name || 'Direct / Institutional (No Beat)',
+        billingExecutiveId: d.billing_executive_id || null,
+        creditGateEnabled: true,
+        distributor: d,
+      });
+    });
+
+    return options.sort((a, b) => {
+      const ra = rolePriority[a.role] ?? 9;
+      const rb = rolePriority[b.role] ?? 9;
+      if (ra !== rb) return ra - rb;
+      return (a.name || '').localeCompare(b.name || '');
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [users, distributors, tenantId, isBillingScoped, currentBeId]);
 
   const resolveInitialUserId = (targetId?: string): string => {
     if (targetId) {
-      const directMatch = eligibleUsers.find((u) => u.id === targetId || u.firestore_doc_id === targetId);
+      const directMatch = eligibleParties.find(
+        (p) =>
+          p.id === targetId ||
+          p.firestoreDocId === targetId ||
+          p.user?.distributor_id === targetId ||
+          p.distributor?.id === targetId
+      );
       if (directMatch) return directMatch.id;
-
-      const byDistId = eligibleUsers.find((u) => u.distributor_id === targetId);
-      if (byDistId) return byDistId.id;
 
       const distRec = distributors.find((d) => d.id === targetId);
       if (distRec) {
         const distPhone = sanitizeCreditPhone(distRec.phone);
         const distName = distRec.name.trim().toLowerCase();
-        const linked = eligibleUsers.find(
-          (u) =>
-            (distPhone && sanitizeCreditPhone(u.mobile_number) === distPhone) ||
-            (distName && u.name.trim().toLowerCase() === distName)
+        const linked = eligibleParties.find(
+          (p) =>
+            (distPhone && sanitizeCreditPhone(p.mobileNumber) === distPhone) ||
+            (distName && p.name.trim().toLowerCase() === distName)
         );
         if (linked) return linked.id;
       }
     }
-    return eligibleUsers[0]?.id || '';
+    return eligibleParties[0]?.id || '';
   };
 
   const [selectedUserId, setSelectedUserId] = useState<string>(() => resolveInitialUserId(initialClientId));
@@ -222,43 +314,34 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
   };
 
   const selectedUser = useMemo(() => {
-    return eligibleUsers.find((u) => u.id === selectedUserId) || eligibleUsers[0];
-  }, [eligibleUsers, selectedUserId]);
+    return eligibleParties.find((p) => p.id === selectedUserId) || eligibleParties[0];
+  }, [eligibleParties, selectedUserId]);
 
   const filteredEligibleUsers = useMemo(() => {
     const q = partySearchQuery.trim().toLowerCase();
-    if (!q) return eligibleUsers;
-    return eligibleUsers.filter((u) => {
-      const roleLabel = getRoleDisplayLabel(u.role).toLowerCase();
-      const userCode = getUserDisplayCode(u).toLowerCase();
+    if (!q) return eligibleParties;
+    return eligibleParties.filter((p) => {
+      const roleLabel = getRoleDisplayLabel(p.role).toLowerCase();
       return (
-        (u.name || '').toLowerCase().includes(q) ||
+        (p.name || '').toLowerCase().includes(q) ||
         roleLabel.includes(q) ||
-        (u.role || '').toLowerCase().includes(q) ||
-        (u.mobile_number || '').toLowerCase().includes(q) ||
-        userCode.includes(q)
+        (p.role || '').toLowerCase().includes(q) ||
+        (p.mobileNumber || '').toLowerCase().includes(q) ||
+        (p.code || '').toLowerCase().includes(q)
       );
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eligibleUsers, partySearchQuery, distributors]);
+  }, [eligibleParties, partySearchQuery]);
 
-  const linkedDistributor = useMemo(() => {
-    return getLinkedDistributorForUser(selectedUser);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedUser, distributors]);
-
-  // Auto-resolve mapped Billing Executive (`billing_executive_id`) from selected user
+  // Auto-resolve mapped Billing Executive (`billing_executive_id`) strictly from selected party/raiser (no fallback to unrelated or hardcoded BE)
   const resolvedBillingExecutiveId = useMemo(() => {
-    if (!selectedUser) return currentUser?.id || 'usr_billing_1';
-    return (
-      selectedUser.billing_executive_id ||
-      linkedDistributor?.billing_executive_id ||
-      (currentUser?.role === 'BILLING' ? currentUser.id : undefined) ||
-      users.find((u) => u.role === 'BILLING')?.id ||
-      currentUser?.id ||
-      'usr_billing_1'
-    );
-  }, [selectedUser, linkedDistributor, currentUser, users]);
+    if (!selectedUser) return null;
+    const rawBeId =
+      selectedUser.billingExecutiveId ||
+      selectedUser.user?.billing_executive_id ||
+      selectedUser.distributor?.billing_executive_id ||
+      null;
+    return resolveEffectiveBEId(rawBeId, users);
+  }, [selectedUser, users]);
 
   const resolvedBillingExecutive = useMemo(() => {
     return users.find(
@@ -268,7 +351,11 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
 
   const isCreditTrackedParty = useMemo(() => {
     if (!selectedUser) return false;
-    return isCreditTrackedUserRole(selectedUser.role) && selectedUser.credit_gate_enabled !== false;
+    if (!selectedUser.creditGateEnabled) return false;
+    if (selectedUser.kind === 'DISTRIBUTOR_ENTITY') return true;
+    return selectedUser.user
+      ? isCreditTrackedUserRole(selectedUser.user.role)
+      : selectedUser.role === 'COMMISSION_AGENT' || selectedUser.role === 'DISTRIBUTOR';
   }, [selectedUser]);
 
   const involvedCompanies = useMemo(() => {
@@ -418,9 +505,9 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
         id: '__draft_be_order__',
         retailer_id: selectedUser.id,
         retailer_name_raw: selectedUser.name,
-        created_by_user_id: selectedUser.id,
+        created_by_user_id: selectedUser.user?.id || currentUser?.id || selectedUser.id,
         channel: effectiveChannel,
-        order_source_role: selectedUser.role,
+        order_source_role: selectedUser.role as Order['order_source_role'],
         total_amount: finalGrandTotal,
         status: 'PENDING_VERIFICATION',
       },
@@ -447,7 +534,7 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
 
   if (!isOpen) return null;
 
-  const handleGenerateOrder = () => {
+  const handleGenerateOrder = async () => {
     if (isAccessLocked || allowedCompanies.length === 0) {
       setUiError('Zero-Trust Security: No Principal Companies are assigned to your profile.');
       return;
@@ -474,7 +561,7 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
     }
     setUiError(null);
 
-    const orderNumber = `ORD-DIR-${Math.floor(10000 + Math.random() * 90000)}`;
+    const orderNumber = await fetchNextSequentialDocNumber('ORD');
     const primaryCompanyId = involvedCompanies[0]?.id || companies[0]?.id || '';
     const allCompanyIds = Array.from(new Set(involvedCompanies.map((c) => c.id)));
 
@@ -524,13 +611,17 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
       id: `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       tenant_id: tenantId,
       order_number: orderNumber,
-      channel: isDist ? 'DISTRIBUTOR' : 'GT',
+      channel: isDist
+        ? selectedUser.distributor?.channel === 'INSTITUTIONAL'
+          ? 'INSTITUTIONAL'
+          : 'DISTRIBUTOR'
+        : 'GT',
       company_id: allCompanyIds.length === 1 ? allCompanyIds[0] : 'MULTI',
       company_ids: allCompanyIds,
       retailer_id: selectedUser.id,
       retailer_name_raw: selectedUser.name,
       beat_name:
-        selectedUser.beat_name ||
+        selectedUser.beatName ||
         (isSalesRep
           ? 'Field Sales Beat'
           : isCFS
@@ -540,7 +631,7 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
       billing_executive_id: resolvedBillingExecutiveId,
       order_source_role: selectedUser.role as Order['order_source_role'],
       order_raiser_name: selectedUser.name,
-      created_by_user_id: selectedUser.id,
+      created_by_user_id: selectedUser.user?.id || currentUser?.id || selectedUser.id,
       commission_agent_id: isCFS ? selectedUser.id : null,
       commission_agent_name: isCFS ? selectedUser.name : undefined,
       order_date: orderDate || getTodayLocalDate(),
@@ -714,20 +805,28 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
                   </span>
                 </div>
                 <span className="text-[11px] text-fg-muted">
-                  {eligibleUsers.length} active registered buyer{eligibleUsers.length === 1 ? '' : 's'}
+                  {eligibleParties.length} {isBillingScoped ? 'mapped buyer' : 'active registered buyer'}{eligibleParties.length === 1 ? '' : 's'}
                 </span>
               </div>
+
+              {isBillingScoped && eligibleParties.length === 0 ? (
+                <div className="p-3 bg-warning-subtle border border-warning-border rounded-lg text-xs text-warning-fg flex items-center gap-2">
+                  <AlertTriangle size={15} className="shrink-0" />
+                  <span>No parties or field users mapped to your BE desk yet. Contact Admin.</span>
+                </div>
+              ) : null}
 
               <div ref={partyPickerRef} className="relative">
                 <div className="relative">
                   <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-fg-subtle pointer-events-none" />
                   <input
                     type="text"
+                    disabled={isBillingScoped && eligibleParties.length === 0}
                     value={
                       isPartyDropdownOpen
                         ? partySearchQuery
                         : selectedUser
-                          ? `${selectedUser.name} • ${getRoleDisplayLabel(selectedUser.role)} • ${getUserDisplayCode(selectedUser)}`
+                          ? `${selectedUser.name} • ${getRoleDisplayLabel(selectedUser.role)} • ${selectedUser.code}`
                           : ''
                     }
                     onFocus={() => {
@@ -738,16 +837,21 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
                       setPartySearchQuery(e.target.value);
                       setIsPartyDropdownOpen(true);
                     }}
-                    placeholder="Search registered Sales Rep, CFS, or Distributor by name, role, mobile, or code..."
-                    className={`${THEME_CLASSES.input} w-full pl-9 pr-9 py-2 text-xs font-medium`}
+                    placeholder={
+                      isBillingScoped && eligibleParties.length === 0
+                        ? 'No parties or field users mapped to your BE desk yet. Contact Admin.'
+                        : 'Search mapped Sales Rep, CFS, Retailer, or Distributor...'
+                    }
+                    className={`${THEME_CLASSES.input} w-full pl-9 pr-9 py-2 text-xs font-medium disabled:opacity-60`}
                   />
                   <button
                     type="button"
+                    disabled={isBillingScoped && eligibleParties.length === 0}
                     onClick={() => {
                       if (!isPartyDropdownOpen) setPartySearchQuery('');
                       setIsPartyDropdownOpen((prev) => !prev);
                     }}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-fg-muted hover:text-fg p-0.5 cursor-pointer"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-fg-muted hover:text-fg p-0.5 cursor-pointer disabled:opacity-40"
                     aria-label="Toggle party dropdown"
                   >
                     <ChevronDown size={15} />
@@ -758,20 +862,21 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
                   <div className="absolute left-0 right-0 top-full mt-1 modal-panel rounded-xl p-1.5 z-40 max-h-64 overflow-y-auto space-y-1 shadow-lg">
                     {filteredEligibleUsers.length === 0 ? (
                       <div className="p-3 text-center text-xs text-fg-muted">
-                        No matching active users found in Sales Reps, CFS, or Distributors.
+                        {isBillingScoped && eligibleParties.length === 0
+                          ? 'No parties or field users mapped to your BE desk yet. Contact Admin.'
+                          : 'No matching mapped parties or field users found.'}
                       </div>
                     ) : (
-                      filteredEligibleUsers.map((u) => {
-                        const isSelected = u.id === selectedUser?.id;
-                        const roleLabel = getRoleDisplayLabel(u.role);
-                        const userCode = getUserDisplayCode(u);
-                        const cleanMobile = u.mobile_number ? `+91 ${sanitizeCreditPhone(u.mobile_number) || u.mobile_number}` : '';
+                      filteredEligibleUsers.map((p) => {
+                        const isSelected = p.id === selectedUser?.id;
+                        const roleLabel = getRoleDisplayLabel(p.role);
+                        const cleanMobile = p.mobileNumber ? `+91 ${sanitizeCreditPhone(p.mobileNumber) || p.mobileNumber}` : '';
                         return (
                           <button
-                            key={u.id}
+                            key={`${p.kind}_${p.id}`}
                             type="button"
                             onClick={() => {
-                              setSelectedUserId(u.id);
+                              setSelectedUserId(p.id);
                               setPartySearchQuery('');
                               setIsPartyDropdownOpen(false);
                               if (uiError) setUiError(null);
@@ -784,7 +889,7 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
                           >
                             <div className="min-w-0">
                               <div className="font-semibold text-fg-emphasized truncate">
-                                {u.name} <span className="text-fg-muted font-normal">• {roleLabel} • <span className="font-mono font-bold text-brand-fg">{userCode}</span></span>
+                                {p.name} <span className="text-fg-muted font-normal">• {roleLabel} • <span className="font-mono font-bold text-brand-fg">{p.code}</span></span>
                               </div>
                               {cleanMobile && (
                                 <div className="text-[10px] font-mono text-fg-subtle mt-0.5 tabular-nums">
@@ -794,9 +899,9 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
                             </div>
                             <span
                               className={
-                                u.role === 'SALES_EXECUTIVE'
+                                p.role === 'SALES_EXECUTIVE'
                                   ? THEME_CLASSES.badgeInfo
-                                  : u.role === 'COMMISSION_AGENT'
+                                  : p.role === 'COMMISSION_AGENT'
                                     ? THEME_CLASSES.badgeBrand
                                     : THEME_CLASSES.badgeSuccess
                               }
@@ -826,19 +931,19 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
                   <div>
                     <span className="text-fg-subtle block text-[10px]">User Code &amp; Contact</span>
                     <span className="font-mono font-bold text-brand-fg text-[11px] block">
-                      {getUserDisplayCode(selectedUser)}
+                      {selectedUser.code}
                     </span>
                     <span className="font-mono text-fg-muted text-[10px] tabular-nums">
-                      {selectedUser.mobile_number ? `+91 ${sanitizeCreditPhone(selectedUser.mobile_number) || selectedUser.mobile_number}` : 'No mobile'}
+                      {selectedUser.mobileNumber ? `+91 ${sanitizeCreditPhone(selectedUser.mobileNumber) || selectedUser.mobileNumber}` : 'No mobile'}
                     </span>
                   </div>
                   <div>
                     <span className="text-fg-subtle block text-[10px]">Mapped Billing Executive</span>
                     <span className="font-semibold text-fg-emphasized block">
-                      {resolvedBillingExecutive?.name || 'Assigned Billing Executive'}
+                      {resolvedBillingExecutive?.name || 'Unassigned'}
                     </span>
                     <span className="font-mono font-bold text-[10px] text-brand-fg">
-                      {resolveDisplayUserCode(resolvedBillingExecutive, 'BE')}
+                      {resolvedBillingExecutive ? resolveDisplayUserCode(resolvedBillingExecutive, 'BE') : 'No BE mapped'}
                     </span>
                   </div>
                   <div>

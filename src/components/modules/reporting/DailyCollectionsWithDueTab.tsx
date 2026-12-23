@@ -225,9 +225,6 @@ export const DailyCollectionsWithDueTab: React.FC<DailyCollectionsWithDueTabProp
               <IndianRupee size={16} className="text-emerald-700 dark:text-emerald-300" />
               Daily &amp; Date-Range Collections With Current Ledger Due
             </h2>
-            <p className="text-xs text-fg-muted mt-0.5">
-              Verified and pending receipts in IST alongside each party&apos;s live ledger due balance.
-            </p>
           </div>
           <button
             type="button"

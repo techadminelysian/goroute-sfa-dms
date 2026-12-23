@@ -47,6 +47,14 @@ export const CAMappingMatrix: React.FC = () => {
     [users]
   );
 
+  const activeAvailableBEs = useMemo(
+    () =>
+      billingExecutives.filter(
+        (u) => u.is_active !== false && u.leave_status !== 'ON_LEAVE'
+      ),
+    [billingExecutives]
+  );
+
   const allRaisers = useMemo<UnifiedRaiserItem[]>(() => {
     const list: UnifiedRaiserItem[] = [];
 
@@ -321,7 +329,7 @@ export const CAMappingMatrix: React.FC = () => {
                 className={`${THEME_CLASSES.select} w-full py-1.5`}
               >
                 <option value="">-- Select Billing Executive --</option>
-                {billingExecutives.map((be) => (
+                {activeAvailableBEs.map((be) => (
                   <option key={be.id} value={be.id}>
                     {be.name} ({resolveDisplayUserCode(be)})
                   </option>
@@ -518,7 +526,18 @@ export const CAMappingMatrix: React.FC = () => {
                           }`}
                         >
                           <option value="">-- Unassigned (Select BE) --</option>
-                          {billingExecutives.map((be) => (
+                          {raiser.billing_executive_id &&
+                            !activeAvailableBEs.some((b) => b.id === raiser.billing_executive_id) && (() => {
+                              const currentBe = billingExecutives.find((b) => b.id === raiser.billing_executive_id);
+                              if (!currentBe) return null;
+                              const tag = currentBe.is_active === false ? 'Inactive' : 'On Leave';
+                              return (
+                                <option value={currentBe.id}>
+                                  {currentBe.name} ({resolveDisplayUserCode(currentBe)} • {tag})
+                                </option>
+                              );
+                            })()}
+                          {activeAvailableBEs.map((be) => (
                             <option key={be.id} value={be.id}>
                               {be.name} ({resolveDisplayUserCode(be)})
                             </option>

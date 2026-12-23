@@ -41,7 +41,7 @@ import {
   AccountSummary,
   User
 } from '../types';
-import { getPlatformForRole, sanitizeUserForClient } from '../utils/authClient';
+import { getPlatformForRole, getSavedSession, sanitizeUserForClient } from '../utils/authClient';
 import {
   computeUserAccountSummary,
   computeUserLiveCreditProfile,
@@ -71,7 +71,9 @@ import {
 import { deduplicateSalesRepRemittanceLedger } from '../utils/salesRepMetrics';
 import {
   formatAlreadyDeliveredConflictMessage,
+  getISTDateString,
   getOrderForwardStatusRank,
+  normalizeTimestampToISO,
 } from '../utils/dispatchBatching';
 import { backfillMissingUserCodes, normalizeUserCode } from '../utils/userCode';
 import { normalizeDispatchPoint } from '../utils/dispatchRouting';
@@ -465,7 +467,10 @@ export const seedInitialFirestoreData = async (
     let totalRecords = 0;
     let seedSource: any = {};
     try {
-      const res = await fetch('/api/bootstrap');
+      const sessionToken = getSavedSession()?.token;
+      const res = await fetch('/api/bootstrap', {
+        headers: sessionToken ? { Authorization: `Bearer ${sessionToken}` } : undefined,
+      });
       if (res.ok) {
         const json = await res.json();
         if (json.success && json.database) {
@@ -596,6 +601,29 @@ export function stripUndefined<T>(value: T): T {
   }
   return value;
 }
+
+export const normalizeFirestoreStockLedgerEntry = (
+  docId: string,
+  raw: any
+): StockLedgerEntry => {
+  const data = (raw || {}) as Record<string, any>;
+  return stripUndefined({
+    ...(data as StockLedgerEntry),
+    id: data.id || docId,
+    timestamp:
+      normalizeTimestampToISO(data.timestamp) ||
+      normalizeTimestampToISO(data.created_at) ||
+      '',
+    ack_timestamp: normalizeTimestampToISO(data.ack_timestamp) || undefined,
+    variance_reviewed_at: normalizeTimestampToISO(data.variance_reviewed_at) ?? null,
+    ...(data.created_at !== undefined
+      ? { created_at: normalizeTimestampToISO(data.created_at) || undefined }
+      : {}),
+    ...(data.updated_at !== undefined
+      ? { updated_at: normalizeTimestampToISO(data.updated_at) || undefined }
+      : {}),
+  }) as StockLedgerEntry;
+};
 
 /**
  * Normalizes an order document from Firestore on ingestion.
@@ -756,6 +784,25 @@ export const normalizeFirestoreOrder = (
         : resolvedTotal - resolvedTaxAmount;
   const resolvedTaxableSubtotal = Math.round(Math.max(0, rawTaxableVal) * 100) / 100;
 
+  const normCreatedAt = normalizeTimestampToISO(raw.created_at);
+  const normUpdatedAt = normalizeTimestampToISO(raw.updated_at);
+  const normOrderDate =
+    normalizeTimestampToISO(raw.order_date) ||
+    normCreatedAt ||
+    new Date().toISOString();
+  const normDeliveryDate = normalizeTimestampToISO(raw.delivery_date) || '';
+  const normVerifiedAt = normalizeTimestampToISO(raw.verified_at);
+  const normDispatchedAt = normalizeTimestampToISO(raw.dispatched_at);
+  const normPickedUpAt = normalizeTimestampToISO(raw.picked_up_at);
+  const normDeliveredAt = normalizeTimestampToISO(raw.delivered_at);
+  const normInvoicedAt = normalizeTimestampToISO(raw.invoiced_at);
+  const normConfirmedAt = normalizeTimestampToISO(raw.confirmed_at);
+  const normDispatchDate = raw.dispatch_date
+    ? getISTDateString(raw.dispatch_date) || normalizeTimestampToISO(raw.dispatch_date)
+    : null;
+  const normDeliveryModifiedAt = normalizeTimestampToISO(raw.delivery_modified_at);
+  const normVarianceReviewedAt = normalizeTimestampToISO(raw.variance_reviewed_at);
+
   const baseOrder = stripUndefined({
     ...raw,
     id: orderId,
@@ -774,8 +821,10 @@ export const normalizeFirestoreOrder = (
     created_by_user_id: raw.created_by_user_id || raw.user_id || '',
     commission_agent_id: raw.commission_agent_id || null,
     commission_agent_name: raw.commission_agent_name || undefined,
-    order_date: raw.order_date || new Date().toISOString(),
-    delivery_date: raw.delivery_date || '',
+    order_date: normOrderDate,
+    delivery_date: normDeliveryDate,
+    created_at: normCreatedAt || undefined,
+    updated_at: normUpdatedAt || undefined,
     status: resolvedStatus,
     total_amount: resolvedTotal,
     total_payable:
@@ -809,7 +858,7 @@ export const normalizeFirestoreOrder = (
     retailer_outstanding_snapshot: Number(raw.retailer_outstanding_snapshot) || 0,
     be_approval_reason: raw.be_approval_reason || null,
     verified_by_user_id: raw.verified_by_user_id || null,
-    verified_at: raw.verified_at || null,
+    verified_at: normVerifiedAt,
     is_locked: Boolean(raw.is_locked),
     order_invoicing_type: raw.order_invoicing_type || null,
     crates_issued: Number(raw.crates_issued) || 0,
@@ -817,16 +866,18 @@ export const normalizeFirestoreOrder = (
     fulfillment_source: raw.fulfillment_source || null,
     parent_order_id: raw.parent_order_id || null,
     split_sequence: raw.split_sequence != null ? Number(raw.split_sequence) : undefined,
-    dispatched_at: raw.dispatched_at || null,
-    picked_up_at: raw.picked_up_at || null,
+    dispatched_at: normDispatchedAt,
+    picked_up_at: normPickedUpAt,
     picked_up_by_user_id: raw.picked_up_by_user_id || null,
-    delivered_at: raw.delivered_at || null,
+    delivered_at: normDeliveredAt,
     delivered_by: raw.delivered_by || null,
     delivery_proof_ref: raw.delivery_proof_ref || null,
     delivery_notes: raw.delivery_notes || null,
-    invoiced_at: raw.invoiced_at || null,
-    confirmed_at: raw.confirmed_at || null,
-    dispatch_date: raw.dispatch_date || null,
+    delivery_modified_at: normDeliveryModifiedAt,
+    variance_reviewed_at: normVarianceReviewedAt,
+    invoiced_at: normInvoicedAt,
+    confirmed_at: normConfirmedAt,
+    dispatch_date: normDispatchDate,
     dispatch_batch_id: raw.dispatch_batch_id || null,
     firestore_doc_id: docId,
   });
@@ -1019,10 +1070,7 @@ export const fetchAllFromFirestore = async (): Promise<FetchFirestoreResult> => 
       inwardReceipts: inwardReceiptsSnap.docs.map((d) => normalizeInwardReceipt(d.id, d.data())),
       dispatchAllocations: dispatchAllocationsSnap.docs.map((d) => normalizeDispatchAllocation(d.id, d.data())),
       stockTransfers: stockTransfersSnap.docs.map((d) => normalizeStockTransfer(d.id, d.data())),
-      stockLedger: stockLedgerSnap.docs.map((d) => ({
-        ...(d.data() as StockLedgerEntry),
-        id: (d.data() as any).id || d.id,
-      })),
+      stockLedger: stockLedgerSnap.docs.map((d) => normalizeFirestoreStockLedgerEntry(d.id, d.data())),
       returnableAssetLedger: returnableAssetLedgerSnap.docs.map((d) => ({
         ...(d.data() as ReturnableAssetLedgerEntry),
         id: (d.data() as any).id || d.id,
@@ -1468,10 +1516,7 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
         collection(db, COLLECTIONS.STOCK_LEDGER),
         (snapshot) => {
           onDataUpdate({
-            stockLedger: snapshot.docs.map((d) => ({
-              ...(d.data() as StockLedgerEntry),
-              id: (d.data() as any).id || d.id,
-            })),
+            stockLedger: snapshot.docs.map((d) => normalizeFirestoreStockLedgerEntry(d.id, d.data())),
           });
         },
         (error) => {

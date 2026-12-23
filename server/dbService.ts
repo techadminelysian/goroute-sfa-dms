@@ -1,6 +1,18 @@
 import 'dotenv/config';
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, collection, getDocs, getDoc, doc, setDoc, updateDoc, deleteDoc, writeBatch, runTransaction } from 'firebase/firestore';
+import {
+  getFirestore,
+  collection,
+  getDocs,
+  getDoc,
+  doc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  deleteField,
+  writeBatch,
+  runTransaction,
+} from 'firebase/firestore';
 import {
   Tenant,
   TenantSettings,
@@ -67,6 +79,7 @@ import {
   canVerifyB2BPayments,
   computeUserAccountSummary,
   computeUserLiveCreditProfile,
+  DEFAULT_PARTY_CREDIT_LIMIT,
   doesInvoiceBelongToPartySet,
   evaluatePaymentVerificationMismatch,
   extractPaymentNumberFromText,
@@ -213,11 +226,136 @@ export function normalizeServerPayment(
   };
 }
 
+const userCredentialsMap = new Map<string, { password_hash: string; salt: string }>();
+
+function cacheUserCredentials(
+  docId: string | undefined,
+  userId: string | undefined,
+  hash: string | undefined,
+  salt: string | undefined
+): void {
+  if (!hash || !salt) return;
+  const creds = { password_hash: hash, salt };
+  if (docId) userCredentialsMap.set(docId, creds);
+  if (userId) userCredentialsMap.set(userId, creds);
+}
+
+export async function saveDbUserCredentials(
+  docId: string,
+  userId: string | undefined,
+  hash: string,
+  salt: string
+): Promise<boolean> {
+  const canonicalId = docId || userId || '';
+  if (!canonicalId || !hash || !salt) return false;
+  cacheUserCredentials(canonicalId, userId, hash, salt);
+  const db = getFirestoreDb();
+  if (!db) return true;
+  try {
+    const credRef = doc(db, 'user_credentials', canonicalId);
+    const userRef = doc(db, 'users', canonicalId);
+    const batch = writeBatch(db);
+    batch.set(
+      credRef,
+      {
+        password_hash: hash,
+        salt,
+        updated_at: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+    batch.update(userRef, {
+      password_hash: deleteField(),
+      salt: deleteField(),
+    });
+    await batch.commit();
+  } catch {
+    // Fallback when users/{canonicalId} document does not exist yet
+    try {
+      await setDoc(
+        doc(db, 'user_credentials', canonicalId),
+        {
+          password_hash: hash,
+          salt,
+          updated_at: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      console.error('[DATABASE] Firestore save user_credentials error:', err);
+      return false;
+    }
+    try {
+      await updateDoc(doc(db, 'users', canonicalId), {
+        password_hash: deleteField(),
+        salt: deleteField(),
+      });
+    } catch {
+      // Legacy credential fields may not exist or users doc may be newly created
+    }
+  }
+  return true;
+}
+
+export async function getDbUserCredentialsLive(
+  user: User | null | undefined
+): Promise<{ password_hash: string; salt: string } | null> {
+  if (!user) return null;
+  const docId = user.firestore_doc_id || user.id;
+  const cached =
+    (docId ? userCredentialsMap.get(docId) : undefined) ||
+    (user.id ? userCredentialsMap.get(user.id) : undefined);
+
+  const db = getFirestoreDb();
+
+  // Check dedicated server-only user_credentials collection when not yet cached
+  if (!cached && db && docId) {
+    try {
+      const credSnap = await getDoc(doc(db, 'user_credentials', docId));
+      if (credSnap.exists()) {
+        const data = credSnap.data() as { password_hash?: string; salt?: string };
+        if (data.password_hash && data.salt) {
+          cacheUserCredentials(docId, user.id, data.password_hash, data.salt);
+          return { password_hash: data.password_hash, salt: data.salt };
+        }
+      }
+    } catch (err) {
+      console.warn('[DATABASE] user_credentials lookup warning:', err);
+    }
+  }
+
+  if (cached) return cached;
+
+  // Backward-compatible fallback for legacy users/{docId} records: auto-migrate & strip
+  if (db && docId) {
+    try {
+      const userSnap = await getDoc(doc(db, 'users', docId));
+      if (userSnap.exists()) {
+        const data = userSnap.data() as { password_hash?: string; salt?: string };
+        if (data.password_hash && data.salt) {
+          cacheUserCredentials(docId, user.id, data.password_hash, data.salt);
+          saveDbUserCredentials(docId, user.id, data.password_hash, data.salt).catch((err) =>
+            console.warn('[DATABASE] Legacy credential auto-migration warning:', err)
+          );
+          return { password_hash: data.password_hash, salt: data.salt };
+        }
+      }
+    } catch (err) {
+      console.warn('[DATABASE] Legacy user credentials fallback warning:', err);
+    }
+  }
+
+  return null;
+}
+
 export function normalizeServerUser(docId: string, raw: any): User {
   const u = (raw || {}) as User;
+  if (u.password_hash && u.salt) {
+    cacheUserCredentials(docId, u.id || docId, u.password_hash, u.salt);
+  }
   const creditTracked = isCreditTrackedUserRole(u.role);
   const normalizedCode = normalizeUserCode(u.user_code, u.role);
-  return {
+  return sanitizeUserForClient({
     ...u,
     id: u.id || docId,
     user_code: normalizedCode || undefined,
@@ -280,7 +418,7 @@ export function normalizeServerUser(docId: string, raw: any): User {
         : undefined,
     last_crate_issue_date: u.last_crate_issue_date ?? null,
     last_crate_return_date: u.last_crate_return_date ?? null,
-  };
+  });
 }
 
 export interface DatabaseSchema {
@@ -359,13 +497,19 @@ function resolveFirebaseConfigFromEnv(): {
   };
 }
 
-let firestoreInstance: any = null;
+let firestoreInstance: ReturnType<typeof getFirestore> | null = null;
+let firestoreMode: 'CLIENT_SDK' | 'MEMORY' = 'MEMORY';
 let hasLoggedMissingFirebaseEnv = false;
 let activeFirestoreDatabaseLabel = '(default)';
+
+export function getFirestoreMode(): 'CLIENT_SDK' | 'MEMORY' {
+  return firestoreMode;
+}
 
 export function getFirestoreDb() {
   if (firestoreInstance) return firestoreInstance;
   const { config, missingVars } = resolveFirebaseConfigFromEnv();
+
   if (missingVars.length > 0) {
     if (!hasLoggedMissingFirebaseEnv) {
       hasLoggedMissingFirebaseEnv = true;
@@ -373,6 +517,7 @@ export function getFirestoreDb() {
         `[DATABASE] Missing required Firebase environment variables: ${missingVars.join(', ')}. Firestore is disabled until configured.`
       );
     }
+    firestoreMode = 'MEMORY';
     return null;
   }
 
@@ -390,11 +535,97 @@ export function getFirestoreDb() {
       config.databaseId && config.databaseId !== '(default)' ? config.databaseId : undefined;
     activeFirestoreDatabaseLabel = targetDatabaseId || '(default)';
     firestoreInstance = targetDatabaseId ? getFirestore(app, targetDatabaseId) : getFirestore(app);
+    firestoreMode = 'CLIENT_SDK';
     return firestoreInstance;
   } catch (err) {
     console.error("[DATABASE] Failed to initialize Firestore on server:", err);
+    firestoreMode = 'MEMORY';
     return null;
   }
+}
+
+export type SequentialDocType = 'INV' | 'CN' | 'ORD' | 'PAY';
+
+const inMemoryDocCounters = new Map<string, number>();
+
+/**
+ * Returns the 4-digit Indian fiscal year code (e.g., Apr 2026–Mar 2027 => "2627") in IST.
+ */
+export function getIndianFiscalYearCode(date: Date = new Date()): string {
+  const istParts = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(date);
+  const year = Number(istParts.find((p) => p.type === 'year')?.value) || date.getUTCFullYear();
+  const month = Number(istParts.find((p) => p.type === 'month')?.value) || date.getUTCMonth() + 1;
+  const startYear = month >= 4 ? year : year - 1;
+  const endYear = startYear + 1;
+  return `${String(startYear).slice(-2)}${String(endYear).slice(-2)}`;
+}
+
+export function isLegacyRandomDocNumber(value: string | null | undefined, docType: SequentialDocType): boolean {
+  const clean = String(value || '').trim();
+  if (!clean) return true;
+  if (docType === 'INV') return /^INV-(GST|CASH)-\d{3,6}$/i.test(clean);
+  if (docType === 'CN') return /^CN-(\d{4}-\d{3,6}|\d{5,6})$/i.test(clean);
+  if (docType === 'ORD') return /^ORD-(DIR-\d{4,6}|\d{4}-\d{3,6})$/i.test(clean);
+  if (docType === 'PAY') return /^PAY-\d{4,6}$/i.test(clean);
+  return false;
+}
+
+/**
+ * Allocates a sequential per-tenant, per-Indian-fiscal-year document number
+ * backed by a Firestore Client SDK transaction on tenant_counters/{tenantId}_{fy}_{docType}
+ * with a sequential in-memory fallback.
+ */
+export async function nextSequentialDocNumber(params: {
+  tenantId: string;
+  docType: SequentialDocType;
+  date?: Date;
+}): Promise<string> {
+  const safeTenantId = String(params.tenantId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!safeTenantId) {
+    throw new Error('tenantId is required to generate a sequential document number.');
+  }
+  const fy = getIndianFiscalYearCode(params.date || new Date());
+  const counterKey = `${safeTenantId}_${fy}_${params.docType}`;
+  const db = getFirestoreDb();
+  let nextSeq: number;
+
+  if (db) {
+    const counterRef = doc(db, 'tenant_counters', counterKey);
+    try {
+      nextSeq = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(counterRef);
+        const current = snap.exists() ? Math.max(0, Number(snap.data()?.seq) || 0) : 0;
+        const memCurrent = inMemoryDocCounters.get(counterKey) || 0;
+        const computed = Math.max(current, memCurrent) + 1;
+        tx.set(
+          counterRef,
+          {
+            tenant_id: params.tenantId,
+            fy,
+            doc_type: params.docType,
+            seq: computed,
+            updated_at: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+        return computed;
+      });
+      inMemoryDocCounters.set(counterKey, nextSeq);
+    } catch (err) {
+      console.warn(`[COUNTERS] Falling back to in-memory sequence for ${counterKey}:`, err);
+      nextSeq = (inMemoryDocCounters.get(counterKey) || 0) + 1;
+      inMemoryDocCounters.set(counterKey, nextSeq);
+    }
+  } else {
+    nextSeq = (inMemoryDocCounters.get(counterKey) || 0) + 1;
+    inMemoryDocCounters.set(counterKey, nextSeq);
+  }
+
+  return `${params.docType}-${fy}-${String(nextSeq).padStart(4, '0')}`;
 }
 
 function createEmptyDatabase(): DatabaseSchema {
@@ -1273,8 +1504,6 @@ export function addDbUser(userData: {
     name: userData.name.trim(),
     email: (userData.email || '').trim().toLowerCase(),
     mobile_number: targetMobile,
-    password_hash: hash,
-    salt: salt,
     role: userData.role,
     company_scope: Array.isArray(userData.company_scope) ? [...userData.company_scope] : [],
     dispatch_point_id: userData.dispatch_point_id !== undefined ? userData.dispatch_point_id : null,
@@ -1309,10 +1538,13 @@ export function addDbUser(userData: {
   inMemoryDb.users.push(newUser);
   inMemoryDb.metadata.totalRecords += 1;
 
-  // Persist directly to Cloud Firestore
+  // Persist user profile without credentials, and store credentials in isolated server-only collection
+  saveDbUserCredentials(userId, userId, hash, salt).catch((err) =>
+    console.error('[DATABASE] Firestore save new user credentials error:', err)
+  );
   const db = getFirestoreDb();
   if (db) {
-    setDoc(doc(db, 'users', userId), stripUndefined(newUser)).catch((err) =>
+    setDoc(doc(db, 'users', userId), stripUndefined(sanitizeUserForClient(newUser))).catch((err) =>
       console.error('[DATABASE] Firestore add user error:', err)
     );
   }
@@ -1331,7 +1563,8 @@ export function updateDbUser(userId: string, updates: Partial<User>): User | und
   const prevRole = user.role;
   const prevDpId = user.dispatch_point_id;
 
-  Object.assign(user, updates);
+  const { password_hash: _ph, salt: _s, password: _pw, ...safeUpdates } = updates as any;
+  Object.assign(user, safeUpdates);
   if (updates.role) {
     user.platform = getPlatformForRole(updates.role);
   }
@@ -1352,7 +1585,7 @@ export function updateDbUser(userId: string, updates: Partial<User>): User | und
   // Persist directly to Cloud Firestore
   const db = getFirestoreDb();
   if (db) {
-    setDoc(doc(db, 'users', targetDocId), stripUndefined(user), { merge: true }).catch((err) =>
+    setDoc(doc(db, 'users', targetDocId), stripUndefined(sanitizeUserForClient(user)), { merge: true }).catch((err) =>
       console.error('[DATABASE] Firestore update user error:', err)
     );
   }
@@ -1454,22 +1687,8 @@ export async function updateDbUserPassword(userId: string, newHash: string, salt
   const user = await findDbUserByIdLive(userId);
   if (!user) return false;
 
-  user.password_hash = newHash;
-  user.salt = salt;
   const targetDocId = user.firestore_doc_id || user.id || userId;
-
-  // Persist directly to Cloud Firestore and await confirmation
-  const db = getFirestoreDb();
-  if (db) {
-    try {
-      await setDoc(doc(db, 'users', targetDocId), { password_hash: newHash, salt }, { merge: true });
-    } catch (err) {
-      console.error('[DATABASE] Firestore update password error:', err);
-      return false;
-    }
-  }
-
-  return true;
+  return await saveDbUserCredentials(targetDocId, user.id, newHash, salt);
 }
 
 export function updateDbUserCompanyScope(userId: string, companyScope: string[]): boolean {
@@ -2997,7 +3216,10 @@ export async function createCreditNoteRequestInDb(params: {
   }
   // Zero self-approval: ALL order/invoice discount requests ALWAYS enter PENDING_ADMIN_APPROVAL
   const isApprover = false;
-  const cnNumber = String(request.credit_note_number || `CN-${Date.now().toString().slice(-6)}`).trim();
+  const rawCnNum = String(request.credit_note_number || '').trim();
+  const cnNumber = isLegacyRandomDocNumber(rawCnNum, 'CN')
+    ? await nextSequentialDocNumber({ tenantId, docType: 'CN' })
+    : rawCnNum;
   const reason = String(request.reason || 'Credit Note Discount').trim();
   const resolvedPartyName =
     resolveServerPartyName(request.party_id || targetInv.retailer_id, request.party_name || targetInv.retailer_name) ||
@@ -3996,6 +4218,9 @@ export async function createB2BPaymentInDb(params: {
       ? 'PENDING'
       : normalizePaymentStatusValue(payment.status);
 
+  const resolvedPaymentNumber = isLegacyRandomDocNumber(payment.payment_number, 'PAY')
+    ? await nextSequentialDocNumber({ tenantId, docType: 'PAY' })
+    : String(payment.payment_number).trim();
   const resolvedPartyName =
     resolveServerPartyName(payment.retailer_id, payment.retailer_name || payment.remitted_by_name) ||
     'Customer Account';
@@ -4005,6 +4230,7 @@ export async function createB2BPaymentInDb(params: {
       {
         ...payment,
         tenant_id: tenantId,
+        payment_number: resolvedPaymentNumber,
         retailer_name: resolvedPartyName,
         status: sanitizedStatus,
       },
@@ -4028,7 +4254,7 @@ export async function createB2BPaymentInDb(params: {
     normalizedPay.payment_purpose !== 'SALES_REP_REMITTANCE' &&
     normalizedPay.retailer_id
   ) {
-    const defaultLimit = inMemoryDb.tenantSettings[tenantId]?.credit_limit_default ?? 50000;
+    const defaultLimit = inMemoryDb.tenantSettings[tenantId]?.credit_limit_default ?? DEFAULT_PARTY_CREDIT_LIMIT;
     const partyRecords = buildPartyCreditRecords({
       retailers: inMemoryDb.retailers.filter((r) => !tenantId || r.tenant_id === tenantId),
       distributors: inMemoryDb.distributors.filter((d) => !tenantId || d.tenant_id === tenantId),
@@ -5027,6 +5253,464 @@ export async function accrueCfsMarginForInvoiceInDb(params: {
   );
 
   return { success: true, entry };
+}
+
+export async function createAtomicInvoiceInDb(params: {
+  invoice: Invoice;
+  inlinePayment?: Partial<Payment> | null;
+  actorUser: User;
+}): Promise<{
+  success: boolean;
+  statusCode?: number;
+  error?: string;
+  invoice?: Invoice;
+  order?: Order;
+  payment?: Payment | null;
+  marginEntry?: CfsMarginLedgerEntry | null;
+  creditNoteRequest?: CreditNoteRequest | null;
+  pendingApproval?: boolean;
+  requestId?: string;
+  liveOrder?: Order;
+}> {
+  const { invoice, inlinePayment, actorUser } = params;
+  if (!invoice || !invoice.id || !invoice.order_id) {
+    return {
+      success: false,
+      statusCode: 400,
+      error: 'Valid invoice payload with id and order_id is required.',
+    };
+  }
+
+  const orderIdx = (inMemoryDb.orders || []).findIndex(
+    (o) => o.id === invoice.order_id || o.firestore_doc_id === invoice.order_id
+  );
+  const existingOrder = orderIdx >= 0 ? inMemoryDb.orders[orderIdx] : undefined;
+  if (!existingOrder) {
+    return { success: false, statusCode: 404, error: 'Order not found.' };
+  }
+  if (existingOrder.tenant_id !== actorUser.tenant_id) {
+    return {
+      success: false,
+      statusCode: 403,
+      error: 'Permission denied: Order belongs to another tenant.',
+    };
+  }
+
+  // Prevent duplicate invoices on already-invoiced orders
+  const alreadyInvoiced =
+    existingOrder.status === 'INVOICED' ||
+    existingOrder.status === 'VERIFIED_AND_INVOICED' ||
+    Boolean(existingOrder.invoice_id);
+  if (alreadyInvoiced) {
+    return {
+      success: false,
+      statusCode: 409,
+      error: `Order #${existingOrder.order_number} has already been invoiced.`,
+      liveOrder: existingOrder,
+    };
+  }
+  if (existingOrder.status !== 'DELIVERED') {
+    return {
+      success: false,
+      statusCode: 400,
+      error: `Order #${existingOrder.order_number} is in "${existingOrder.status}" status. Mark it DELIVERED before invoicing.`,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const orderDocId = existingOrder.firestore_doc_id || existingOrder.id;
+  const lockedBilling = computeIssuedQtyBillingSummary(existingOrder, inMemoryDb.skus || []);
+
+  const cnDiscountAmt = invoice.is_credit_note_discount
+    ? Math.max(0, Number(invoice.credit_note_discount_amount) || 0)
+    : 0;
+  const safeInvoiceTotal = Number(invoice.total_amount) || 0;
+  const safeInvoiceGross = Number(invoice.gross_amount);
+  const hasValidGross =
+    invoice.gross_amount !== undefined &&
+    invoice.gross_amount !== null &&
+    !Number.isNaN(safeInvoiceGross);
+  const baseGross =
+    lockedBilling && lockedBilling.finalBillableAmount > 0
+      ? lockedBilling.finalBillableAmount
+      : cnDiscountAmt > 0
+        ? hasValidGross
+          ? safeInvoiceGross
+          : Math.max(safeInvoiceTotal + cnDiscountAmt, safeInvoiceTotal)
+        : hasValidGross
+          ? safeInvoiceGross
+          : safeInvoiceTotal;
+  const proposedNet = Math.max(0, Math.round((baseGross - cnDiscountAmt) * 100) / 100);
+  const resolvedInvoiceNumber = isLegacyRandomDocNumber(invoice.invoice_number, 'INV')
+    ? await nextSequentialDocNumber({ tenantId: actorUser.tenant_id, docType: 'INV' })
+    : String(invoice.invoice_number).trim();
+  const rawCnNum = invoice.credit_note_number?.trim() || '';
+  const cnNumber =
+    cnDiscountAmt > 0
+      ? isLegacyRandomDocNumber(rawCnNum, 'CN')
+        ? await nextSequentialDocNumber({ tenantId: actorUser.tenant_id, docType: 'CN' })
+        : rawCnNum
+      : null;
+  const cnReason =
+    cnDiscountAmt > 0 ? invoice.credit_note_reason || 'Invoice Credit Note Discount' : null;
+  const isPendingApproval = cnDiscountAmt > 0;
+  const requestId =
+    cnDiscountAmt > 0
+      ? `cnr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`
+      : undefined;
+
+  const resolvedCfsUserForInv = resolveCfsUserForInvoice(
+    invoice,
+    existingOrder,
+    inMemoryDb.users || [],
+    inMemoryDb.distributors || []
+  );
+
+  const resolvedPartyId =
+    invoice.retailer_id ||
+    existingOrder.retailer_id ||
+    resolvedCfsUserForInv?.id ||
+    existingOrder.commission_agent_id ||
+    existingOrder.party_id ||
+    ((existingOrder.order_source_role === 'DISTRIBUTOR' ||
+      existingOrder.order_source_role === 'COMMISSION_AGENT' ||
+      existingOrder.channel === 'DISTRIBUTOR')
+      ? existingOrder.created_by_user_id
+      : '') ||
+    '';
+
+  const resolvedPartyName = resolveServerPartyName(
+    resolvedPartyId || existingOrder.retailer_id || existingOrder.created_by_user_id,
+    invoice.retailer_name || existingOrder.retailer_name_raw,
+    inMemoryDb.users || [],
+    inMemoryDb.distributors || [],
+    inMemoryDb.retailers || []
+  );
+
+  const lockedTaxFields =
+    lockedBilling && lockedBilling.finalBillableAmount > 0
+      ? {
+          subtotal: lockedBilling.taxableSubtotal,
+          cgst: lockedBilling.cgst,
+          sgst: lockedBilling.sgst,
+          igst: 0,
+        }
+      : {};
+
+  // Optional inline payment at invoicing time
+  let savedPayment: Payment | null = null;
+  const rawPayAmt = inlinePayment ? Number(inlinePayment.amount) || 0 : 0;
+  if (inlinePayment && rawPayAmt > 0) {
+    const cleanRef = String(inlinePayment.reference_number || '').trim();
+    const payMode = inlinePayment.payment_mode || 'CASH';
+    if (payMode === 'CASH' || cleanRef) {
+      const normalizedPayStatus = normalizePaymentStatusValue(inlinePayment.status || 'PENDING');
+      const paymentId = inlinePayment.id || `pmt_${Date.now()}_${Math.floor(Math.random() * 100)}`;
+      const resolvedInlinePayNumber = isLegacyRandomDocNumber(inlinePayment.payment_number, 'PAY')
+        ? await nextSequentialDocNumber({ tenantId: actorUser.tenant_id, docType: 'PAY' })
+        : String(inlinePayment.payment_number).trim();
+      savedPayment = stripUndefined({
+        id: paymentId,
+        tenant_id: actorUser.tenant_id,
+        payment_number: resolvedInlinePayNumber,
+        retailer_id: resolvedPartyId,
+        retailer_name: resolvedPartyName,
+        amount: rawPayAmt,
+        submitted_amount: Number(inlinePayment.submitted_amount ?? rawPayAmt) || rawPayAmt,
+        verified_amount:
+          normalizedPayStatus === 'VERIFIED'
+            ? Number(inlinePayment.verified_amount ?? rawPayAmt) || rawPayAmt
+            : null,
+        amount_variance: null,
+        discrepancy_status: 'NONE',
+        payment_mode: payMode,
+        reference_number: cleanRef || 'CASH-ON-INVOICE',
+        bank_name: inlinePayment.bank_name ?? null,
+        payment_date: inlinePayment.payment_date || now,
+        matched_invoice_id: invoice.id,
+        status: normalizedPayStatus,
+        collector_name: inlinePayment.collector_name || actorUser.name || actorUser.role,
+        submitted_by_user_id: actorUser.id,
+        submitted_by_name: actorUser.name || actorUser.role,
+        cash_status: payMode === 'CASH' ? (inlinePayment.cash_status || 'IN_SAFE') : undefined,
+        notes:
+          inlinePayment.notes ||
+          `Recorded inline during invoicing for ${resolvedInvoiceNumber}`,
+      }) as Payment;
+    }
+  }
+
+  const effectivePaidAmount =
+    savedPayment && savedPayment.status === 'VERIFIED' ? savedPayment.amount : 0;
+  const balanceDue = Math.max(0, Math.round((baseGross - effectivePaidAmount) * 100) / 100);
+  const derivedInvoiceStatus: Invoice['status'] =
+    baseGross === 0 || effectivePaidAmount >= baseGross
+      ? 'PAID'
+      : effectivePaidAmount > 0
+        ? 'PARTIAL'
+        : 'UNPAID';
+  const paymentStatusLabel =
+    derivedInvoiceStatus === 'PAID'
+      ? 'PAID'
+      : derivedInvoiceStatus === 'PARTIAL'
+        ? 'PARTIAL'
+        : savedPayment
+          ? 'PENDING'
+          : 'UNPAID';
+
+  const normalizedInvoice: Invoice = stripUndefined({
+    ...invoice,
+    ...lockedTaxFields,
+    tenant_id: actorUser.tenant_id,
+    invoice_number: resolvedInvoiceNumber,
+    created_at: invoice.created_at || now,
+    invoice_date: invoice.invoice_date || now,
+    retailer_id: resolvedPartyId,
+    retailer_name: resolvedPartyName,
+    cfs_user_id: invoice.cfs_user_id ?? resolvedCfsUserForInv?.id ?? null,
+    gross_amount: baseGross,
+    total_amount: baseGross,
+    paid_amount: effectivePaidAmount,
+    balance_due: balanceDue,
+    payment_status: paymentStatusLabel,
+    status: derivedInvoiceStatus,
+    verified_by: actorUser.name || actorUser.role,
+    verified_at: now,
+    ...(isPendingApproval
+      ? {
+          is_credit_note_discount: false,
+          credit_note_discount_amount: 0,
+          credit_note_number: null,
+          credit_note_reason: null,
+          is_locked: true,
+          discount_approval_status: 'PENDING_ADMIN_APPROVAL' as const,
+          pending_discount_request_id: requestId!,
+          pending_discount_amount: cnDiscountAmt,
+          pending_credit_note_number: cnNumber,
+          pending_discount_reason: cnReason,
+          pending_discount_requested_by: actorUser.name || actorUser.role,
+          pending_discount_requested_at: now,
+        }
+      : {
+          is_credit_note_discount: false,
+          credit_note_discount_amount: 0,
+          credit_note_number: null,
+          credit_note_reason: null,
+          discount_approval_status: invoice.discount_approval_status || null,
+        }),
+  }) as Invoice;
+
+  const isSalesExecOrder =
+    resolveEffectiveOrderSourceRole(
+      existingOrder,
+      inMemoryDb.users || [],
+      inMemoryDb.distributors || []
+    ) === 'SALES_EXECUTIVE';
+
+  const orderUpdatePatch: Partial<Order> = stripUndefined({
+    status: 'INVOICED',
+    invoice_id: normalizedInvoice.id,
+    invoiced_at: existingOrder.invoiced_at || now,
+    invoiced_by_user_id: actorUser.id,
+    invoiced_by_name: actorUser.name || actorUser.role,
+    ...(lockedBilling && lockedBilling.finalBillableAmount > 0
+      ? {
+          final_billable_amount: lockedBilling.finalBillableAmount,
+          total_amount: lockedBilling.finalBillableAmount,
+          total_payable: lockedBilling.finalBillableAmount,
+          tax_amount: lockedBilling.gstAmount,
+          gst_amount: lockedBilling.gstAmount,
+          taxable_subtotal: lockedBilling.taxableSubtotal,
+          gross_subtotal: lockedBilling.taxableSubtotal,
+        }
+      : {}),
+    ...(isSalesExecOrder && !existingOrder.picked_up_at ? { picked_up_at: now } : {}),
+  });
+
+  const updatedOrder: Order = stripUndefined({
+    ...existingOrder,
+    ...orderUpdatePatch,
+    firestore_doc_id: orderDocId,
+  }) as Order;
+
+  // Build isolated CFS margin accrual entry (0% or configured rate)
+  let createdCfsMarginEntry: CfsMarginLedgerEntry | null = null;
+  let staleMarginIdToDelete: string | null = null;
+  if (resolvedCfsUserForInv) {
+    const canonicalAccrualId = getCanonicalCfsMarginAccrualId(normalizedInvoice.id);
+    const legacyAccrualId = `cml_inv_${normalizedInvoice.id}`;
+    const existingMarginEntry = (inMemoryDb.cfsMarginLedger || []).find(
+      (e) =>
+        e.id === canonicalAccrualId ||
+        e.id === legacyAccrualId ||
+        (e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.invoice_id === normalizedInvoice.id)
+    );
+    createdCfsMarginEntry = stripUndefined(
+      buildCfsMarginAccrualEntry({
+        invoice: normalizedInvoice,
+        order: updatedOrder,
+        cfsUser: resolvedCfsUserForInv,
+        companies: inMemoryDb.companies || [],
+        existingEntry: existingMarginEntry || null,
+        createdByUser: actorUser,
+        nowIso: now,
+      })
+    ) as CfsMarginLedgerEntry;
+    if (existingMarginEntry && existingMarginEntry.id !== createdCfsMarginEntry.id) {
+      staleMarginIdToDelete = existingMarginEntry.id;
+    }
+  }
+
+  // Optional maker-checker Credit Note Request (never auto-approved)
+  let createdCnRequest: CreditNoteRequest | null = null;
+  if (isPendingApproval && requestId) {
+    createdCnRequest = stripUndefined({
+      id: requestId,
+      tenant_id: actorUser.tenant_id,
+      source_type: 'INVOICE_TIME_DISCOUNT',
+      invoice_id: normalizedInvoice.id,
+      invoice_number: normalizedInvoice.invoice_number,
+      order_id: normalizedInvoice.order_id || null,
+      order_number: updatedOrder.order_number || null,
+      party_id: normalizedInvoice.retailer_id || '',
+      party_name: normalizedInvoice.retailer_name || updatedOrder.retailer_name_raw || 'Customer Account',
+      gross_amount: baseGross,
+      discount_type:
+        normalizedInvoice.discount_type && normalizedInvoice.discount_type !== 'NONE'
+          ? normalizedInvoice.discount_type
+          : 'FLAT',
+      discount_value: Number(normalizedInvoice.discount_value) || cnDiscountAmt,
+      discount_amount: cnDiscountAmt,
+      requested_discount_amount: cnDiscountAmt,
+      proposed_net_amount: proposedNet,
+      credit_note_number: cnNumber || (await nextSequentialDocNumber({ tenantId: actorUser.tenant_id, docType: 'CN' })),
+      reason: cnReason || 'Invoice Credit Note Discount',
+      status: 'PENDING_ADMIN_APPROVAL',
+      requested_by_user_id: actorUser.id,
+      requested_by_name: actorUser.name || actorUser.role,
+      requested_by_role: actorUser.role,
+      requested_at: now,
+      created_at: now,
+      updated_at: now,
+    }) as CreditNoteRequest;
+  }
+
+  // Atomic Firestore transaction committing invoice, order, optional payment, CFS margin, and CN request together
+  const db = getFirestoreDb();
+  if (db) {
+    const orderRef = doc(db, 'orders', orderDocId);
+    const invoiceRef = doc(db, 'invoices', normalizedInvoice.id);
+    try {
+      const txResult = await runTransaction(db, async (tx) => {
+        const orderSnap = await tx.get(orderRef);
+        if (orderSnap.exists()) {
+          const live = orderSnap.data() as Partial<Order>;
+          if (
+            live.status === 'INVOICED' ||
+            live.status === 'VERIFIED_AND_INVOICED' ||
+            Boolean(live.invoice_id)
+          ) {
+            const mergedLive = stripUndefined({
+              ...existingOrder,
+              ...live,
+              id: existingOrder.id,
+              firestore_doc_id: orderDocId,
+            }) as Order;
+            return {
+              conflict: true as const,
+              liveOrder: mergedLive,
+              error: `Order #${mergedLive.order_number} has already been invoiced concurrently.`,
+            };
+          }
+        }
+
+        tx.set(invoiceRef, normalizedInvoice);
+        tx.set(orderRef, orderUpdatePatch, { merge: true });
+        if (savedPayment) {
+          tx.set(doc(db, 'payments', savedPayment.id), savedPayment);
+        }
+        if (createdCfsMarginEntry) {
+          tx.set(doc(db, 'cfs_margin_ledger', createdCfsMarginEntry.id), createdCfsMarginEntry);
+          if (staleMarginIdToDelete) {
+            tx.delete(doc(db, 'cfs_margin_ledger', staleMarginIdToDelete));
+          }
+        }
+        if (createdCnRequest) {
+          tx.set(doc(db, 'credit_note_requests', createdCnRequest.id), createdCnRequest);
+        }
+        return { conflict: false as const };
+      });
+
+      if (txResult.conflict) {
+        inMemoryDb.orders[orderIdx] = txResult.liveOrder;
+        return {
+          success: false,
+          statusCode: 409,
+          error: txResult.error,
+          liveOrder: txResult.liveOrder,
+        };
+      }
+    } catch (err) {
+      console.error('[DATABASE] Atomic invoice transaction failed:', err);
+      return {
+        success: false,
+        statusCode: 500,
+        error:
+          err instanceof Error
+            ? `Failed to commit atomic invoice transaction: ${err.message}`
+            : 'Failed to commit atomic invoice transaction.',
+      };
+    }
+  }
+
+  // Sync committed state into inMemoryDb only after atomic commit succeeds
+  inMemoryDb.invoices = [
+    normalizedInvoice,
+    ...(inMemoryDb.invoices || []).filter((i) => i.id !== normalizedInvoice.id),
+  ];
+  inMemoryDb.orders[orderIdx] = updatedOrder;
+  if (savedPayment) {
+    inMemoryDb.payments = [
+      savedPayment,
+      ...(inMemoryDb.payments || []).filter((p) => p.id !== savedPayment!.id),
+    ];
+  }
+  if (createdCfsMarginEntry) {
+    const legacyAccrualId = `cml_inv_${normalizedInvoice.id}`;
+    inMemoryDb.cfsMarginLedger = deduplicateCfsMarginLedger([
+      createdCfsMarginEntry,
+      ...(inMemoryDb.cfsMarginLedger || []).filter(
+        (e) =>
+          e.id !== createdCfsMarginEntry!.id &&
+          e.id !== legacyAccrualId &&
+          !(e.entry_type === 'ORDER_MARGIN_ACCRUED' && e.invoice_id === normalizedInvoice.id)
+      ),
+    ]);
+  }
+  if (createdCnRequest) {
+    inMemoryDb.creditNoteRequests = [
+      createdCnRequest,
+      ...(inMemoryDb.creditNoteRequests || []).filter((r) => r.id !== createdCnRequest!.id),
+    ];
+  }
+
+  await publishDbAccountSummaryForUserIds(
+    [resolvedCfsUserForInv?.id, normalizedInvoice.retailer_id, updatedOrder.commission_agent_id],
+    actorUser.tenant_id,
+    now
+  ).catch(() => {});
+
+  return {
+    success: true,
+    statusCode: 201,
+    invoice: normalizedInvoice,
+    order: updatedOrder,
+    payment: savedPayment,
+    marginEntry: createdCfsMarginEntry,
+    creditNoteRequest: createdCnRequest,
+    pendingApproval: isPendingApproval,
+    requestId,
+  };
 }
 
 export async function getDbMarginPayoutRequests(tenantId?: string, cfsUserId?: string): Promise<MarginPayoutRequest[]> {

@@ -17,6 +17,8 @@ import {
   sortNewestFirst,
 } from '../../utils/dateFormat';
 import {
+  getMappedOrdersForBE,
+  getMappedPartyIdsForBE,
   getOrderFinancialSummary,
   recalculateOrderInclusiveTax,
   resolveEffectiveOrderSourceRole,
@@ -93,10 +95,10 @@ export const OrderCapture: React.FC = () => {
     companies,
     dispatchPoints,
     skus,
-    retailers,
+    retailers: rawRetailers,
     distributors = [],
     beats,
-    orders,
+    orders: rawOrders,
     purchaseOrders,
     stockLedger,
     workflowNotifications,
@@ -116,6 +118,16 @@ export const OrderCapture: React.FC = () => {
   } = useAppStore();
 
   const isOrderPuncher = activeRole === 'ORDER_PUNCHER';
+  const isBillingScoped = activeRole === 'BILLING';
+  const orders = isBillingScoped
+    ? getMappedOrdersForBE(currentUser?.id, rawOrders, users, distributors)
+    : rawOrders;
+  const mappedPartyIdsForBE = isBillingScoped
+    ? getMappedPartyIdsForBE(currentUser?.id, orders, users, distributors)
+    : null;
+  const retailers = isBillingScoped
+    ? rawRetailers.filter((r) => Boolean(mappedPartyIdsForBE?.has(r.id)))
+    : rawRetailers;
 
   // Active Sub-Tab
   const [activeTab, setActiveTab] = useState<'REVIEW_QUEUE' | 'COMPANY_COMPILATION' | 'PRINCIPLE_POS' | 'AUDIT_LOGS' | 'MANUAL_ENTRY' | 'DISTRIBUTORS_INSTITUTIONS'>(

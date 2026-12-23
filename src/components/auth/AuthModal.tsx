@@ -101,7 +101,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 GroPulse
               </h2>
               <p className="text-xs text-fg-muted font-medium">
-                {activeTenant?.name || 'MS Enterprises'} • Multi-Tenant Access Terminal
+                {activeTenant?.name || 'Organization Workspace'} • Multi-Tenant Access Terminal
               </p>
             </div>
           </div>

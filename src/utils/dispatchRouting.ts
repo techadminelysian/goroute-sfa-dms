@@ -610,7 +610,7 @@ export function buildDispatchSkuPartyMatrix(
         }
       }
 
-      const qty = line.verified_quantity != null ? Number(line.verified_quantity) : Number(line.quantity) || 0;
+      const qty = Number(line.issued_qty ?? line.delivered_qty ?? line.verified_quantity ?? line.quantity) || 0;
       if (qty <= 0) continue;
 
       includedOrderIds.add(ord.id);

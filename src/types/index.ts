@@ -470,7 +470,8 @@ export type NotificationType =
   | 'CLAIM_RAISED'
   | 'CLAIM_SETTLED'
   | 'CLAIM_REJECTED'
-  | 'CLAIM_EXPORTED';
+  | 'CLAIM_EXPORTED'
+  | 'BE_DELEGATION_UPDATED';
 
 export interface WorkflowNotification {
   id: string;
@@ -885,12 +886,15 @@ export interface Invoice {
   status: InvoiceStatus;
   invoice_date: string;
   due_date: string;
+  created_at?: string;
+  credit_days?: number | null;
   is_locked?: boolean;
   verified_by?: string;
   verified_at?: string;
   e_way_bill_no?: string;
   irn_no?: string;
   zoho_synced?: boolean;
+  zoho_exported_at?: string | null;
   is_credit_note_discount?: boolean;
   credit_note_discount_amount?: number;
   credit_note_number?: string | null;
@@ -1099,6 +1103,12 @@ export interface User {
   beat_name?: string | null;
   assigned_beat_ids?: string[]; // Multiple beats assigned (1 CA -> N Beats)
   billing_executive_id?: string | null; // Fixed mapping: CFS/Commission Agent, Sales Executive, or Distributor -> Billing Executive (Many-to-One)
+  leave_status?: 'ACTIVE' | 'ON_LEAVE';
+  delegate_be_id?: string | null;
+  leave_reason?: string | null;
+  leave_until?: string | null;
+  delegated_at?: string | null;
+  delegated_by?: string | null;
   platform: 'WEB' | 'MOBILE' | 'BOTH';
   is_active?: boolean;
   can_manage_tenant_settings?: boolean;

@@ -16,6 +16,7 @@ import {
   getAllowedSkusForUser,
   isFieldUserAccessLocked,
   recalculateOrderInclusiveTax,
+  resolveEffectiveBEId,
   resolveLineTaxRate,
 } from '../../utils/caRoutingLogic';
 import {
@@ -1164,7 +1165,8 @@ export const MobileAgentView: React.FC = () => {
     const inclusive = recalculateOrderInclusiveTax(allCompiledLines, skus, { useVerifiedQty: false });
     const hasBelow = inclusive.lines.some((l) => l.is_below_cost);
 
-    const assignedBEId = caMapping.billing_executive_id || activeAgent?.billing_executive_id || 'usr_billing_1';
+    const rawBEId = caMapping.billing_executive_id || activeAgent?.billing_executive_id || null;
+    const assignedBEId = resolveEffectiveBEId(rawBEId, users);
     const assignedDPId = resolveDispatchPointIdForCompany(
       distinctCompanyIds[0] || '',
       companies,

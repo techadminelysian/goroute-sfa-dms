@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
   Eye,
   FileCheck2,
   Package,
@@ -11,6 +12,8 @@ import {
 import { useAppStore } from '../../data/store';
 import { formatINR } from '../../utils/currency';
 import { formatBestISTDateTime, formatHumanRole, formatISTDateTime } from '../../utils/dateFormat';
+import { getISTDateString } from '../../utils/dispatchBatching';
+import { downloadCsvFile } from '../modules/reporting/reportUtils';
 import { THEME_CLASSES } from '../../theme/tokens';
 
 type AuditFilter = 'ALL' | 'PO_INWARD' | 'DELIVERY_ADJUSTMENT';
@@ -218,6 +221,48 @@ export const StockDeliveryVarianceAudit: React.FC<StockDeliveryVarianceAuditProp
   const poCount = auditRows.filter((r) => r.kind === 'PO_INWARD').length;
   const deliveryCount = auditRows.filter((r) => r.kind === 'DELIVERY_ADJUSTMENT').length;
 
+  const handleExportCsv = () => {
+    downloadCsvFile(
+      `Stock_Delivery_Variance_Audit_${getISTDateString()}.csv`,
+      [
+        'Reference #',
+        'Timestamp (IST)',
+        'Type',
+        'Party / Principal',
+        'Channel / Sub-Label',
+        'SKU Count',
+        'Expected Units',
+        'Actual Units',
+        'Net Delta',
+        'Value Impact (INR)',
+        'Modified By',
+        'Modified Role',
+        'Reason',
+        'Review Status',
+        'Reviewed By',
+        'Reviewed At (IST)',
+      ],
+      filteredRows.map((row) => [
+        row.refId,
+        formatISTDateTime(row.timestamp),
+        row.kind === 'PO_INWARD' ? 'PO Inward' : 'Delivery Edit',
+        row.partyOrCompany,
+        row.subLabel,
+        row.skuCount,
+        row.expectedUnits,
+        row.actualUnits,
+        row.netDelta,
+        row.valueImpact,
+        row.modifiedBy,
+        row.modifiedRole,
+        row.reason,
+        row.isReviewed ? 'Reviewed' : 'Pending Review',
+        row.reviewedBy || '',
+        row.reviewedAt ? formatBestISTDateTime([row.reviewedAt]) : '',
+      ])
+    );
+  };
+
   return (
     <div className={`${THEME_CLASSES.card} ${compact ? 'p-4' : 'p-5'} space-y-3`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -236,27 +281,37 @@ export const StockDeliveryVarianceAudit: React.FC<StockDeliveryVarianceAuditProp
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1 bg-muted p-1 rounded-lg border border-border">
-          {(
-            [
-              { id: 'ALL', label: `All Variances (${auditRows.length})` },
-              { id: 'PO_INWARD', label: `PO Company Short/Excess (${poCount})` },
-              { id: 'DELIVERY_ADJUSTMENT', label: `Party Delivery Adjustments (${deliveryCount})` },
-            ] as const
-          ).map((pill) => (
-            <button
-              key={pill.id}
-              type="button"
-              onClick={() => setFilter(pill.id)}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
-                filter === pill.id
-                  ? 'bg-surface text-fg-emphasized border border-border shadow-sm'
-                  : 'text-fg-muted hover:text-fg-emphasized border border-transparent'
-              }`}
-            >
-              {pill.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1 bg-muted p-1 rounded-lg border border-border">
+            {(
+              [
+                { id: 'ALL', label: `All Variances (${auditRows.length})` },
+                { id: 'PO_INWARD', label: `PO Company Short/Excess (${poCount})` },
+                { id: 'DELIVERY_ADJUSTMENT', label: `Party Delivery Adjustments (${deliveryCount})` },
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setFilter(pill.id)}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                  filter === pill.id
+                    ? 'bg-surface text-fg-emphasized border border-border shadow-sm'
+                    : 'text-fg-muted hover:text-fg-emphasized border border-transparent'
+                }`}
+              >
+                {pill.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={filteredRows.length === 0}
+            className={`${THEME_CLASSES.buttonSecondary} disabled:opacity-50`}
+          >
+            <Download size={14} /> Export CSV
+          </button>
         </div>
       </div>
 

@@ -1,4 +1,4 @@
-import { Beat, Order, OrderLine, Retailer, User, WorkflowNotification, DistributorInstitution, SKU } from '../types';
+import { Beat, Order, OrderLine, Retailer, User, WorkflowNotification, DistributorInstitution, SKU, Invoice, Payment, CreditNoteRequest } from '../types';
 
 /**
  * Result structure returned by credit limit validation calculation
@@ -220,8 +220,9 @@ export function applyCAMappingsToOrder(
   // DP lookup: order DP or agent DP or supplied default (never a hardcoded fake DP ID; Principal Company -> DP resolves on split)
   const dpId = order.dispatch_point_id || agentUser?.dispatch_point_id || defaultDpId || '';
 
-  // Strict BE lookup: User profile fixed BE, or distributor mapped BE, or explicit order BE (no fallback to primary BE)
-  const beId = agentUser?.billing_executive_id || clientDistributor?.billing_executive_id || order.billing_executive_id || null;
+  // Strict BE lookup: User profile fixed BE, or distributor mapped BE, or explicit order BE (routed through active delegate; no hardcoded fallback)
+  const rawBeId = agentUser?.billing_executive_id || clientDistributor?.billing_executive_id || order.billing_executive_id || null;
+  const beId = resolveEffectiveBEId(rawBeId, allUsers);
 
   const roleTag = isSE ? 'SALES_EXECUTIVE' : isDist ? 'DISTRIBUTOR' : 'COMMISSION_AGENT';
 
@@ -309,41 +310,110 @@ export function createOrderAmendedAlert(
  * Strictly verifies that the order was raised by a Commission Agent (CFS), Sales Executive,
  * or Distributor assigned to this BE, or explicitly tagged with this BE's ID.
  */
-export function isOrderAssignedToBE(
+function doesUserMatchIdentifier(u: User, targetId: string): boolean {
+  if (!targetId) return false;
+  return u.id === targetId || (Boolean(u.firestore_doc_id) && u.firestore_doc_id === targetId);
+}
+
+function doesRaiserUserMatchIdentifier(u: User, targetId: string): boolean {
+  if (!targetId) return false;
+  if (doesUserMatchIdentifier(u, targetId)) return true;
+  if (u.user_code && u.user_code.trim().toUpperCase() === targetId.trim().toUpperCase()) return true;
+  return false;
+}
+
+/**
+ * Resolves the effective active Billing Executive ID after following any active
+ * ON_LEAVE delegation chain (with cycle protection).
+ * Matches both `u.id` and `u.firestore_doc_id` and returns the canonical `u.id`.
+ * Returns null if the BE does not exist, is inactive, or has no active delegate.
+ */
+export function resolveEffectiveBEId(
+  beId: string | null | undefined,
+  allUsers: User[]
+): string | null {
+  if (!beId) return null;
+  const visited = new Set<string>();
+  let currentId: string | null | undefined = beId;
+
+  while (currentId) {
+    if (visited.has(currentId)) return null;
+    visited.add(currentId);
+
+    const beUser = allUsers.find((u) => doesUserMatchIdentifier(u, currentId!));
+    if (!beUser || beUser.is_active === false) return null;
+
+    if (beUser.id !== currentId) {
+      if (visited.has(beUser.id)) return null;
+      visited.add(beUser.id);
+    }
+
+    if (beUser.leave_status === 'ON_LEAVE') {
+      if (!beUser.delegate_be_id) return null;
+      currentId = beUser.delegate_be_id;
+      continue;
+    }
+
+    return beUser.id;
+  }
+
+  return null;
+}
+
+/**
+ * Resolves the primary (pre-delegation) owner Billing Executive ID for an order.
+ * Prioritizes the live `billing_executive_id` of the assigned raiser or matched
+ * DistributorInstitution / User party over any stale `order.billing_executive_id`.
+ */
+export function resolveOrderPrimaryOwnerBEId(
   order: Order,
-  beId: string,
   allUsers: User[],
   allDistributors: DistributorInstitution[] = []
-): boolean {
-  if (!beId) return false;
-
-  // 1. Direct tag match on the order
-  if (order.billing_executive_id && order.billing_executive_id === beId) {
-    return true;
-  }
-
-  // 2. Check the creator / raiser user (CFS / Sales Executive / Distributor)
-  const creatorId = order.created_by_user_id || order.commission_agent_id;
-  if (creatorId) {
-    const creatorUser = allUsers.find((u) => u.id === creatorId);
-    if (creatorUser && creatorUser.billing_executive_id === beId) {
-      return true;
+): string | null {
+  // 1. Live Creator / Raiser user (CFS / Sales Executive / Distributor) matched by id / firestore_doc_id / user_code
+  const raiserCandidates = [order.commission_agent_id, order.created_by_user_id].filter(
+    (v): v is string => Boolean(v && String(v).trim())
+  );
+  for (const candidateId of raiserCandidates) {
+    const creatorUser = allUsers.find((u) => doesRaiserUserMatchIdentifier(u, candidateId));
+    if (creatorUser?.billing_executive_id && resolveEffectiveBEId(creatorUser.billing_executive_id, allUsers)) {
+      return creatorUser.billing_executive_id;
     }
   }
 
-  // 3. Check if order.retailer_id references a Distributor entity OR a mobile User profile with mapped BE
-  if (order.retailer_id) {
-    const matchedDistributor = allDistributors.find((d) => d.id === order.retailer_id);
-    if (matchedDistributor && matchedDistributor.billing_executive_id === beId) {
-      return true;
+  // 2. Live Distributor entity or User referenced by retailer_id / distributor_id / cfs_user_id / party_id
+  const partyCandidates = [
+    order.retailer_id,
+    order.distributor_id,
+    order.cfs_user_id,
+    order.party_id,
+  ].filter((v): v is string => Boolean(v && String(v).trim()));
+  for (const partyId of partyCandidates) {
+    const upperPartyId = partyId.trim().toUpperCase();
+    const matchedDistributor = allDistributors.find(
+      (d) => d.id === partyId || (Boolean(d.code) && d.code.trim().toUpperCase() === upperPartyId)
+    );
+    if (
+      matchedDistributor?.billing_executive_id &&
+      resolveEffectiveBEId(matchedDistributor.billing_executive_id, allUsers)
+    ) {
+      return matchedDistributor.billing_executive_id;
     }
-    const matchedUserByRetailerId = allUsers.find((u) => u.id === order.retailer_id);
-    if (matchedUserByRetailerId && matchedUserByRetailerId.billing_executive_id === beId) {
-      return true;
+    const matchedUserByPartyId = allUsers.find((u) => doesRaiserUserMatchIdentifier(u, partyId));
+    if (
+      matchedUserByPartyId?.billing_executive_id &&
+      resolveEffectiveBEId(matchedUserByPartyId.billing_executive_id, allUsers)
+    ) {
+      return matchedUserByPartyId.billing_executive_id;
     }
   }
 
-  // 4. Check matching by raiser / agent name if IDs were unpopulated
+  // 3. Fallback: direct tag stored on the order (only when neither raiser nor party has an active BE mapping)
+  if (order.billing_executive_id) {
+    return order.billing_executive_id;
+  }
+
+  // 4. Fallback: matching by raiser / agent name if IDs were unpopulated
   const checkName = (order.order_raiser_name || order.commission_agent_name || '').trim().toLowerCase();
   if (checkName) {
     const userByName = allUsers.find(
@@ -351,12 +421,52 @@ export function isOrderAssignedToBE(
         (u.role === 'COMMISSION_AGENT' || u.role === 'SALES_EXECUTIVE' || u.role === 'DISTRIBUTOR') &&
         u.name.toLowerCase() === checkName
     );
-    if (userByName && userByName.billing_executive_id === beId) {
-      return true;
+    if (userByName?.billing_executive_id) {
+      return userByName.billing_executive_id;
     }
   }
 
-  return false;
+  return null;
+}
+
+/**
+ * Returns absent (ON_LEAVE) Billing Executives whose desk currently resolves to coverBeId.
+ */
+export function getCoveredAbsentBEs(coverBeId: string | null | undefined, allUsers: User[]): User[] {
+  if (!coverBeId) return [];
+  const coverUser = allUsers.find((u) => doesUserMatchIdentifier(u, coverBeId));
+  const canonicalCoverId = coverUser?.id || coverBeId;
+  return allUsers.filter(
+    (u) =>
+      u.role === 'BILLING' &&
+      u.id !== canonicalCoverId &&
+      u.leave_status === 'ON_LEAVE' &&
+      resolveEffectiveBEId(u.id, allUsers) === canonicalCoverId
+  );
+}
+
+/**
+ * Checks whether an order belongs to a specific Billing Executive's active desk,
+ * following any ON_LEAVE delegation chain so an absent BE does not retain duplicate ownership.
+ * Supports matching both `id` and `firestore_doc_id`.
+ */
+export function isOrderAssignedToBE(
+  order: Order,
+  beId: string,
+  allUsers: User[],
+  allDistributors: DistributorInstitution[] = []
+): boolean {
+  if (!beId) return false;
+  const targetBeUser = allUsers.find((u) => doesUserMatchIdentifier(u, beId));
+  const canonicalTargetId = targetBeUser?.id || beId;
+  const ownerBeId = resolveOrderPrimaryOwnerBEId(order, allUsers, allDistributors);
+  if (!ownerBeId) return false;
+  const effectiveOwnerBeId = resolveEffectiveBEId(ownerBeId, allUsers);
+  if (!effectiveOwnerBeId) return false;
+  return (
+    effectiveOwnerBeId === canonicalTargetId ||
+    (Boolean(targetBeUser?.firestore_doc_id) && effectiveOwnerBeId === targetBeUser!.firestore_doc_id)
+  );
 }
 
 /**
@@ -368,9 +478,136 @@ export function isOrderUnassignedToAnyBE(
   allUsers: User[],
   allDistributors: DistributorInstitution[] = []
 ): boolean {
-  const activeBEs = allUsers.filter((u) => u.role === 'BILLING' && u.is_active !== false);
+  const activeBEs = allUsers.filter(
+    (u) => u.role === 'BILLING' && u.is_active !== false && u.leave_status !== 'ON_LEAVE'
+  );
   if (activeBEs.length === 0) return true;
-  return !activeBEs.some((be) => isOrderAssignedToBE(order, be.id, allUsers, allDistributors));
+  const ownerBeId = resolveOrderPrimaryOwnerBEId(order, allUsers, allDistributors);
+  const effectiveOwnerBeId = resolveEffectiveBEId(ownerBeId, allUsers);
+  if (!effectiveOwnerBeId) return true;
+  return !activeBEs.some((be) => doesUserMatchIdentifier(be, effectiveOwnerBeId));
+}
+
+/**
+ * Single Source of Truth selector: returns deduplicated orders mapped to beUserId's active desk
+ * (including any delegated absent BE desks). Returns [] if !beUserId.
+ */
+export function getMappedOrdersForBE(
+  beUserId: string | null | undefined,
+  orders: Order[],
+  users: User[],
+  distributors: DistributorInstitution[] = []
+): Order[] {
+  if (!beUserId) return [];
+  const seen = new Set<string>();
+  return (orders || []).filter((order) => {
+    if (!order?.id || seen.has(order.id)) return false;
+    const assigned = isOrderAssignedToBE(order, beUserId, users, distributors);
+    if (assigned) seen.add(order.id);
+    return assigned;
+  });
+}
+
+/**
+ * Returns the set of party IDs (retailers, distributors, raiser users) tied to a BE's mapped desk and orders.
+ */
+export function getMappedPartyIdsForBE(
+  beUserId: string | null | undefined,
+  mappedOrders: Order[],
+  users: User[],
+  distributors: DistributorInstitution[] = []
+): Set<string> {
+  const ids = new Set<string>();
+  if (!beUserId) return ids;
+
+  const beUser = (users || []).find((u) => doesUserMatchIdentifier(u, beUserId));
+  const canonicalBeId = beUser?.id || beUserId;
+
+  (mappedOrders || []).forEach((o) => {
+    if (o.retailer_id) ids.add(o.retailer_id);
+    if (o.commission_agent_id) ids.add(o.commission_agent_id);
+    if (o.created_by_user_id) ids.add(o.created_by_user_id);
+    if (o.cfs_user_id) ids.add(o.cfs_user_id);
+    if (o.distributor_id) ids.add(o.distributor_id);
+    if (o.party_id) ids.add(o.party_id);
+  });
+
+  (users || []).forEach((u) => {
+    if (
+      (u.role === 'COMMISSION_AGENT' || u.role === 'SALES_EXECUTIVE' || u.role === 'DISTRIBUTOR') &&
+      resolveEffectiveBEId(u.billing_executive_id, users) === canonicalBeId
+    ) {
+      ids.add(u.id);
+      if (u.firestore_doc_id) ids.add(u.firestore_doc_id);
+      if (u.user_code) ids.add(u.user_code);
+      if (u.distributor_id) ids.add(u.distributor_id);
+    }
+  });
+
+  (distributors || []).forEach((d) => {
+    if (resolveEffectiveBEId(d.billing_executive_id, users) === canonicalBeId) {
+      ids.add(d.id);
+      if (d.code) ids.add(d.code);
+    }
+  });
+
+  return ids;
+}
+
+/**
+ * Strictly returns invoices linked to mappedOrders OR mapped party IDs (retailer_id / cfs_user_id).
+ */
+export function getMappedInvoicesForBE(
+  invoices: Invoice[],
+  mappedOrders: Order[],
+  mappedPartyIds?: Set<string> | null
+): Invoice[] {
+  const mappedOrderIds = new Set((mappedOrders || []).map((o) => o.id).filter(Boolean));
+  const hasPartyIds = Boolean(mappedPartyIds && mappedPartyIds.size > 0);
+  if (mappedOrderIds.size === 0 && !hasPartyIds) return [];
+  return (invoices || []).filter((inv) => {
+    if (inv.order_id && mappedOrderIds.has(inv.order_id)) return true;
+    if (hasPartyIds) {
+      if (inv.retailer_id && mappedPartyIds!.has(inv.retailer_id)) return true;
+      const cfsUserId = (inv as Invoice & { cfs_user_id?: string | null }).cfs_user_id;
+      if (cfsUserId && mappedPartyIds!.has(cfsUserId)) return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * Strictly returns payments linked to mappedInvoices or mappedPartyIds.
+ */
+export function getMappedPaymentsForBE(
+  payments: Payment[],
+  mappedInvoices: Invoice[],
+  mappedPartyIds: Set<string>
+): Payment[] {
+  const mappedInvoiceIds = new Set((mappedInvoices || []).map((i) => i.id).filter(Boolean));
+  if (mappedInvoiceIds.size === 0 && mappedPartyIds.size === 0) return [];
+  return (payments || []).filter((p) => {
+    if (p.matched_invoice_id && mappedInvoiceIds.has(p.matched_invoice_id)) return true;
+    if (p.retailer_id && mappedPartyIds.has(p.retailer_id)) return true;
+    return false;
+  });
+}
+
+/**
+ * Strictly returns Credit Note / discount requests tied to mappedInvoices or raised by beUserId.
+ */
+export function getMappedCreditNoteRequestsForBE(
+  beUserId: string | null | undefined,
+  creditNoteRequests: CreditNoteRequest[],
+  mappedInvoices: Invoice[]
+): CreditNoteRequest[] {
+  if (!beUserId) return [];
+  const mappedInvoiceIds = new Set((mappedInvoices || []).map((i) => i.id).filter(Boolean));
+  return (creditNoteRequests || []).filter(
+    (req) =>
+      (req.invoice_id && mappedInvoiceIds.has(req.invoice_id)) ||
+      (req.requested_by_user_id && req.requested_by_user_id === beUserId)
+  );
 }
 
 /**

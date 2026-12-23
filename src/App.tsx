@@ -31,6 +31,7 @@ export default function App() {
 
   const [activeModule, setActiveModule] = useState<string>('home');
   const [reportInitialTab, setReportInitialTab] = useState<string | undefined>(undefined);
+  const [billingInitialOrderId, setBillingInitialOrderId] = useState<string | null>(null);
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isFirebaseOpen, setIsFirebaseOpen] = useState(false);
@@ -108,7 +109,7 @@ export default function App() {
   // Define module role permissions (strictly Web Portal roles + dual-platform DISPATCHER)
   const moduleRoleRules: Record<string, string[]> = {
     home: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'ACCOUNTANT', 'DISPATCHER'],
-    orders: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER'],
+    orders: ['ADMIN', 'SUB_ADMIN', 'ORDER_PUNCHER'],
     inventory: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER', 'DISPATCHER'],
     billing: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ACCOUNTANT'],
     credit: ['ADMIN', 'SUB_ADMIN', 'ACCOUNTANT'],
@@ -231,6 +232,10 @@ export default function App() {
                   {activeModule === 'home' && (
                     <HomeView
                       onNavigate={setActiveModule}
+                      onOpenBillingOrder={(orderId) => {
+                        setBillingInitialOrderId(orderId);
+                        setActiveModule('billing');
+                      }}
                       onOpenReportTab={(tabId) => {
                         setReportInitialTab(tabId);
                         setActiveModule('reports');
@@ -245,7 +250,12 @@ export default function App() {
 
                   {activeModule === 'inventory' && <InventoryTally />}
 
-                  {activeModule === 'billing' && <BillingInvoicing />}
+                  {activeModule === 'billing' && (
+                    <BillingInvoicing
+                      initialOrderId={billingInitialOrderId}
+                      onConsumeInitialOrder={() => setBillingInitialOrderId(null)}
+                    />
+                  )}
 
                   {activeModule === 'credit' && <CreditManagement />}
 

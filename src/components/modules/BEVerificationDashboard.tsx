@@ -142,6 +142,12 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
     return users.filter((u) => u.role === 'BILLING');
   }, [users]);
 
+  const activeAvailableBEs = useMemo(() => {
+    return billingExecutives.filter(
+      (u) => u.is_active !== false && u.leave_status !== 'ON_LEAVE'
+    );
+  }, [billingExecutives]);
+
   // Identify Commission Agents
   const commissionAgents = useMemo(() => {
     return users.filter((u) => u.role === 'COMMISSION_AGENT');
@@ -158,24 +164,23 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
   const canMutateOrderVerification = isBillingUser || isSupervisorRole;
 
   const defaultBEFilter = isBillingUser
-    ? (currentUser?.id || 'usr_billing_1')
+    ? (currentUser?.id || '')
     : 'ALL';
 
   const [selectedBEFilter, setSelectedBEFilter] = useState<string>(defaultBEFilter);
 
-  // Effective BE Desk Filter: If logged in as BE (like Ramesh Patil), force filter to their user ID
-  const effectiveBEDeskFilter = isBillingUser ? (currentUser?.id || 'usr_billing_1') : selectedBEFilter;
+  // Effective BE Desk Filter: If logged in as BE, strictly lock to their user ID (never fall back to another BE)
+  const effectiveBEDeskFilter = isBillingUser ? (currentUser?.id || '') : selectedBEFilter;
 
   // Current BE Profile & ID
   const selectedBEUser = useMemo(() => {
-    if (effectiveBEDeskFilter === 'ALL') return null;
+    if (!effectiveBEDeskFilter || effectiveBEDeskFilter === 'ALL') return null;
     return billingExecutives.find((u) => u.id === effectiveBEDeskFilter) || users.find((u) => u.id === effectiveBEDeskFilter);
   }, [effectiveBEDeskFilter, billingExecutives, users]);
 
   const effectiveCurrentBEId =
     selectedBEUser?.id ||
-    (isBillingUser ? currentUser?.id : billingExecutives[0]?.id || 'usr_billing_1') ||
-    'usr_billing_1';
+    (isBillingUser ? currentUser?.id || '' : activeAvailableBEs[0]?.id || '');
 
   const effectiveCurrentBEName =
     effectiveBEDeskFilter === 'ALL'
@@ -450,7 +455,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
   }, [activeAmendingOrder, amendedDraftLines]);
 
   // Submit Full Amended Approval (Persists updated items & totals to Firestore + Server)
-  const handleSubmitApproval = (e: React.FormEvent) => {
+  const handleSubmitApproval = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeAmendingOrder) return;
 
@@ -488,7 +493,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
     }));
 
     const approverBEId = activeAmendingOrder.billing_executive_id || effectiveCurrentBEId;
-    const res = verifyAndApproveOrderByBilling(
+    const res = await verifyAndApproveOrderByBilling(
       activeAmendingOrder.id,
       approverBEId,
       trimmedReason || 'Verified and approved after BE order review',
@@ -508,7 +513,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
   };
 
   // Direct Full Approval
-  const handleDirectFullApproval = (order: Order) => {
+  const handleDirectFullApproval = async (order: Order) => {
     if (!resolveOrderPrePoEditable(order.status)) {
       setReassignmentFeedback({
         type: 'error',
@@ -535,7 +540,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
           : 'Approved in Full';
 
       const approverBEId = order.billing_executive_id || effectiveCurrentBEId;
-      const res = verifyAndApproveOrderByBilling(
+      const res = await verifyAndApproveOrderByBilling(
         order.id,
         approverBEId,
         reason,
@@ -556,7 +561,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
   };
 
   // Confirm Approval from Invoicing Type Modal
-  const handleConfirmApprovalWithInvoicingType = () => {
+  const handleConfirmApprovalWithInvoicingType = async () => {
     if (!activeApprovingOrder || !selectedInvoicingTypeForApproval) return;
     if (!resolveOrderPrePoEditable(activeApprovingOrder.status)) {
       setReassignmentFeedback({
@@ -583,7 +588,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
         : 'Approved in Full';
 
     const approverBEId = activeApprovingOrder.billing_executive_id || effectiveCurrentBEId;
-    const res = verifyAndApproveOrderByBilling(
+    const res = await verifyAndApproveOrderByBilling(
       activeApprovingOrder.id,
       approverBEId,
       reason,
@@ -1378,7 +1383,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                             className={`${THEME_CLASSES.select} py-1 font-semibold cursor-pointer`}
                           >
                             <option value="">Select BE Desk...</option>
-                            {billingExecutives.map((be) => (
+                            {activeAvailableBEs.map((be) => (
                               <option key={be.id} value={be.id}>
                                 {be.name}
                               </option>
@@ -1401,7 +1406,36 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                               <strong className="text-fg-emphasized underline">
                                 {ord.order_invoicing_type === 'REGISTERED_GST' ? 'Registered GST' : 'Unregistered Cash'}
                               </strong>{' '}
-                              by BE {ord.verified_by_user_id || 'Desk'}
+                              {(() => {
+                                const verifierId = (ord.verified_by_user_id || '').trim();
+                                const matchedVerifier = verifierId
+                                  ? users.find(
+                                      (u) =>
+                                        u.id === verifierId ||
+                                        (u.firestore_doc_id && u.firestore_doc_id === verifierId)
+                                    )
+                                  : undefined;
+                                const displayVerifier = matchedVerifier?.name || verifierId || 'Desk';
+                                const isOtherActor = Boolean(
+                                  currentUser &&
+                                    verifierId &&
+                                    verifierId !== currentUser.id &&
+                                    verifierId !== currentUser.firestore_doc_id &&
+                                    (!matchedVerifier ||
+                                      matchedVerifier.name.trim().toLowerCase() !==
+                                        (currentUser.name || '').trim().toLowerCase())
+                                );
+                                return (
+                                  <>
+                                    by BE {displayVerifier}
+                                    {isOtherActor && (
+                                      <span className={`${THEME_CLASSES.badgeInfo} ml-2`}>
+                                        Actioned by: {displayVerifier}
+                                      </span>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </span>
                           </div>
                           <div className="flex items-center gap-2">
@@ -2080,7 +2114,7 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                     className={`w-full ${THEME_CLASSES.select}`}
                   >
                     <option value="">-- Leave Unchanged --</option>
-                    {billingExecutives.map((be) => (
+                    {activeAvailableBEs.map((be) => (
                       <option key={be.id} value={be.id}>
                         {be.name} ({be.role})
                       </option>

@@ -10,7 +10,9 @@ import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { resolveDisplayUserCode } from '../../utils/userCode';
 import { formatBestISTDateTime, formatHumanRole, sortNewestFirst } from '../../utils/dateFormat';
 import {
+  getMappedOrdersForBE,
   recalculateOrderInclusiveTax,
+  resolveEffectiveBEId,
   resolveLineTaxRate,
   resolveMasterInclusivePtr,
   resolveOrderPrePoEditable,
@@ -67,10 +69,14 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
     invoices = [],
     payments = [],
     activeTenantSettings,
+    activeRole,
     currentUser,
     verifyAndApproveOrderByBilling,
     setOrderInvoicingType,
   } = useAppStore();
+
+  const isBillingScoped = activeRole === 'BILLING';
+  const scopedBeId = isBillingScoped ? currentUser?.id || null : null;
 
   const [subView, setSubView] = useState<'ORDERS' | 'CLIENTS'>('ORDERS');
   const [searchQuery, setSearchQuery] = useState('');
@@ -95,16 +101,32 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
   const [amendingInvoicingType, setAmendingInvoicingType] = useState<OrderInvoicingType>('REGISTERED_GST');
   const [actionBanner, setActionBanner] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
 
-  // All Distributors & Institutions combined from distributors collection and any legacy accounts
+  // All Distributors & Institutions combined (strictly BE-scoped when activeRole === 'BILLING')
   const allDirectClients = useMemo(() => {
+    const mappedOrderRetailerIds = isBillingScoped
+      ? new Set(
+          getMappedOrdersForBE(scopedBeId, orders, users, distributors)
+            .map((o) => o.retailer_id)
+            .filter(Boolean)
+        )
+      : null;
+
     const list = [
-      ...(distributors || []),
-      ...(retailers || []).filter(
-        (r) =>
+      ...(distributors || []).filter((d) => {
+        if (!isBillingScoped) return true;
+        return resolveEffectiveBEId(d.billing_executive_id, users) === scopedBeId;
+      }),
+      ...(retailers || []).filter((r) => {
+        const isDirectParty =
           r.channel === 'DISTRIBUTOR' ||
           r.channel === 'INSTITUTIONAL' ||
-          (!r.beat_id && (r.beat_name?.toLowerCase().includes('institutional') || r.beat_name?.toLowerCase().includes('direct')))
-      ),
+          (!r.beat_id &&
+            (r.beat_name?.toLowerCase().includes('institutional') ||
+              r.beat_name?.toLowerCase().includes('direct')));
+        if (!isDirectParty) return false;
+        if (!isBillingScoped) return true;
+        return Boolean(mappedOrderRetailerIds?.has(r.id));
+      }),
     ];
     const seen = new Set<string>();
     return list.filter((c) => {
@@ -112,7 +134,7 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
       seen.add(c.id);
       return true;
     });
-  }, [distributors, retailers]);
+  }, [distributors, retailers, isBillingScoped, scopedBeId, orders, users]);
 
   // Filtered Distributors & Institutions list
   const directClients = useMemo(() => {
@@ -134,12 +156,15 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
     });
   }, [allDirectClients, filterSegment, searchQuery]);
 
-  // Direct Orders (Distributors & Institutions)
+  // Direct Orders (Distributors & Institutions — strictly BE-scoped when activeRole === 'BILLING')
   const directOrders = useMemo(() => {
     const directClientIds = new Set(allDirectClients.map((c) => c.id));
+    const baseOrders = isBillingScoped
+      ? getMappedOrdersForBE(scopedBeId, orders, users, distributors)
+      : orders;
 
     return sortNewestFirst(
-      orders.filter((o) => {
+      baseOrders.filter((o) => {
         const isDirect =
           o.is_direct_be_order ||
           o.channel === 'DISTRIBUTOR' ||
@@ -164,7 +189,7 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
         return true;
       })
     );
-  }, [orders, allDirectClients, filterSegment, searchQuery]);
+  }, [orders, allDirectClients, filterSegment, searchQuery, isBillingScoped, scopedBeId, users, distributors]);
 
   // Financial Metrics
   const totalDirectOrderValue = directOrders.reduce((sum, o) => sum + o.total_amount, 0);
@@ -355,7 +380,7 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
     });
   }, [activeAmendingOrder, amendedDraftLines]);
 
-  const handleSubmitApproval = (e: React.FormEvent) => {
+  const handleSubmitApproval = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeAmendingOrder) return;
 
@@ -398,7 +423,7 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
       users.find((u) => u.role === 'BILLING')?.id ||
       'usr_billing_1';
 
-    const res = verifyAndApproveOrderByBilling(
+    const res = await verifyAndApproveOrderByBilling(
       activeAmendingOrder.id,
       approverBEId,
       trimmedReason || 'Verified and approved after BE order review',

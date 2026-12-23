@@ -398,9 +398,21 @@ function runCfsMarginLedgerTests() {
   assert.equal(canApproveMarginPayout('COMMISSION_AGENT'), false);
   assert.equal(canDisburseMarginPayout('COMMISSION_AGENT'), false);
 
-  // 6. Explicit CFS Margin Rate Configuration Check
+  // 6. Explicit CFS Margin Rate Configuration Check (0% is valid; undefined/null/NaN are unconfigured)
   assert.equal(isCfsMarginRateConfigured(testCfs), true);
-  assert.equal(isCfsMarginRateConfigured({ ...testCfs, cfs_margin_rate_percent: 0, cfs_company_margin_rates: {} }), false);
+  assert.equal(isCfsMarginRateConfigured({ ...testCfs, cfs_margin_rate_percent: 0, cfs_company_margin_rates: {} }), true);
+  assert.equal(
+    isCfsMarginRateConfigured({ ...testCfs, cfs_margin_rate_percent: undefined, cfs_company_margin_rates: {} }),
+    false
+  );
+  assert.equal(
+    isCfsMarginRateConfigured({ ...testCfs, cfs_margin_rate_percent: null as unknown as number, cfs_company_margin_rates: {} }),
+    false
+  );
+  assert.equal(
+    isCfsMarginRateConfigured({ ...testCfs, cfs_margin_rate_percent: undefined, cfs_company_margin_rates: { comp_b: 0 } }, 'comp_b'),
+    true
+  );
   assert.equal(
     isCfsMarginRateConfigured({ ...testCfs, cfs_margin_rate_percent: 0, cfs_company_margin_rates: { comp_b: 3 } }, 'comp_b'),
     true

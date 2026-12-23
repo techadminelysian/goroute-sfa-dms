@@ -266,7 +266,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onComplete }
               </label>
               <input
                 type="text"
-                placeholder="e.g., MS Enterprises or Apex Global Logistics"
+                placeholder="e.g., Apex Global Logistics"
                 value={tenantName}
                 onChange={(e) => setTenantName(e.target.value)}
                 className={`${THEME_CLASSES.input} w-full text-sm`}

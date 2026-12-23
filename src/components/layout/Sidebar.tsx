@@ -2,7 +2,8 @@ import React from 'react';
 import { useAppStore } from '../../data/store';
 import { THEME_CLASSES } from '../../theme/tokens';
 import { UserRole } from '../../types';
-import { buildPartyCreditRecords, canApproveCreditNoteDiscount } from '../../utils/creditLedger';
+import { buildPartyCreditRecords, canApproveCreditNoteDiscount, DEFAULT_PARTY_CREDIT_LIMIT } from '../../utils/creditLedger';
+import { getMappedOrdersForBE } from '../../utils/caRoutingLogic';
 import {
   Home,
   ShoppingCart,
@@ -11,8 +12,7 @@ import {
   AlertTriangle,
   FileCheck2,
   BarChart3,
-  Settings,
-  CheckCircle2
+  Settings
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -29,6 +29,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     activeTenant,
     activeTenantSettings,
     activeRole = 'ADMIN',
+    currentUser,
     orders = [],
     claims = [],
     retailers = [],
@@ -42,8 +43,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const pendingOrdersCount = (orders || []).filter(
     (o) => o.status === 'PENDING_VERIFICATION' || o.status === 'PUNCHED'
   ).length;
-  const pendingDeliveryCount = (orders || []).filter(
-    (o) => o.status === 'CONFIRMED' || o.status === 'DISPATCHED'
+  const scopedDeliveryOrdersSource =
+    activeRole === 'BILLING'
+      ? getMappedOrdersForBE(currentUser?.id, orders, users, distributors)
+      : orders;
+  const pendingDeliveryCount = (scopedDeliveryOrdersSource || []).filter((o) =>
+    activeRole === 'BILLING'
+      ? o.status === 'CONFIRMED' ||
+        o.status === 'DISPATCHED' ||
+        o.status === 'PUNCHED_TO_PRINCIPAL' ||
+        o.status === 'PRINCIPAL_DISPATCHED' ||
+        o.status === 'APPROVED'
+      : o.status === 'CONFIRMED' || o.status === 'DISPATCHED'
   ).length;
   const flaggedClaimsCount = (claims || []).filter((c) => c.is_leakage_flagged || c.status === 'RAISED').length;
   const partyCreditRecords = buildPartyCreditRecords({
@@ -53,7 +64,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     orders,
     invoices,
     payments,
-    defaultCreditLimit: activeTenantSettings?.credit_limit_default ?? 50000,
+    defaultCreditLimit: activeTenantSettings?.credit_limit_default ?? DEFAULT_PARTY_CREDIT_LIMIT,
   });
   const overLimitPartiesCount = partyCreditRecords.filter(
     (p) => p.is_credit_blocked || p.fund_shortage > 0 || p.total_liability > p.credit_limit
@@ -81,7 +92,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'orders',
       label: 'Orders',
       icon: ShoppingCart,
-      allowedRoles: ['ADMIN', 'SUB_ADMIN', 'BILLING', 'ORDER_PUNCHER'],
+      allowedRoles: ['ADMIN', 'SUB_ADMIN', 'ORDER_PUNCHER'],
       badge: pendingOrdersCount > 0 ? `${pendingOrdersCount}` : null,
       badgeTone: 'bg-[#1E3A8A]/60 text-[#93C5FD] border-[#3B82F6]/40',
     },
@@ -146,7 +157,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 className="w-2 h-2 rounded-full shrink-0"
                 style={{ backgroundColor: activeTenant?.accent_color || '#2563EB' }}
               />
-              <span className="truncate">{activeTenant?.name || 'MS Enterprises'}</span>
+              <span className="truncate">{activeTenant?.name || 'Organization Workspace'}</span>
             </div>
             <div className="text-[11px] text-sidebar-icon flex items-center gap-1.5 mt-1">
               <span className="font-mono text-[10px] text-sidebar-fg bg-sidebar-bg border border-sidebar-border-subtle px-1.5 py-0.5 rounded">
@@ -207,21 +218,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Footer Info: Swappable Accounting Status */}
+      {/* Footer Info */}
       <div className="pt-3 border-t border-sidebar-border text-xs text-sidebar-icon">
-        <div className="p-2.5 rounded-lg bg-sidebar-surface border border-sidebar-border-subtle">
-          <div className="flex items-center justify-between text-[11px] font-medium text-sidebar-fg mb-1">
-            <span className="text-sidebar-icon">Sync Target:</span>
-            <span className="text-[10px] font-mono text-[#34D399] flex items-center gap-1 font-bold">
-              <CheckCircle2 size={11} />
-              {activeTenantSettings?.accounting_integration || 'ZOHO'}
-            </span>
-          </div>
-          <div className="text-[10px] text-sidebar-muted truncate">
-            Swappable accounting integration
-          </div>
-        </div>
-        <div className="mt-2 px-1 text-[10px] text-sidebar-muted text-center font-medium">
+        <div className="px-1 text-[10px] text-sidebar-muted text-center font-medium">
           GroPulse by Aixper Technologies
         </div>
       </div>
