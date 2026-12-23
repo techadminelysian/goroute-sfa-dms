@@ -1684,10 +1684,26 @@ async function startServer() {
       }
     }
 
+    const lineIssuedQty =
+      req.body?.line_issued_qty && typeof req.body.line_issued_qty === "object"
+        ? (req.body.line_issued_qty as Record<string, number>)
+        : undefined;
+    const shortDeliveryReason =
+      typeof req.body?.short_delivery_reason === "string"
+        ? req.body.short_delivery_reason.trim() || null
+        : null;
+    const excessDeliveryReason =
+      typeof req.body?.excess_delivery_reason === "string"
+        ? req.body.excess_delivery_reason.trim() || null
+        : null;
+
     const result = await createAtomicInvoiceInDb({
       invoice: invoicePayload,
       inlinePayment: inlinePaymentPayload,
       actorUser,
+      lineIssuedQty,
+      shortDeliveryReason,
+      excessDeliveryReason,
     });
 
     if (!result.success) {
@@ -1705,6 +1721,7 @@ async function startServer() {
       payment: result.payment ?? null,
       marginEntry: result.marginEntry ?? null,
       creditNoteRequest: result.creditNoteRequest ?? null,
+      stockLedgerEntries: result.stockLedgerEntries ?? [],
       pendingApproval: result.pendingApproval ?? false,
       requestId: result.requestId,
     });

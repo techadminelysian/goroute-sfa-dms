@@ -198,18 +198,13 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
             <div className="w-10 h-10 rounded-xl bg-brand-subtle border border-brand-border text-brand-fg flex items-center justify-center shrink-0">
               <Building2 size={20} />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="font-bold text-fg-emphasized text-base">
-                  Onboard Distributor / Institution
-                </h3>
-                <span className={THEME_CLASSES.badgeBrand}>
-                  BE Direct Client
-                </span>
-              </div>
-              <p className="text-xs text-fg-muted mt-0.5">
-                Standard FMCG commercial setup • Direct order punching without Commission Agent or Beat mapping
-              </p>
+            <div className="flex items-center gap-2">
+              <h3 className="font-bold text-fg-emphasized text-base">
+                Onboard Distributor / Institution
+              </h3>
+              <span className={THEME_CLASSES.badgeBrand}>
+                BE Direct Client
+              </span>
             </div>
           </div>
           <button
@@ -301,9 +296,6 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
                     <Building2 size={14} className={channel === 'DISTRIBUTOR' ? 'text-brand-fg' : 'text-fg-muted'} />
                     <span>Distributor / Super Stockist</span>
                   </div>
-                  <p className="text-[11px] text-fg-muted mt-1">
-                    B2B regional stockist, redistribution point, or wholesale agency.
-                  </p>
                 </button>
 
                 <button
@@ -319,9 +311,6 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
                     <Shield size={14} className={channel === 'INSTITUTIONAL' ? 'text-brand-fg' : 'text-fg-muted'} />
                     <span>Institutional Client</span>
                   </div>
-                  <p className="text-[11px] text-fg-muted mt-1">
-                    Hospitals, corporate canteens, hotels, armed forces mess, or educational bodies.
-                  </p>
                 </button>
               </div>
             </div>
@@ -553,9 +542,6 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
                     onChange={(e) => setCreditLimit(Number(e.target.value))}
                     className={`${THEME_CLASSES.input} w-full py-1.5 text-success-fg font-bold font-mono tabular-nums`}
                   />
-                  <p className="text-[10px] text-fg-subtle mt-0.5">
-                    Orders beyond this will trigger an advisory alert for Billing Executives.
-                  </p>
                 </div>
 
                 <div>
@@ -600,9 +586,6 @@ export const BEDistributorOnboardingModal: React.FC<BEDistributorOnboardingModal
                     </option>
                   ))}
                 </select>
-                <p className="text-[10px] text-fg-subtle mt-1">
-                  Orders placed by or for this distributor route directly to this Billing Executive&apos;s desk for order clearance and verification.
-                </p>
               </div>
             </div>
 

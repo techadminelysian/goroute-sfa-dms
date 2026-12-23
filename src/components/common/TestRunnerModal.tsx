@@ -35,10 +35,7 @@ export const TestRunnerModal: React.FC<{ isOpen: boolean; onClose: () => void }>
             <div className="p-2 bg-brand-subtle text-brand-fg rounded-xl border border-brand-border">
               <FileCheck size={20} />
             </div>
-            <div>
-              <h3 className="text-base font-bold text-fg-emphasized">CA-BE-DP Verification Test Suite</h3>
-              <p className="text-xs text-fg-muted">Positive &amp; Negative Scenario Test Automation</p>
-            </div>
+            <h3 className="text-base font-bold text-fg-emphasized">CA-BE-DP Verification Test Suite</h3>
           </div>
 
           <div className="flex items-center gap-2">

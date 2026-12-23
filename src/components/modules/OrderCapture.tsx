@@ -1,17 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useAppStore } from '../../data/store';
-import { Order, OrderChannel, OrderLine, OrderStatus, Retailer } from '../../types';
+import { Order, OrderChannel, OrderLine, Retailer } from '../../types';
 import { KPICard } from '../common/KPICard';
 import { PageHeader } from '../common/PageHeader';
 import { CompanyLogo } from '../common/CompanyLogo';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
 import { BEDistributorOrdersView } from './BEDistributorOrdersView';
-import { TablePagination, AllowedPageSize } from '../common/TablePagination';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
-import { resolveDisplayUserCode } from '../../utils/userCode';
 import {
   formatBestISTDateTime,
-  formatHumanRole,
   formatHumanStatus,
   formatISTDateTime,
   sortNewestFirst,
@@ -21,72 +18,48 @@ import {
   getMappedPartyIdsForBE,
   getOrderFinancialSummary,
   recalculateOrderInclusiveTax,
-  resolveEffectiveOrderSourceRole,
   resolveLineTaxRate,
   resolveOrderPrePoEditable,
 } from '../../utils/caRoutingLogic';
 import {
-  getDepotAvailableStockMap,
   evaluateOrdersAgainstDepotStock,
-  OrderDepotEvaluation,
+  computeNetPrincipalPoSkuPlan,
+  isOrderUnpunchedForCompany,
+  NetPrincipalPoSkuPlanItem,
 } from '../../utils/stockAvailability';
 import {
+  resolveDispatchPointIdForCompany,
   resolveOrderPrimaryDispatchPointId,
   UNMAPPED_DISPATCH_POINT_ID,
 } from '../../utils/dispatchRouting';
+import { getTodayISTDateString } from '../../utils/dispatchBatching';
 import {
   validateGSTIN,
   validatePhoneNumber,
   validateStoreName,
-  validateBeatRoute
 } from '../../utils/validators';
 import {
   ShoppingCart,
   Plus,
-  Search,
-  Filter,
   AlertTriangle,
   CheckCircle2,
   Clock,
-  Send,
   Building,
   Building2,
   UserCheck,
-  Tag,
   Download,
   FileSpreadsheet,
-  FileText,
-  Layers,
   Edit3,
   Eye,
-  CheckSquare,
-  AlertOctagon,
   Copy,
   ChevronDown,
   ChevronUp,
   FileCheck,
-  Share2,
   AlertCircle,
-  ShieldCheck,
   Truck,
   Lock,
   Warehouse,
-  GitBranch,
-  X
 } from 'lucide-react';
-
-interface AuditBatchLog {
-  id: string;
-  timestamp: string;
-  company_name: string;
-  company_code: string;
-  order_count: number;
-  sku_count: number;
-  total_quantity: number;
-  total_value: number;
-  exported_by: string;
-  file_name: string;
-}
 
 export const OrderCapture: React.FC = () => {
   const {
@@ -101,20 +74,14 @@ export const OrderCapture: React.FC = () => {
     orders: rawOrders,
     purchaseOrders,
     stockLedger,
-    workflowNotifications,
     users,
     currentUser,
-    addOrder,
     updateOrder,
-    updateOrderStatus,
     addPurchaseOrder,
     confirmOrdersFromDepotStock,
-    splitAndConfirmOrderFromDepotStock,
-    updatePurchaseOrderStatus,
-    verifyPORates,
-    markNotificationAsRead,
+    markOrdersCompanyPoCovered,
     addRetailer,
-    activeRole
+    activeRole,
   } = useAppStore();
 
   const isOrderPuncher = activeRole === 'ORDER_PUNCHER';
@@ -130,41 +97,14 @@ export const OrderCapture: React.FC = () => {
     : rawRetailers;
 
   // Active Sub-Tab
-  const [activeTab, setActiveTab] = useState<'REVIEW_QUEUE' | 'COMPANY_COMPILATION' | 'PRINCIPLE_POS' | 'AUDIT_LOGS' | 'MANUAL_ENTRY' | 'DISTRIBUTORS_INSTITUTIONS'>(
+  const [activeTab, setActiveTab] = useState<'COMPANY_COMPILATION' | 'PRINCIPLE_POS' | 'DISTRIBUTORS_INSTITUTIONS'>(
     activeRole === 'BILLING' ? 'DISTRIBUTORS_INSTITUTIONS' : 'COMPANY_COMPILATION'
   );
 
-  // Rate & Quantity Verification Gate Modal State
-  const [rateVerifyModal, setRateVerifyModal] = useState<{
-    company: any;
-    orders: Order[];
-    items: {
-      sku_id: string;
-      sku_code: string;
-      sku_name: string;
-      pack_size: string;
-      total_quantity: number;
-      master_landing_price: number;
-      store_avg_price: number;
-      total_landing_amount: number;
-      verified: boolean;
-    }[];
-  } | null>(null);
-
-  // Depot Stock Fast-Track & Partial Split Modal State
-  const [depotStockModal, setDepotStockModal] = useState<{
-    company: typeof companies[0];
-    eligibleOrders: Order[];
-    evaluations: Record<string, OrderDepotEvaluation>;
-  } | null>(null);
-
   const [poStatusFilter, setPoStatusFilter] = useState<string>('ALL');
 
-  // Compilation Scope Filter for Order Punchers (Verified by Billing / Cleared / All)
-  const [compilationStatusScope, setCompilationStatusScope] = useState<'VERIFIED_ONLY' | 'ALL_CLEARED' | 'ALL_INCL_PUNCHED'>('VERIFIED_ONLY');
-
-  // Expanded Company Accordion State
-  const [expandedCompanyId, setExpandedCompanyId] = useState<string | null>(null);
+  // Expanded Company-DP Accordion State
+  const [expandedGroupKey, setExpandedGroupKey] = useState<string | null>(null);
   const [poActionBanner, setPoActionBanner] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -172,28 +112,15 @@ export const OrderCapture: React.FC = () => {
   } | null>(null);
   const [modalFormError, setModalFormError] = useState<string | null>(null);
 
-  // Filters
-  const [filterChannel, setFilterChannel] = useState<string>('ALL');
-  const [filterCompany, setFilterCompany] = useState<string>('ALL');
-  const [filterAgent, setFilterAgent] = useState<string>('ALL');
-  const [filterStatus, setFilterStatus] = useState<string>('ALL');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [compilationDate, setCompilationDate] = useState<string>(new Date().toISOString().split('T')[0]);
-  const [reviewQueuePage, setReviewQueuePage] = useState<number>(1);
-  const [reviewQueuePageSize, setReviewQueuePageSize] = useState<AllowedPageSize>(20);
+  const [compilationDate, setCompilationDate] = useState<string>(() => getTodayISTDateString());
 
   // Modal States
   const [isAddRetailerOpen, setIsAddRetailerOpen] = useState(false);
-  const [flaggingOrder, setFlaggingOrder] = useState<Order | null>(null);
-  const [flagReason, setFlagReason] = useState('');
 
   // Selected Order for Detail / Edit
   const [selectedOrderForDetail, setSelectedOrderForDetail] = useState<Order | null>(null);
   const [isEditMode, setIsEditMode] = useState(false);
   const [editLines, setEditLines] = useState<{ sku_id: string; quantity: number; unit_price: number }[]>([]);
-
-  // Audit Logs State (session exports only)
-  const [auditLogs, setAuditLogs] = useState<AuditBatchLog[]>([]);
 
   // New Retailer Form State
   const [onboardedStoreSuccess, setOnboardedStoreSuccess] = useState<Retailer | null>(null);
@@ -227,89 +154,126 @@ export const OrderCapture: React.FC = () => {
     );
   };
 
-  // Helper to filter orders for Company Compilation
-  const getCompanyCompilationOrders = (comp: typeof companies[0]) => {
-    return orders.filter((o) => {
-      const matchesCompany =
+  // Section 1: VERIFIED / VERIFIED_BY_BILLING orders with 100% unreserved warehouse stock ready
+  const warehouseCandidateOrders = sortNewestFirst(
+    orders.filter(
+      (o) =>
+        (o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING') &&
+        !(o.po_punched_company_ids && o.po_punched_company_ids.length > 0)
+    )
+  );
+  const depotEvals = evaluateOrdersAgainstDepotStock(
+    warehouseCandidateOrders,
+    'ALL',
+    stockLedger,
+    rawOrders,
+    skus,
+    companies
+  );
+  const warehouseReadyOrders = warehouseCandidateOrders.filter(
+    (o) => depotEvals[o.id]?.status === 'FULL_STOCK'
+  );
+
+  // Section 2: Unconfirmed VERIFIED / VERIFIED_BY_BILLING / unpunched PO_GENERATED orders ONLY
+  const unconfirmedPoEligibleOrders = orders.filter(
+    (o) =>
+      o.status === 'VERIFIED' ||
+      o.status === 'VERIFIED_BY_BILLING' ||
+      o.status === 'PO_GENERATED'
+  );
+
+  const getOrderBrandLabel = (ord: Order): string => {
+    const compCodes = Array.from(
+      new Set(
+        (ord.lines || [])
+          .map((l) => {
+            const cId = l.company_id || getCompanyForSku(l.sku_id)?.id;
+            return companies.find((c) => c.id === cId)?.code || '';
+          })
+          .filter(Boolean)
+      )
+    );
+    if (compCodes.length === 0) {
+      return companies.find((c) => c.id === ord.company_id)?.code || ord.company_id || 'MULTI';
+    }
+    return compCodes.join(', ');
+  };
+
+  interface CompanyDispatchGroup {
+    groupKey: string;
+    company: typeof companies[0];
+    dispatchPointId: string;
+    dispatchPointName: string;
+    orders: Order[];
+    planItems: NetPrincipalPoSkuPlanItem[];
+    totalDemandQty: number;
+    totalNetPoQty: number;
+    totalNetPoValue: number;
+  }
+
+  const companyDpGroups: CompanyDispatchGroup[] = [];
+  const visibleOrderIds = new Set(unconfirmedPoEligibleOrders.map((o) => o.id));
+
+  companies.forEach((comp) => {
+    const compEligibleOrders = unconfirmedPoEligibleOrders.filter((o) => {
+      const matchesComp =
         o.company_id === comp.id ||
         (o.company_ids && o.company_ids.includes(comp.id)) ||
         (o.lines && o.lines.some((l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id));
-
-      if (!matchesCompany) return false;
-
-      if (compilationStatusScope === 'VERIFIED_ONLY') {
-        return o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING';
-      } else if (compilationStatusScope === 'ALL_CLEARED') {
-        return (
-          o.status === 'VERIFIED' ||
-          o.status === 'VERIFIED_BY_BILLING' ||
-          o.status === 'CONFIRMED' ||
-          o.status === 'APPROVED' ||
-          o.status === 'INVOICED' ||
-          o.status === 'PUNCHED_TO_PRINCIPAL'
-        );
-      } else {
-        return o.status !== 'FLAGGED' && o.status !== 'CANCELLED';
-      }
+      return matchesComp && isOrderUnpunchedForCompany(o, comp.id);
     });
-  };
+    if (compEligibleOrders.length === 0) return;
 
-  // Filtered Orders Queue for Tab 1
-  const filteredOrders = sortNewestFirst(
-    orders.filter((o) => {
-      if (filterChannel !== 'ALL' && o.channel !== filterChannel) return false;
-      if (filterCompany !== 'ALL') {
-        const matchesComp =
-          o.company_id === filterCompany ||
-          (o.company_ids && o.company_ids.includes(filterCompany)) ||
-          (o.lines && o.lines.some((l) => l.company_id === filterCompany || getCompanyForSku(l.sku_id)?.id === filterCompany));
-        if (!matchesComp) return false;
-      }
-      if (filterAgent !== 'ALL') {
-        const matchesAgent =
-          o.commission_agent_id === filterAgent ||
-          o.created_by_user_id === filterAgent ||
-          (o.commission_agent_name && o.commission_agent_name.toLowerCase().includes(filterAgent.toLowerCase()));
-        if (!matchesAgent) return false;
-      }
-      if (filterStatus !== 'ALL' && o.status !== filterStatus) return false;
-      if (searchQuery) {
-        const q = searchQuery.toLowerCase();
-        return (
-          o.order_number.toLowerCase().includes(q) ||
-          o.retailer_name_raw.toLowerCase().includes(q) ||
-          o.beat_name.toLowerCase().includes(q) ||
-          (o.commission_agent_name && o.commission_agent_name.toLowerCase().includes(q)) ||
-          (o.exception_comment && o.exception_comment.toLowerCase().includes(q))
-        );
-      }
-      return true;
-    })
-  );
+    const compDpId = resolveDispatchPointIdForCompany(comp.id, companies, dispatchPoints);
+    const ordersByDp = new Map<string, Order[]>();
+    compEligibleOrders.forEach((ord) => {
+      const dpId =
+        compDpId !== UNMAPPED_DISPATCH_POINT_ID
+          ? compDpId
+          : ord.dispatch_point_id || resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints);
+      const list = ordersByDp.get(dpId) || [];
+      list.push(ord);
+      ordersByDp.set(dpId, list);
+    });
 
-  const totalReviewQueuePages = Math.max(1, Math.ceil(filteredOrders.length / reviewQueuePageSize));
-  const safeReviewQueuePage = Math.min(reviewQueuePage, totalReviewQueuePages);
-  const paginatedReviewOrders = filteredOrders.slice(
-    (safeReviewQueuePage - 1) * reviewQueuePageSize,
-    safeReviewQueuePage * reviewQueuePageSize
-  );
+    ordersByDp.forEach((grpOrders, dpId) => {
+      const grpOrderSet = new Set(grpOrders.map((o) => o.id));
+      const planItems = computeNetPrincipalPoSkuPlan({
+        orders: rawOrders,
+        companies,
+        skus,
+        dispatchPoints,
+        stockLedger,
+        companyId: comp.id,
+        dispatchPointId: dpId,
+      }).filter((p) => p.linkedOrderIds.some((id) => visibleOrderIds.has(id) && grpOrderSet.has(id)));
 
-  useEffect(() => {
-    if (reviewQueuePage > totalReviewQueuePages) {
-      setReviewQueuePage(1);
-    }
-  }, [reviewQueuePage, totalReviewQueuePages]);
+      if (planItems.length === 0) return;
+      const dpObj = dispatchPoints.find((d) => d.id === dpId);
+      const dpName =
+        dpObj?.name ||
+        (dpId === UNMAPPED_DISPATCH_POINT_ID ? 'Unmapped Dispatch Point' : dpId);
 
-  // KPI Calculations
-  const totalCapturedCount = orders.length;
-  const pendingReviewCount = orders.filter((o) => o.status === 'PUNCHED' || o.status === 'PENDING_VERIFICATION').length;
-  const verifiedByBillingCount = orders.filter(
-    (o) => o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING'
+      companyDpGroups.push({
+        groupKey: `${comp.id}::${dpId}`,
+        company: comp,
+        dispatchPointId: dpId,
+        dispatchPointName: dpName,
+        orders: grpOrders,
+        planItems,
+        totalDemandQty: planItems.reduce((s, p) => s + p.totalVerifiedDemand, 0),
+        totalNetPoQty: planItems.reduce((s, p) => s + p.netPoQuantity, 0),
+        totalNetPoValue: planItems.reduce((s, p) => s + p.netPoLandingValue, 0),
+      });
+    });
+  });
+
+  // KPI Calculations (accurate post-warehouse-split counts)
+  const warehouseReadyCount = warehouseReadyOrders.length;
+  const verifiedPendingPoCount = unconfirmedPoEligibleOrders.filter((o) =>
+    companies.some((c) => isOrderUnpunchedForCompany(o, c.id))
   ).length;
-  const clearedCount = orders.filter((o) =>
-    ['VERIFIED', 'VERIFIED_BY_BILLING', 'CONFIRMED', 'APPROVED', 'INVOICED', 'PUNCHED_TO_PRINCIPAL'].includes(o.status)
-  ).length;
-  const flaggedCount = orders.filter((o) => o.status === 'FLAGGED' || o.has_below_cost_lines).length;
+  const totalNetPoUnitsAll = companyDpGroups.reduce((s, g) => s + g.totalNetPoQty, 0);
   const distributorOrdersCount = orders.filter(
     (o) =>
       o.is_direct_be_order ||
@@ -317,101 +281,45 @@ export const OrderCapture: React.FC = () => {
       o.channel === 'INSTITUTIONAL' ||
       !o.commission_agent_id
   ).length;
-  const totalValueSum = orders.reduce((sum, o) => sum + o.total_amount, 0);
 
-  // Filtered Value (calculating filtered company portion if specific company filter is applied)
-  const filteredValueSum = filteredOrders.reduce((sum, o) => {
-    if (filterCompany !== 'ALL') {
-      const compLines = (o.lines || []).filter(
-        (l) => l.company_id === filterCompany || getCompanyForSku(l.sku_id)?.id === filterCompany
-      );
-      return sum + compLines.reduce((s, l) => s + l.total, 0);
-    }
-    return sum + o.total_amount;
-  }, 0);
-
-  // Quick Action Handlers
-  const handleMarkCleared = (orderId: string) => {
-    updateOrderStatus(orderId, 'CLEARED');
-  };
-
-  const handleSaveFlag = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!flaggingOrder) return;
-    updateOrder(flaggingOrder.id, {
-      status: 'FLAGGED',
-      exception_flag: 'SANITY_EXCEPTION',
-      exception_comment: flagReason || 'Order flagged during sanity check by Order Puncher.',
-    });
-    setFlaggingOrder(null);
-    setFlagReason('');
-  };
-
-  // 1. EXPORT CONSOLIDATED SKU PRIMARY PO CSV FOR A COMPANY
-  const handleExportCompanyCsv = (comp: typeof companies[0], companyOrders: Order[]) => {
-    if (companyOrders.length === 0) {
-      setPoActionBanner({ type: 'error', text: `No verified orders available to export for ${comp.name}.` });
+  // 1. DOWNLOAD NET PO CSV FOR A (COMPANY x DISPATCH POINT) GROUP
+  const handleExportCompanyGroupCsv = (grp: CompanyDispatchGroup) => {
+    if (grp.planItems.length === 0) {
+      setPoActionBanner({ type: 'error', text: `No verified Net PO items for ${grp.company.name}.` });
       return;
     }
-
-    // Aggregate SKU wise
-    const skuMap: Record<
-      string,
-      { code: string; name: string; pack: string; quantity: number; unit_price: number; total: number }
-    > = {};
-
-    companyOrders.forEach((o) => {
-      const compLines = (o.lines || []).filter(
-        (l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id
-      );
-      compLines.forEach((l) => {
-        const skuObj = skus.find((s) => s.id === l.sku_id);
-        if (!skuMap[l.sku_id]) {
-          skuMap[l.sku_id] = {
-            code: skuObj?.code || 'SKU-00',
-            name: l.sku_name,
-            pack: skuObj?.pack_size || '1x12',
-            quantity: 0,
-            unit_price: l.unit_price,
-            total: 0,
-          };
-        }
-        skuMap[l.sku_id].quantity += l.quantity;
-        skuMap[l.sku_id].total += l.total;
-      });
-    });
-
-    const rows = Object.values(skuMap);
-    const totalQtySum = rows.reduce((s, r) => s + r.quantity, 0);
-    const totalValSum = rows.reduce((s, r) => s + r.total, 0);
 
     const headers = [
       'Company Code',
       'Company Name',
+      'Dispatch Point',
       'SKU Code',
       'Product Description',
       'Pack Size',
-      'Consolidated Qty (Pcs)',
-      'Unit Rate (INR)',
-      'Total Gross Value (INR)',
+      'Verified Order Qty (Pcs)',
+      'Leftover Warehouse Stock (Pcs)',
+      'Net PO Qty (Pcs)',
+      'Rate (INR)',
+      'Net PO Value (INR)',
       'Batch Date',
-      'Billing Status'
     ];
 
     const csvLines = [
       headers.join(','),
-      ...rows.map((r) =>
+      ...grp.planItems.map((item) =>
         [
-          `"${comp.code}"`,
-          `"${comp.name.replace(/"/g, '""')}"`,
-          `"${r.code}"`,
-          `"${r.name.replace(/"/g, '""')}"`,
-          `"${r.pack}"`,
-          r.quantity,
-          r.unit_price,
-          r.total,
+          `"${grp.company.code}"`,
+          `"${grp.company.name.replace(/"/g, '""')}"`,
+          `"${grp.dispatchPointName.replace(/"/g, '""')}"`,
+          `"${item.skuCode}"`,
+          `"${item.skuName.replace(/"/g, '""')}"`,
+          `"${item.packSize}"`,
+          item.totalVerifiedDemand,
+          item.leftoverAvailable,
+          item.netPoQuantity,
+          item.landingPrice,
+          item.netPoLandingValue,
           `"${compilationDate}"`,
-          '"VERIFIED_BY_BILLING"'
         ].join(',')
       ),
     ];
@@ -420,178 +328,61 @@ export const OrderCapture: React.FC = () => {
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    const filename = `${comp.code}_Verified_Primary_PO_${compilationDate}.csv`;
+    const safeDp = grp.dispatchPointName.replace(/[^A-Za-z0-9_-]/g, '_');
+    const filename = `${grp.company.code}_${safeDp}_Net_PO_${compilationDate}.csv`;
 
     link.setAttribute('href', url);
     link.setAttribute('download', filename);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-
-    // Record Audit Log (PO CSV export does not bypass Principal PO submission)
-    const newLog: AuditBatchLog = {
-      id: `log_${Date.now()}`,
-      timestamp: new Date().toLocaleString(),
-      company_name: comp.name,
-      company_code: comp.code,
-      order_count: companyOrders.length,
-      sku_count: rows.length,
-      total_quantity: totalQtySum,
-      total_value: totalValSum,
-      exported_by: 'Order Puncher (Verified PO Export)',
-      file_name: filename,
-    };
-    setAuditLogs([newLog, ...auditLogs]);
+    URL.revokeObjectURL(url);
 
     setPoActionBanner({
       type: 'success',
-      text: `Generated and downloaded ${filename} (${companyOrders.length} store orders) for ${comp.name}. Click "Submit Principal PO" to transition orders to CONFIRMED.`,
+      text: `Downloaded ${filename} (${grp.orders.length} store order(s), Net PO: ${grp.totalNetPoQty.toLocaleString()} pcs).`,
     });
   };
 
-  // 2. EXPORT STORE-WISE ITEMIZED LINES CSV FOR A COMPANY
-  const handleExportStoreWiseCsv = (comp: typeof companies[0], companyOrders: Order[]) => {
-    if (companyOrders.length === 0) {
-      setPoActionBanner({ type: 'error', text: `No verified store orders available to export for ${comp.name}.` });
-      return;
-    }
-
-    const headers = [
-      'Company Code',
-      'Company Name',
-      'Order Number',
-      'Order Date',
-      'Order Status',
-      'Channel',
-      'Beat Name',
-      'Retailer Outlet Name',
-      'Retailer GSTIN',
-      'SKU Code',
-      'SKU Description',
-      'Quantity',
-      'Unit Price (INR)',
-      'Line Total (INR)',
-      'Below Cost Scheme'
-    ];
-
-    const rows: string[] = [];
-
-    companyOrders.forEach((o) => {
-      const ret = retailers.find((r) => r.id === o.retailer_id);
-      const gstin = ret?.gstin || 'URP';
-      const compLines = (o.lines || []).filter(
-        (l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id
-      );
-      compLines.forEach((l) => {
-        const skuObj = skus.find((s) => s.id === l.sku_id);
-        rows.push(
-          [
-            `"${comp.code}"`,
-            `"${comp.name.replace(/"/g, '""')}"`,
-            `"${o.order_number}"`,
-            `"${o.order_date}"`,
-            `"${o.status}"`,
-            `"${o.channel}"`,
-            `"${o.beat_name.replace(/"/g, '""')}"`,
-            `"${o.retailer_name_raw.replace(/"/g, '""')}"`,
-            `"${gstin}"`,
-            `"${skuObj?.code || 'SKU-00'}"`,
-            `"${l.sku_name.replace(/"/g, '""')}"`,
-            l.quantity,
-            l.unit_price,
-            l.total,
-            `"${l.is_below_cost ? 'YES' : 'NO'}"`
-          ].join(',')
-        );
-      });
-    });
-
-    const csvContent = [headers.join(','), ...rows].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    const filename = `${comp.code}_Detailed_Store_Orders_${compilationDate}.csv`;
-
-    link.setAttribute('href', url);
-    link.setAttribute('download', filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    setPoActionBanner({ type: 'success', text: `Exported itemized store orders file ${filename} for ${comp.name}.` });
-  };
-
-  // 3. EXPORT ALL COMPANIES MASTER CONSOLIDATED SUMMARY PO CSV
+  // 2. EXPORT ALL-COMPANY NET PO CSV (Strictly unconfirmed VERIFIED / VERIFIED_BY_BILLING / unpunched PO_GENERATED)
   const handleExportAllCompaniesMasterCsv = () => {
-    const allVerifiedOrders = orders.filter((o) =>
-      o.status === 'VERIFIED_BY_BILLING' || o.status === 'APPROVED' || o.status === 'CLEARED' || o.status === 'INVOICED'
-    );
-
-    if (allVerifiedOrders.length === 0) {
-      setPoActionBanner({ type: 'error', text: 'No verified orders found across any principal company.' });
+    if (companyDpGroups.length === 0) {
+      setPoActionBanner({ type: 'error', text: 'No unconfirmed verified orders require a Principal PO.' });
       return;
     }
 
     const headers = [
       'Principal Company Code',
       'Principal Company Name',
+      'Dispatch Point',
       'SKU Code',
       'Product Description',
       'Pack Size',
-      'Consolidated Qty (Pcs)',
-      'Unit Rate (INR)',
-      'Total Value (INR)',
-      'Verified Store Orders Count'
+      'Verified Order Qty (Pcs)',
+      'Leftover Warehouse Stock (Pcs)',
+      'Net PO Qty (Pcs)',
+      'Rate (INR)',
+      'Net PO Value (INR)',
+      'Verified Store Orders Count',
     ];
 
     const masterRows: string[] = [];
-
-    companies.forEach((comp) => {
-      const compOrders = allVerifiedOrders.filter((o) =>
-        o.company_id === comp.id ||
-        (o.company_ids && o.company_ids.includes(comp.id)) ||
-        (o.lines && o.lines.some((l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id))
-      );
-      if (compOrders.length === 0) return;
-
-      const skuMap: Record<
-        string,
-        { code: string; name: string; pack: string; quantity: number; unit_price: number; total: number }
-      > = {};
-
-      compOrders.forEach((o) => {
-        const compLines = (o.lines || []).filter(
-          (l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id
-        );
-        compLines.forEach((l) => {
-          const skuObj = skus.find((s) => s.id === l.sku_id);
-          if (!skuMap[l.sku_id]) {
-            skuMap[l.sku_id] = {
-              code: skuObj?.code || 'SKU-00',
-              name: l.sku_name,
-              pack: skuObj?.pack_size || '1x12',
-              quantity: 0,
-              unit_price: l.unit_price,
-              total: 0,
-            };
-          }
-          skuMap[l.sku_id].quantity += l.quantity;
-          skuMap[l.sku_id].total += l.total;
-        });
-      });
-
-      Object.values(skuMap).forEach((r) => {
+    companyDpGroups.forEach((grp) => {
+      grp.planItems.forEach((item) => {
         masterRows.push(
           [
-            `"${comp.code}"`,
-            `"${comp.name.replace(/"/g, '""')}"`,
-            `"${r.code}"`,
-            `"${r.name.replace(/"/g, '""')}"`,
-            `"${r.pack}"`,
-            r.quantity,
-            r.unit_price,
-            r.total,
-            compOrders.length
+            `"${grp.company.code}"`,
+            `"${grp.company.name.replace(/"/g, '""')}"`,
+            `"${grp.dispatchPointName.replace(/"/g, '""')}"`,
+            `"${item.skuCode}"`,
+            `"${item.skuName.replace(/"/g, '""')}"`,
+            `"${item.packSize}"`,
+            item.totalVerifiedDemand,
+            item.leftoverAvailable,
+            item.netPoQuantity,
+            item.landingPrice,
+            item.netPoLandingValue,
+            grp.orders.length,
           ].join(',')
         );
       });
@@ -601,136 +392,129 @@ export const OrderCapture: React.FC = () => {
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    const filename = `ALL_PRINCIPAL_COMPANIES_VERIFIED_PRIMARY_PO_${compilationDate}.csv`;
+    const filename = `ALL_COMPANY_NET_PO_${compilationDate}.csv`;
 
     link.setAttribute('href', url);
     link.setAttribute('download', filename);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
 
-    setPoActionBanner({ type: 'success', text: `Master All-Companies Verified Orders PO (${filename}) generated successfully.` });
+    setPoActionBanner({ type: 'success', text: `Exported ${filename} across ${companyDpGroups.length} company group(s).` });
   };
 
-  // 4. EXPORT ALL COMPANIES MASTER DETAILED STORE LINES CSV
+  // 3. EXPORT STORE-WISE BREAKDOWN CSV (Strictly unconfirmed VERIFIED / VERIFIED_BY_BILLING / unpunched PO_GENERATED)
   const handleExportAllCompaniesDetailedCsv = () => {
-    const allVerifiedOrders = orders.filter((o) =>
-      o.status === 'VERIFIED_BY_BILLING' || o.status === 'APPROVED' || o.status === 'CLEARED' || o.status === 'INVOICED'
-    );
-
-    if (allVerifiedOrders.length === 0) {
-      setPoActionBanner({ type: 'error', text: 'No verified store orders found across any principal company.' });
-      return;
-    }
-
+    const eligibleLines: string[] = [];
     const headers = [
       'Company Code',
       'Company Name',
+      'Dispatch Point',
       'Order Number',
       'Order Date',
       'Status',
       'Channel',
       'Beat Name',
-      'Retailer Outlet Name',
-      'Retailer GSTIN',
+      'Party / Store Name',
+      'GSTIN',
       'SKU Code',
       'SKU Description',
-      'Quantity',
+      'Verified Qty',
       'Unit Price (INR)',
-      'Total (INR)'
+      'Total (INR)',
     ];
 
-    const masterRows: string[] = [];
-
-    allVerifiedOrders.forEach((o) => {
-      const ret = retailers.find((r) => r.id === o.retailer_id);
-      const gstin = ret?.gstin || 'URP';
-
-      (o.lines || []).forEach((l) => {
-        const skuObj = skus.find((s) => s.id === l.sku_id);
-        const comp = companies.find((c) => c.id === l.company_id) || getCompanyForSku(l.sku_id) || companies.find((c) => c.id === o.company_id);
-        const compCode = comp?.code || 'COMP';
-        const compName = comp?.name || 'Company';
-
-        masterRows.push(
-          [
-            `"${compCode}"`,
-            `"${compName.replace(/"/g, '""')}"`,
-            `"${o.order_number}"`,
-            `"${o.order_date}"`,
-            `"${o.status}"`,
-            `"${o.channel}"`,
-            `"${o.beat_name.replace(/"/g, '""')}"`,
-            `"${o.retailer_name_raw.replace(/"/g, '""')}"`,
-            `"${gstin}"`,
-            `"${skuObj?.code || 'SKU-00'}"`,
-            `"${l.sku_name.replace(/"/g, '""')}"`,
-            l.quantity,
-            l.unit_price,
-            l.total
-          ].join(',')
-        );
+    companyDpGroups.forEach((grp) => {
+      grp.orders.forEach((o) => {
+        const ret = retailers.find((r) => r.id === o.retailer_id);
+        const gstin = ret?.gstin || 'URP';
+        (o.lines || []).forEach((l) => {
+          const lineCompId = l.company_id || getCompanyForSku(l.sku_id)?.id || (o.company_id !== 'MULTI' ? o.company_id : '');
+          if (lineCompId !== grp.company.id) return;
+          const skuObj = skus.find((s) => s.id === l.sku_id);
+          const qty = Number(l.verified_quantity ?? l.quantity) || 0;
+          eligibleLines.push(
+            [
+              `"${grp.company.code}"`,
+              `"${grp.company.name.replace(/"/g, '""')}"`,
+              `"${grp.dispatchPointName.replace(/"/g, '""')}"`,
+              `"${o.order_number}"`,
+              `"${o.order_date}"`,
+              `"${o.status}"`,
+              `"${o.channel}"`,
+              `"${(o.beat_name || '').replace(/"/g, '""')}"`,
+              `"${(o.retailer_name_raw || '').replace(/"/g, '""')}"`,
+              `"${gstin}"`,
+              `"${skuObj?.code || 'SKU-00'}"`,
+              `"${(l.sku_name || '').replace(/"/g, '""')}"`,
+              qty,
+              l.unit_price,
+              l.total,
+            ].join(',')
+          );
+        });
       });
     });
 
-    const csvContent = [headers.join(','), ...masterRows].join('\n');
+    if (eligibleLines.length === 0) {
+      setPoActionBanner({ type: 'error', text: 'No unconfirmed verified store order lines available for PO breakdown export.' });
+      return;
+    }
+
+    const csvContent = [headers.join(','), ...eligibleLines].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    const filename = `ALL_COMPANIES_STORE_WISE_VERIFIED_LINES_${compilationDate}.csv`;
+    const filename = `NET_PO_STORE_WISE_BREAKDOWN_${compilationDate}.csv`;
 
     link.setAttribute('href', url);
     link.setAttribute('download', filename);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
 
-    setPoActionBanner({ type: 'success', text: `Exported Master Store-Wise Verified Lines CSV (${filename}) successfully.` });
+    setPoActionBanner({ type: 'success', text: `Exported Store-Wise Breakdown (${filename}) with ${eligibleLines.length} line(s).` });
   };
 
-  // 6. SUBMIT CONSOLIDATED BATCH AS PRINCIPLE PO -> TRANSITION TO CONFIRMED
-  const handleMarkAsPunchedToPrincipal = (comp: typeof companies[0], companyOrders: Order[]) => {
-    const eligibleOrders = companyOrders.filter(
-      (o) => o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING'
-    );
+  // 4. SUBMIT PRINCIPAL PO FOR A (COMPANY x DISPATCH POINT) GROUP
+  const submitNetPrincipalPoForGroup = (grp: CompanyDispatchGroup) => {
+    const { company: comp, dispatchPointId: dpId, dispatchPointName: dpName, orders: grpOrders, planItems } = grp;
+    const eligibleOrders = grpOrders.filter((o) => isOrderUnpunchedForCompany(o, comp.id));
     if (eligibleOrders.length === 0) {
-      setPoActionBanner({ type: 'error', text: `No VERIFIED orders available to submit Principal PO for ${comp.name}.` });
+      setPoActionBanner({
+        type: 'error',
+        text: `No unpunched VERIFIED orders ready to submit Principal PO for ${comp.name}.`,
+      });
       return;
     }
 
-    const skuQtyMap: Record<string, { sku_id: string; code: string; name: string; pack: string; qty: number; landing: number }> = {};
-    eligibleOrders.forEach((o) => {
-      (o.lines || [])
-        .filter((l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id)
-        .forEach((l) => {
-          const skuObj = skus.find((s) => s.id === l.sku_id);
-          if (!skuQtyMap[l.sku_id]) {
-            skuQtyMap[l.sku_id] = {
-              sku_id: l.sku_id,
-              code: skuObj?.code || 'SKU-00',
-              name: l.sku_name,
-              pack: skuObj?.pack_size || '1x12',
-              qty: 0,
-              landing: skuObj?.landing_price || l.unit_price * 0.85,
-            };
-          }
-          skuQtyMap[l.sku_id].qty += l.verified_quantity ?? l.quantity;
-        });
-    });
+    const items = planItems
+      .filter((p) => p.netPoQuantity > 0)
+      .map((p) => ({
+        sku_id: p.skuId,
+        sku_code: p.skuCode,
+        sku_name: p.skuName,
+        pack_size: p.packSize,
+        total_quantity: p.netPoQuantity,
+        demanded_quantity: p.totalVerifiedDemand,
+        purchase_price: p.landingPrice,
+        master_landing_price: p.landingPrice,
+        total_amount: p.netPoLandingValue,
+        verified_rate: true,
+        is_rate_verified: true,
+      }));
 
-    const items = Object.values(skuQtyMap).map((it) => ({
-      sku_id: it.sku_id,
-      sku_code: it.code,
-      sku_name: it.name,
-      pack_size: it.pack,
-      total_quantity: it.qty,
-      demanded_quantity: it.qty,
-      purchase_price: it.landing,
-      master_landing_price: it.landing,
-      total_amount: it.qty * it.landing,
-      verified_rate: true,
-      is_rate_verified: true,
-    }));
+    if (items.length === 0) {
+      markOrdersCompanyPoCovered(comp.id, eligibleOrders.map((o) => o.id));
+      setPoActionBanner({
+        type: 'success',
+        text: `All ${comp.name} (${dpName}) demand (${grp.totalDemandQty.toLocaleString()} pcs across ${eligibleOrders.length} order(s)) is already covered by leftover warehouse stock.`,
+      });
+      return;
+    }
+
     const poNumber = `PO-${comp.code}-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
     const totalQty = items.reduce((s, i) => s + i.total_quantity, 0);
     const totalVal = items.reduce((s, i) => s + i.total_amount, 0);
@@ -742,6 +526,7 @@ export const OrderCapture: React.FC = () => {
       company_id: comp.id,
       company_name: comp.name,
       company_code: comp.code,
+      depot_id: dpId,
       status: 'SUBMITTED_TO_PRINCIPLE',
       gate_verified_by: currentUser?.name || 'Order Puncher',
       items,
@@ -750,162 +535,36 @@ export const OrderCapture: React.FC = () => {
       created_at: new Date().toISOString(),
       submitted_at: new Date().toISOString(),
       linked_order_ids: eligibleOrders.map((o) => o.id),
-      notes: `Batch PO submitted for ${eligibleOrders.length} verified store order(s).`,
+      notes: `Net Principal PO (${totalQty} / ${grp.totalDemandQty} demanded pcs after leftover warehouse stock) at ${dpName} for ${eligibleOrders.length} store order(s).`,
     });
-
-    const newLog: AuditBatchLog = {
-      id: `log_${Date.now()}`,
-      timestamp: new Date().toLocaleString(),
-      company_name: comp.name,
-      company_code: comp.code,
-      order_count: eligibleOrders.length,
-      sku_count: items.length,
-      total_quantity: totalQty,
-      total_value: totalVal,
-      exported_by: currentUser?.name || 'Order Puncher (Company Batch PO)',
-      file_name: `PO ${poNumber} -> Status: CONFIRMED`,
-    };
-    setAuditLogs([newLog, ...auditLogs]);
 
     setPoActionBanner({
       type: 'success',
       showPoTabLink: true,
-      text: `Submitted Principal PO ${poNumber} for ${comp.name}. All ${eligibleOrders.length} store order(s) transitioned to CONFIRMED.`,
+      text: `Principal PO ${poNumber} submitted for ${comp.name} (${dpName}) — ${items.length} SKUs, Net PO: ${totalQty.toLocaleString()} pcs (₹${totalVal.toLocaleString('en-IN')}). ${eligibleOrders.length} order(s) moved to PO_GENERATED awaiting inward.`,
     });
   };
 
-  // 7. BATCH SUBMIT PRINCIPLE POs ACROSS ALL COMPANIES FOR VERIFIED ORDERS
-  const handlePunchAllCompaniesBatch = () => {
-    let totalConfirmed = 0;
-    companies.forEach((comp) => {
-      const eligibleOrders = getCompanyCompilationOrders(comp).filter(
-        (o) => o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING'
-      );
-      if (eligibleOrders.length > 0) {
-        const skuQtyMap: Record<string, { sku_id: string; code: string; name: string; pack: string; qty: number; landing: number }> = {};
-        eligibleOrders.forEach((o) => {
-          (o.lines || [])
-            .filter((l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id)
-            .forEach((l) => {
-              const skuObj = skus.find((s) => s.id === l.sku_id);
-              if (!skuQtyMap[l.sku_id]) {
-                skuQtyMap[l.sku_id] = {
-                  sku_id: l.sku_id,
-                  code: skuObj?.code || 'SKU-00',
-                  name: l.sku_name,
-                  pack: skuObj?.pack_size || '1x12',
-                  qty: 0,
-                  landing: skuObj?.landing_price || l.unit_price * 0.85,
-                };
-              }
-              skuQtyMap[l.sku_id].qty += l.verified_quantity ?? l.quantity;
-            });
-        });
-
-        const items = Object.values(skuQtyMap).map((it) => ({
-          sku_id: it.sku_id,
-          sku_code: it.code,
-          sku_name: it.name,
-          pack_size: it.pack,
-          total_quantity: it.qty,
-          demanded_quantity: it.qty,
-          purchase_price: it.landing,
-          master_landing_price: it.landing,
-          total_amount: it.qty * it.landing,
-          verified_rate: true,
-          is_rate_verified: true,
-        }));
-        const poNumber = `PO-${comp.code}-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
-        const totalQty = items.reduce((s, i) => s + i.total_quantity, 0);
-        const totalVal = items.reduce((s, i) => s + i.total_amount, 0);
-
-        addPurchaseOrder({
-          id: `po_${Date.now()}_${comp.code.toLowerCase()}`,
-          tenant_id: activeTenant?.id || 't1',
-          po_number: poNumber,
-          company_id: comp.id,
-          company_name: comp.name,
-          company_code: comp.code,
-          status: 'SUBMITTED_TO_PRINCIPLE',
-          gate_verified_by: currentUser?.name || 'Order Puncher',
-          items,
-          total_quantity: totalQty,
-          total_amount: totalVal,
-          created_at: new Date().toISOString(),
-          submitted_at: new Date().toISOString(),
-          linked_order_ids: eligibleOrders.map((o) => o.id),
-          notes: `Batch PO across all companies (${eligibleOrders.length} store orders).`,
-        });
-        totalConfirmed += eligibleOrders.length;
-
-        const newLog: AuditBatchLog = {
-          id: `log_${Date.now()}_${comp.code}`,
-          timestamp: new Date().toLocaleString(),
-          company_name: comp.name,
-          company_code: comp.code,
-          order_count: eligibleOrders.length,
-          sku_count: items.length,
-          total_quantity: totalQty,
-          total_value: totalVal,
-          exported_by: currentUser?.name || 'Order Puncher (All-Company Batch PO)',
-          file_name: `PO ${poNumber} -> Status: CONFIRMED`,
-        };
-        setAuditLogs((prev) => [newLog, ...prev]);
-      }
-    });
-
-    if (totalConfirmed === 0) {
-      setPoActionBanner({ type: 'error', text: 'No pending VERIFIED orders found to submit PO across any principal company.' });
-    } else {
-      setPoActionBanner({
-        type: 'success',
-        showPoTabLink: true,
-        text: `Submitted Principal POs for ${totalConfirmed} VERIFIED order(s). All linked orders transitioned to CONFIRMED.`,
-      });
-    }
-  };
-
-  // 5. COPY SUMMARY TEXT TO CLIPBOARD FOR QUICK PORTAL PASTE
-  const handleCopyCompanySummaryText = (comp: typeof companies[0], companyOrders: Order[]) => {
-    if (companyOrders.length === 0) {
-      setPoActionBanner({ type: 'error', text: `No verified orders to copy for ${comp.name}.` });
+  // 5. COPY NET PO SUMMARY TEXT TO CLIPBOARD
+  const handleCopyGroupSummaryText = (grp: CompanyDispatchGroup) => {
+    if (grp.planItems.length === 0) {
+      setPoActionBanner({ type: 'error', text: `No verified Net PO summary to copy for ${grp.company.name}.` });
       return;
     }
 
-    const skuMap: Record<string, { code: string; name: string; quantity: number; unit_price: number; total: number }> = {};
-    companyOrders.forEach((o) => {
-      const compLines = (o.lines || []).filter(
-        (l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id
-      );
-      compLines.forEach((l) => {
-        const skuObj = skus.find((s) => s.id === l.sku_id);
-        if (!skuMap[l.sku_id]) {
-          skuMap[l.sku_id] = {
-            code: skuObj?.code || 'SKU-00',
-            name: l.sku_name,
-            quantity: 0,
-            unit_price: l.unit_price,
-            total: 0,
-          };
-        }
-        skuMap[l.sku_id].quantity += l.quantity;
-        skuMap[l.sku_id].total += l.total;
-      });
-    });
-
-    const linesText = Object.values(skuMap)
-      .map((r) => `${r.code} | ${r.name} | Qty: ${r.quantity} pcs | Rate: ₹${r.unit_price} | Total: ₹${r.total}`)
+    const linesText = grp.planItems
+      .map(
+        (r) =>
+          `${r.skuCode} | ${r.skuName} | Verified Demand: ${r.totalVerifiedDemand} | Leftover: ${r.leftoverAvailable} | Net PO: ${r.netPoQuantity} pcs | Rate: ₹${r.landingPrice} | Net Value: ₹${r.netPoLandingValue.toLocaleString('en-IN')}`
+      )
       .join('\n');
 
-    const totalQty = Object.values(skuMap).reduce((s, r) => s + r.quantity, 0);
-    const totalVal = Object.values(skuMap).reduce((s, r) => s + r.total, 0);
-
-    const fullText = `=== PRINCIPAL PURCHASE ORDER FOR ${comp.name.toUpperCase()} (${comp.code}) ===\nDate: ${compilationDate}\nGSTIN: ${comp.gstin}\nVerified Store Orders Included: ${companyOrders.length}\n------------------------------------------------\n${linesText}\n------------------------------------------------\nTOTAL CONSOLIDATED QUANTITY: ${totalQty} pcs\nTOTAL PRIMARY PO GROSS VALUE: ₹${totalVal.toLocaleString('en-IN')}\n================================================`;
+    const fullText = `=== NET PRINCIPAL PURCHASE ORDER: ${grp.company.name.toUpperCase()} (${grp.company.code}) ===\nDispatch Point: ${grp.dispatchPointName}\nDate: ${compilationDate}\nGSTIN: ${grp.company.gstin}\nStore Orders Included: ${grp.orders.length}\n------------------------------------------------\n${linesText}\n------------------------------------------------\nTOTAL NET PO QUANTITY: ${grp.totalNetPoQty} pcs\nTOTAL NET PO VALUE: ₹${grp.totalNetPoValue.toLocaleString('en-IN')}\n================================================`;
 
     navigator.clipboard.writeText(fullText);
     setPoActionBanner({
       type: 'success',
-      text: `Copied ${comp.name} primary purchase order summary text to clipboard.`,
+      text: `Copied Net PO Summary for ${grp.company.name} (${grp.dispatchPointName}).`,
     });
   };
 
@@ -982,42 +641,40 @@ export const OrderCapture: React.FC = () => {
       {/* Module Header */}
       <PageHeader
         icon={ShoppingCart}
-        title="Principal Company Purchase – Order Review Hub"
-        subtitle="Review captured orders, clear sanity checks, and consolidate SKU-wise Principal Purchase Orders."
+        title="Principal Procurement & Warehouse Fulfillment"
       />
 
       {/* KPI Section */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KPICard
-          title="Consolidated Queue"
-          value={totalCapturedCount}
-          delta={{ value: '100% Captured', isPositive: true, label: '' }}
-          icon={ShoppingCart}
+          title="Warehouse Stock Ready"
+          value={warehouseReadyCount}
+          delta={{ value: '100% In Stock', isPositive: true, label: '' }}
+          icon={Warehouse}
+          accentColor="#10b981"
         />
         <KPICard
-          title="Pending Sanity Check"
-          value={pendingReviewCount}
-          delta={{ value: `${pendingReviewCount} orders`, isPositive: false, label: '' }}
+          title="Verified Orders Pending PO"
+          value={verifiedPendingPoCount}
+          delta={{ value: `${companyDpGroups.length} batches`, isPositive: false, label: '' }}
           icon={Clock}
           accentColor="#f59e0b"
         />
         <KPICard
-          title="Cleared for Compilation"
-          value={clearedCount}
-          delta={{ value: 'Sanity Passed', isPositive: true, label: '' }}
-          icon={CheckCircle2}
-          accentColor="#10b981"
+          title="Net PO Units Needed"
+          value={totalNetPoUnitsAll.toLocaleString()}
+          delta={{ value: 'Shortage Only', isPositive: true, label: '' }}
+          icon={ShoppingCart}
         />
         <KPICard
-          title="Exception / Flagged"
-          value={flaggedCount}
-          delta={{ value: 'Sanity Exceptions', isPositive: false, label: '' }}
-          icon={AlertOctagon}
-          accentColor="#f43f5e"
+          title="Submitted Principal POs"
+          value={purchaseOrders.length}
+          delta={{ value: `${purchaseOrders.filter((p) => p.status !== 'INWARDED_AT_DEPOT').length} in pipeline`, isPositive: true, label: '' }}
+          icon={Building}
         />
       </div>
 
-      {/* Primary Sub-Navigation Tabs (Streamlined 3-Tab PO & B2B Desk) */}
+      {/* Primary Sub-Navigation Tabs (3-Tab Operational Desk) */}
       <div className="flex items-center gap-2 border-b border-border pb-2 overflow-x-auto text-xs font-semibold">
         <button
           onClick={() => setActiveTab('COMPANY_COMPILATION')}
@@ -1028,7 +685,7 @@ export const OrderCapture: React.FC = () => {
           }`}
         >
           <FileSpreadsheet size={15} />
-          1. Depot Stock & Principal PO Compilation
+          1. Warehouse Fulfillment & Net PO Sheet
         </button>
 
         <button
@@ -1093,931 +750,389 @@ export const OrderCapture: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 1 LEGACY REVIEW QUEUE REMOVED (BE Verifies in Billing Desk; Delivery managed in Dispatch & Depot) */}
-      {false && activeTab === 'REVIEW_QUEUE' && (
-        <div className="space-y-4">
-          {/* Filters & Search Bar */}
-          <div className={`${THEME_CLASSES.card} p-3 flex flex-wrap items-center justify-between gap-3 text-xs`}>
-            <div className="flex items-center gap-3 flex-wrap">
-              {/* Channel Filter */}
-              <div className="flex items-center gap-1.5">
-                <Filter size={14} className="text-fg-muted" />
-                <span className="text-fg-muted font-medium">Channel:</span>
-                <select
-                  value={filterChannel}
-                  onChange={(e) => {
-                    setFilterChannel(e.target.value);
-                    setReviewQueuePage(1);
-                  }}
-                  className={THEME_CLASSES.select}
-                >
-                  <option value="ALL">All Channels (GT, MT, Inst, Dist, App)</option>
-                  <option value="DISTRIBUTOR">Distributor / Super Stockist</option>
-                  <option value="INSTITUTIONAL">Institutional</option>
-                  <option value="GT">GT (Agent Field Orders)</option>
-                  <option value="MT">MT / HoReCa Direct</option>
-                  <option value="DIRECT">Direct Office</option>
-                </select>
-              </div>
-
-              {/* Company Filter */}
-              <div className="flex items-center gap-1.5">
-                <span className="text-fg-muted font-medium">Principal Company:</span>
-                <select
-                  value={filterCompany}
-                  onChange={(e) => {
-                    setFilterCompany(e.target.value);
-                    setReviewQueuePage(1);
-                  }}
-                  className={THEME_CLASSES.select}
-                >
-                  <option value="ALL">All Companies</option>
-                  {companies.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.code})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Commission Agent / Puncher Filter */}
-              <div className="flex items-center gap-1.5">
-                <span className="text-fg-muted font-medium">Agent / Creator:</span>
-                <select
-                  value={filterAgent}
-                  onChange={(e) => {
-                    setFilterAgent(e.target.value);
-                    setReviewQueuePage(1);
-                  }}
-                  className={THEME_CLASSES.select}
-                >
-                  <option value="ALL">All Agents / Punchers</option>
-                  {users
-                    .filter((u) => u.tenant_id === activeTenant?.id)
-                    .map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.name} ({resolveDisplayUserCode(u)} • {u.role})
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              {/* Status Filter */}
-              <div className="flex items-center gap-1.5">
-                <span className="text-fg-muted font-medium">Sanity Status:</span>
-                <select
-                  value={filterStatus}
-                  onChange={(e) => {
-                    setFilterStatus(e.target.value);
-                    setReviewQueuePage(1);
-                  }}
-                  className={`${THEME_CLASSES.select} font-semibold`}
-                >
-                  <option value="ALL">All Statuses</option>
-                  <option value="PENDING_VERIFICATION">PENDING_VERIFICATION (Awaiting BE)</option>
-                  <option value="VERIFIED">VERIFIED (Awaiting PO / Depot Stock)</option>
-                  <option value="CONFIRMED">CONFIRMED (PO / Depot Stock Ready)</option>
-                  <option value="INVOICED">INVOICED</option>
-                  <option value="DISPATCHED">DISPATCHED</option>
-                  <option value="DELIVERED">DELIVERED</option>
-                  <option value="CANCELLED">CANCELLED</option>
-                </select>
-              </div>
-            </div>
-
-            {/* Search Bar */}
-            <div className="relative w-full sm:w-64">
-              <Search size={14} className="absolute left-2.5 top-2.5 text-fg-subtle" />
-              <input
-                type="text"
-                placeholder="Search order #, retailer, beat, agent..."
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setReviewQueuePage(1);
-                }}
-                className={`${THEME_CLASSES.input} w-full pl-8`}
-              />
-            </div>
-          </div>
-
-          {/* Active Filter Criteria Summary Bar */}
-          {(filterCompany !== 'ALL' || filterAgent !== 'ALL' || filterChannel !== 'ALL' || filterStatus !== 'ALL') && (
-            <div className="bg-brand-subtle border border-brand-border px-4 py-2 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 text-fg">
-                <span className="text-brand-fg font-bold">Filtered View:</span>
-                <span>
-                  Showing <strong className="text-fg-emphasized tabular-nums">{filteredOrders.length}</strong> of {orders.length} orders
-                </span>
-                {filterCompany !== 'ALL' && (
-                  <span className={THEME_CLASSES.badgeBrand}>
-                    Company: {companies.find((c) => c.id === filterCompany)?.name || filterCompany} (Portion: ₹{filteredValueSum.toLocaleString('en-IN')})
-                  </span>
-                )}
-                {filterAgent !== 'ALL' && (
-                  <span className={THEME_CLASSES.badgeInfo}>
-                    Agent: {(() => {
-                      const fu = users.find((u) => u.id === filterAgent);
-                      return fu ? `${fu.name} (${resolveDisplayUserCode(fu)})` : 'Selected Agent';
-                    })()}
-                  </span>
-                )}
-              </div>
-              <button
-                onClick={() => {
-                  setFilterCompany('ALL');
-                  setFilterAgent('ALL');
-                  setFilterChannel('ALL');
-                  setFilterStatus('ALL');
-                  setSearchQuery('');
-                }}
-                className="text-xs text-brand-fg hover:underline font-semibold"
-              >
-                Reset Filters
-              </button>
-            </div>
-          )}
-
-          {/* Review Queue Table */}
-          <div className={THEME_CLASSES.tableWrapper}>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className={THEME_CLASSES.tableHeadRow}>
-                    <th className="py-3 px-4">Order # & Source</th>
-                    <th className="py-3 px-4">Agent / Creator</th>
-                    <th className="py-3 px-4">Channel & Beat</th>
-                    <th className="py-3 px-4">Retailer / Buyer</th>
-                    <th className="py-3 px-4">Principal Companies</th>
-                    <th className="py-3 px-4 text-right">Order Value (₹)</th>
-                    <th className="py-3 px-4 text-center">Below Cost</th>
-                    <th className="py-3 px-4">Sanity Status</th>
-                    <th className="py-3 px-4 text-right">Sanity Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border text-fg">
-                  {filteredOrders.length === 0 ? (
-                    <tr>
-                      <td colSpan={9} className="py-8 text-center text-fg-subtle">
-                        No orders match the selected filters in tenant "{activeTenant?.name || 'Active Tenant'}".
-                      </td>
-                    </tr>
-                  ) : (
-                    paginatedReviewOrders.map((o) => {
-                      const isFlagged = o.status === 'FLAGGED' || Boolean(o.exception_comment);
-
-                      const distinctCompIds = Array.from(
-                        new Set([
-                          ...(o.company_ids || []),
-                          ...(o.company_id ? [o.company_id] : []),
-                          ...(o.lines || []).map((l) => l.company_id || getCompanyForSku(l.sku_id)?.id).filter(Boolean),
-                        ])
-                      ) as string[];
-                      const distinctComps = distinctCompIds.map((cid) => companies.find((c) => c.id === cid)).filter(Boolean);
-
-                      const compShare =
-                        filterCompany !== 'ALL'
-                          ? (o.lines || [])
-                              .filter((l) => l.company_id === filterCompany || getCompanyForSku(l.sku_id)?.id === filterCompany)
-                              .reduce((s, l) => s + l.total, 0)
-                          : null;
-
-                      const raiserRole = resolveEffectiveOrderSourceRole(o, users, distributors);
-                      const creatorUser = users.find(
-                        (u) => u.id === o.created_by_user_id || u.id === o.commission_agent_id
-                      );
-                      const agentName =
-                        o.order_raiser_name ||
-                        (raiserRole === 'COMMISSION_AGENT' ? o.commission_agent_name : undefined) ||
-                        creatorUser?.name ||
-                        'Direct Office';
-                      const raiserRoleLabel = formatHumanRole(raiserRole || o.source_type, 'CFS Partner');
-
-                      return (
-                        <tr
-                          key={o.id}
-                          className={`${THEME_CLASSES.tableRow} ${
-                            isFlagged ? 'bg-destructive-subtle/40' : ''
-                          }`}
-                        >
-                          <td className="py-3 px-4 font-mono font-semibold text-fg-emphasized">
-                            <div className="flex items-center gap-1.5">
-                              {o.order_number}
-                              {o.source_type === 'APP_DIRECT_IMPORT' && (
-                                <span className={THEME_CLASSES.badgeInfo}>
-                                  APP 5PM
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[10px] text-fg-subtle font-sans tabular-nums">
-                              {formatBestISTDateTime([o.created_at, o.order_date])}
-                            </div>
-                          </td>
-                          <td className="py-3 px-4">
-                            <div className="font-semibold text-fg flex items-center gap-1.5 flex-wrap">
-                              <span>{agentName}</span>
-                              {creatorUser && (
-                                <span className="text-[10px] font-mono font-bold text-brand-fg">
-                                  {resolveDisplayUserCode(creatorUser)}
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[10px] text-fg-subtle">{raiserRoleLabel}</div>
-                          </td>
-                          <td className="py-3 px-4">
-                            <span className="font-semibold text-fg">{o.channel}</span>
-                            <div className="text-[10px] text-fg-subtle">{o.beat_name}</div>
-                          </td>
-                          <td className="py-3 px-4 font-medium text-fg">
-                            {o.retailer_name_raw}
-                            {o.retailer_id ? (
-                              <span className="ml-1 text-[9px] text-success-fg font-mono">(Verified)</span>
-                            ) : (
-                              <span className="ml-1 text-[9px] text-warning-fg font-mono">(Unverified)</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4">
-                            {distinctComps.length > 1 ? (
-                              <div className="flex flex-col gap-1">
-                                <div className="flex items-center gap-1">
-                                  <span className={THEME_CLASSES.badgeInfo}>
-                                    Multi ({distinctComps.length})
-                                  </span>
-                                </div>
-                                <div className="flex flex-wrap gap-1">
-                                  {distinctComps.map((c) => (
-                                    <span
-                                      key={c.id}
-                                      className={`text-[9px] px-1.5 py-0.5 rounded-md font-mono font-bold border ${
-                                        filterCompany === c.id
-                                          ? 'bg-brand-solid text-white border-brand-solid'
-                                          : 'bg-muted text-fg border-border'
-                                      }`}
-                                    >
-                                      {c.code}
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-                            ) : (
-                              <span className={THEME_CLASSES.badgeNeutral}>
-                                {distinctComps[0]?.code || 'N/A'}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-success-fg tabular-nums">
-                            ₹{o.total_amount.toLocaleString('en-IN')}
-                            {compShare !== null && compShare !== o.total_amount && (
-                              <div className="text-[10px] text-warning-fg font-sans font-medium tabular-nums">
-                                Filtered: ₹{compShare.toLocaleString('en-IN')}
-                              </div>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-center">
-                            {o.has_below_cost_lines ? (
-                              <span className={THEME_CLASSES.badgePending}>
-                                YES
-                              </span>
-                            ) : (
-                              <span className="text-fg-subtle text-[10px]">NO</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4">
-                            <div className="flex flex-col gap-0.5">
-                              <span className={`${getStatusBadgeClasses(o.status)} w-max`}>
-                                {o.status === 'CONFIRMED'
-                                  ? o.fulfillment_source === 'DEPOT_STOCK'
-                                    ? 'CONFIRMED (DEPOT STOCK)'
-                                    : 'CONFIRMED (PO)'
-                                  : o.status === 'PUNCHED_TO_PRINCIPAL'
-                                  ? 'CONFIRMED (PO)'
-                                  : o.status === 'PUNCHED'
-                                  ? 'Awaiting BE Verification'
-                                  : o.status}
-                              </span>
-                              {o.exception_comment && (
-                                <span className="text-[10px] text-destructive-fg italic max-w-xs truncate">
-                                  {o.exception_comment}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-3 px-4 text-right space-x-1">
-                            <button
-                              onClick={() => handleOpenOrderDetail(o)}
-                              className={`${THEME_CLASSES.buttonSecondary} !px-2 !py-1 !text-[10px]`}
-                            >
-                              View/Edit
-                            </button>
-
-                            {o.status === 'DELIVERED' || o.status === 'INVOICED' || o.status === 'VERIFIED_AND_INVOICED' ? (
-                              <span className={THEME_CLASSES.badgeSuccess}>
-                                <CheckCircle2 size={11} /> {o.status === 'DELIVERED' ? 'Delivered' : 'Invoiced'}
-                              </span>
-                            ) : o.status === 'DISPATCHED' ? (
-                              <span className={THEME_CLASSES.badgeInfo}>
-                                <Truck size={11} /> Dispatched
-                              </span>
-                            ) : o.status === 'PENDING_VERIFICATION' || o.status === 'PUNCHED' || o.status === 'CLEARED' || o.status === 'FLAGGED' ? (
-                              <span
-                                title="Delivery Locked: Billing Executive must verify this order before downstream processing"
-                                className={`${THEME_CLASSES.badgeNeutral} cursor-not-allowed`}
-                              >
-                                <Lock size={10} /> Pending Verification
-                              </span>
-                            ) : (
-                              <span
-                                title="Delivery confirmation is handled by Depot Dispatcher or Billing Office Dispatch Sheet"
-                                className={THEME_CLASSES.badgeInfo}
-                              >
-                                <Truck size={10} /> Depot Dispatch
-                              </span>
-                            )}
-
-                            {o.status === 'CONFIRMED' || o.status === 'PUNCHED_TO_PRINCIPAL' ? (
-                              <span className={THEME_CLASSES.badgeInfo}>
-                                <CheckCircle2 size={11} /> Confirmed
-                              </span>
-                            ) : (
-                              <button
-                                onClick={() => {
-                                  setActiveTab('COMPANY_COMPILATION');
-                                  setExpandedCompanyId(distinctCompIds[0] || o.company_id);
-                                }}
-                                className={`${THEME_CLASSES.buttonSecondary} !px-2 !py-1 !text-[10px]`}
-                                title="Consolidate for Principal PO or confirm from Depot Stock."
-                              >
-                                Compile / Confirm →
-                              </button>
-                            )}
-
-                            {(o.status === 'PUNCHED' || o.status === 'PENDING_VERIFICATION') && (
-                              <button
-                                onClick={() => setFlaggingOrder(o)}
-                                className={`${THEME_CLASSES.buttonDestructiveSubtle} !px-2 !py-1 !text-[10px]`}
-                              >
-                                Flag
-                              </button>
-                            )}
-
-                            {o.status === 'FLAGGED' && (
-                              <button
-                                onClick={() => updateOrderStatus(o.id, 'PENDING_VERIFICATION')}
-                                className={`${THEME_CLASSES.buttonPrimary} !px-2 !py-1 !text-[10px]`}
-                              >
-                                Return to Pending
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination
-              totalItems={filteredOrders.length}
-              currentPage={safeReviewQueuePage}
-              pageSize={reviewQueuePageSize}
-              onPageChange={setReviewQueuePage}
-              onPageSizeChange={(nextSize) => {
-                setReviewQueuePageSize(nextSize);
-                setReviewQueuePage(1);
-              }}
-              itemLabel="orders"
-            />
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: COMPANY-WISE ORDER COMPILATION & PORTAL EXPORT */}
+      {/* TAB 1: WAREHOUSE FULFILLMENT & CONSOLIDATED NET PO SHEET */}
       {activeTab === 'COMPANY_COMPILATION' && (
         <div className="space-y-6">
-          {/* Top Operational Workflow Callout Banner */}
-          <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
-            <div className="flex items-start gap-3 max-w-3xl">
-              <div className="p-2.5 bg-brand-subtle text-brand-fg rounded-xl border border-brand-border mt-0.5">
-                <FileCheck size={20} />
+          {/* SECTION 1 — WAREHOUSE STOCK READY (CONFIRM FROM WAREHOUSE) */}
+          <div className={`${THEME_CLASSES.card} p-5 space-y-4`}>
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-border">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-success-subtle text-success-fg rounded-xl border border-success-border">
+                  <Warehouse size={18} />
+                </div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-bold text-fg-emphasized">
+                    Warehouse Stock Ready
+                  </h2>
+                  <span className={warehouseReadyCount > 0 ? THEME_CLASSES.badgeSuccess : THEME_CLASSES.badgeNeutral}>
+                    {warehouseReadyCount} Orders
+                  </span>
+                </div>
               </div>
-              <div>
-                <h2 className="text-sm font-bold text-fg-emphasized mt-0.7">
-                  Principal Company-Wise Order Compilation
+
+              {warehouseReadyCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = confirmOrdersFromDepotStock(
+                      warehouseReadyOrders.map((o) => o.id),
+                      currentUser?.name || 'Order Puncher'
+                    );
+                    setPoActionBanner({
+                      type: res.success ? 'success' : 'error',
+                      text: res.message,
+                    });
+                  }}
+                  className={THEME_CLASSES.buttonSuccess}
+                >
+                  <CheckCircle2 size={14} /> Confirm All Ready Orders ({warehouseReadyCount})
+                </button>
+              )}
+            </div>
+
+            {warehouseReadyOrders.length === 0 ? (
+              <div className="p-5 text-center text-fg-subtle text-xs bg-muted rounded-xl border border-dashed border-border">
+                No VERIFIED orders currently have 100% of items available in unreserved warehouse stock.
+              </div>
+            ) : (
+              <div className={THEME_CLASSES.tableWrapper}>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className={THEME_CLASSES.tableHeadRow}>
+                        <th className="py-2.5 px-3">Order #</th>
+                        <th className="py-2.5 px-3">Party</th>
+                        <th className="py-2.5 px-3">Brand(s)</th>
+                        <th className="py-2.5 px-3 text-right">Total Qty</th>
+                        <th className="py-2.5 px-3">Dispatch Point</th>
+                        <th className="py-2.5 px-3 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border text-fg">
+                      {warehouseReadyOrders.map((ord) => {
+                        const ev = depotEvals[ord.id];
+                        const dp = dispatchPoints.find((d) => d.id === ev?.dispatchPointId);
+                        const dpLabel =
+                          dp?.name ||
+                          (ev?.dispatchPointId === UNMAPPED_DISPATCH_POINT_ID
+                            ? 'Unmapped DP'
+                            : ord.dispatch_point_name || ev?.dispatchPointId || '—');
+
+                        return (
+                          <tr key={ord.id} className={THEME_CLASSES.tableRow}>
+                            <td className="py-2.5 px-3 font-mono font-bold text-brand-fg">
+                              {ord.order_number}
+                            </td>
+                            <td className="py-2.5 px-3 font-semibold text-fg-emphasized">
+                              {ord.retailer_name_raw}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-[11px] text-fg-muted">
+                              {getOrderBrandLabel(ord)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-fg-emphasized tabular-nums">
+                              {(ev?.totalOrderedQty ?? 0).toLocaleString()} pcs
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <span className={THEME_CLASSES.badgeNeutral}>{dpLabel}</span>
+                            </td>
+                            <td className="py-2.5 px-3 text-right">
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const res = confirmOrdersFromDepotStock(
+                                      [ord.id],
+                                      currentUser?.name || 'Order Puncher'
+                                    );
+                                    setPoActionBanner({
+                                      type: res.success ? 'success' : 'error',
+                                      text: res.message,
+                                    });
+                                  }}
+                                  className={`${THEME_CLASSES.buttonSuccess} !px-3 !py-1.5 !text-xs`}
+                                >
+                                  <Warehouse size={13} /> Confirm from Warehouse
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenOrderDetail(ord)}
+                                  className={`${THEME_CLASSES.buttonSecondary} !p-1.5`}
+                                  title="View order details"
+                                >
+                                  <Eye size={14} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* SECTION 2 — CONSOLIDATED PRINCIPAL PO SHEET (SHORTAGE ONLY) */}
+          <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
+            <div className="flex items-center gap-3">
+              <div className="p-2 bg-brand-subtle text-brand-fg rounded-xl border border-brand-border">
+                <FileCheck size={18} />
+              </div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-bold text-fg-emphasized">
+                  Consolidated Principal PO Sheet (Shortage Only)
                 </h2>
+                <span className={THEME_CLASSES.badgeNeutral}>
+                  {companyDpGroups.length} Batches
+                </span>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="flex items-center gap-1.5 mr-1">
+                <span className="text-fg-muted font-medium">Batch Date:</span>
+                <input
+                  type="date"
+                  value={compilationDate}
+                  onChange={(e) => setCompilationDate(e.target.value)}
+                  className={THEME_CLASSES.input}
+                />
+              </div>
               <button
+                type="button"
                 onClick={handleExportAllCompaniesMasterCsv}
                 className={THEME_CLASSES.buttonPrimary}
-                title="Export single CSV containing primary POs for all companies & update statuses"
               >
-                <Download size={14} /> Export All Companies Master PO (CSV)
+                <Download size={14} /> Export All-Company Net PO (CSV)
               </button>
               <button
+                type="button"
                 onClick={handleExportAllCompaniesDetailedCsv}
                 className={THEME_CLASSES.buttonSecondary}
-                title="Export itemized store-level line items for all companies"
               >
-                <FileSpreadsheet size={14} /> Export Master Store Lines (CSV)
+                <FileSpreadsheet size={14} /> Export Store-Wise Breakdown (CSV)
               </button>
             </div>
           </div>
 
-          {/* Compilation Scope Controls & Date Picker Bar */}
-          <div className={`${THEME_CLASSES.card} p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs`}>
-            <div className="flex items-center gap-3 flex-wrap">
-              <span className="text-fg-muted font-semibold flex items-center gap-1">
-                <Filter size={13} className="text-brand-fg" /> Filter Scope:
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5 bg-muted p-1 rounded-lg border border-border">
-                <button
-                  onClick={() => setCompilationStatusScope('VERIFIED_ONLY')}
-                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors flex items-center gap-1 cursor-pointer ${
-                    compilationStatusScope === 'VERIFIED_ONLY'
-                      ? 'bg-brand-solid text-white font-bold'
-                      : 'text-fg-muted hover:text-fg'
-                  }`}
-                >
-                  <CheckCircle2 size={12} />
-                  Verified by Billing Executives ({verifiedByBillingCount})
-                </button>
-                <button
-                  onClick={() => setCompilationStatusScope('ALL_CLEARED')}
-                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors cursor-pointer ${
-                    compilationStatusScope === 'ALL_CLEARED'
-                      ? 'bg-brand-solid text-white font-bold'
-                      : 'text-fg-muted hover:text-fg'
-                  }`}
-                >
-                  All Cleared & Invoiced Orders ({clearedCount})
-                </button>
-                <button
-                  onClick={() => setCompilationStatusScope('ALL_INCL_PUNCHED')}
-                  className={`px-3 py-1.5 rounded-md font-semibold text-xs transition-colors cursor-pointer ${
-                    compilationStatusScope === 'ALL_INCL_PUNCHED'
-                      ? 'bg-brand-solid text-white font-bold'
-                      : 'text-fg-muted hover:text-fg'
-                  }`}
-                >
-                  All Non-Flagged System Orders ({orders.filter((o) => o.status !== 'FLAGGED').length})
-                </button>
+          {/* Principal Company x Dispatch Point Net PO Groups */}
+          <div className="space-y-5">
+            {companyDpGroups.length === 0 ? (
+              <div className={`${THEME_CLASSES.card} p-10 text-center text-fg-subtle text-xs`}>
+                No unconfirmed verified orders currently require a Principal PO.
               </div>
-            </div>
+            ) : (
+              companyDpGroups.map((grp) => {
+                const { company: comp, dispatchPointName: dpName, orders: grpOrders, planItems } = grp;
+                const isExpanded = expandedGroupKey === grp.groupKey;
 
-            <div className="flex items-center gap-2">
-              <span className="text-fg-muted font-medium">Batch Date:</span>
-              <input
-                type="date"
-                value={compilationDate}
-                onChange={(e) => setCompilationDate(e.target.value)}
-                className={THEME_CLASSES.input}
-              />
-            </div>
-          </div>
-
-          {/* Principal Companies Aggregated Sections */}
-          <div className="space-y-6">
-            {companies.map((comp) => {
-              const companyOrders = getCompanyCompilationOrders(comp);
-              const verifiedCompanyOrders = companyOrders.filter(
-                (o) => o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING'
-              );
-              const depotEvals = evaluateOrdersAgainstDepotStock(
-                verifiedCompanyOrders,
-                comp.id,
-                stockLedger,
-                orders,
-                skus,
-                companies
-              );
-              const fullStockOrderCount = Object.values(depotEvals).filter((e) => e.status === 'FULL_STOCK').length;
-              const partialStockOrderCount = Object.values(depotEvals).filter((e) => e.status === 'PARTIAL_STOCK').length;
-              const hasAnyDepotStock = fullStockOrderCount > 0 || partialStockOrderCount > 0;
-
-              const skuAggMap: Record<
-                string,
-                { skuId: string; code: string; name: string; pack: string; quantity: number; unit_price: number; total: number; depotAvail: number }
-              > = {};
-
-              const representedDepots = Array.from(
-                new Set(
-                  [
-                    comp.dispatch_point_id || '',
-                    ...companyOrders.map((o) =>
-                      resolveOrderPrimaryDispatchPointId(o, companies, skus, dispatchPoints)
-                    ),
-                  ].filter((dpId) => dpId && dpId !== UNMAPPED_DISPATCH_POINT_ID)
-                )
-              );
-              const skuDepotAvailSum: Record<string, number> = {};
-              representedDepots.forEach((dpId) => {
-                const dpMap = getDepotAvailableStockMap(dpId, stockLedger, orders);
-                Object.entries(dpMap).forEach(([skuId, info]) => {
-                  skuDepotAvailSum[skuId] = (skuDepotAvailSum[skuId] || 0) + info.availableForConfirmation;
-                });
-              });
-
-              companyOrders.forEach((o) => {
-                const compLines = (o.lines || []).filter(
-                  (l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id
-                );
-                compLines.forEach((l) => {
-                  const skuObj = skus.find((s) => s.id === l.sku_id);
-                  if (!skuAggMap[l.sku_id]) {
-                    skuAggMap[l.sku_id] = {
-                      skuId: l.sku_id,
-                      code: skuObj?.code || 'SKU-00',
-                      name: l.sku_name,
-                      pack: skuObj?.pack_size || '1x12',
-                      quantity: 0,
-                      unit_price: l.unit_price,
-                      total: 0,
-                      depotAvail: skuDepotAvailSum[l.sku_id] || 0,
-                    };
-                  }
-                  const qty = l.verified_quantity ?? l.quantity;
-                  skuAggMap[l.sku_id].quantity += qty;
-                  skuAggMap[l.sku_id].total += l.total;
-                });
-              });
-
-              const skuList = Object.values(skuAggMap);
-              const totalCompanyQty = skuList.reduce((sum, r) => sum + r.quantity, 0);
-              const totalCompanyVal = skuList.reduce((sum, r) => sum + r.total, 0);
-              const isExpanded = expandedCompanyId === comp.id;
-
-              return (
-                <div key={comp.id} className={`${THEME_CLASSES.card} p-5 space-y-4`}>
-                  {/* Company Header */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-border">
-                    <div className="flex items-center gap-3">
-                      <CompanyLogo logoUrl={comp.logo_url} name={comp.name} code={comp.code} size="md" />
-                      <div>
-                        <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
-                          {comp.name}
-                          <span className={`${THEME_CLASSES.badgeBrand} font-mono`}>
-                            {comp.code}
-                          </span>
-                          <span className={THEME_CLASSES.badgeNeutral}>
-                            GST: {comp.gstin}
-                          </span>
-                        </h3>
-                        <p className="text-xs text-fg-muted mt-0.5 tabular-nums">
-                          <span className="text-success-fg font-bold">{companyOrders.length} Store Orders</span> ({verifiedCompanyOrders.length} Ready for Confirmation) | {skuList.length} Unique SKUs | Total Value: <span className="text-fg-emphasized font-semibold">₹{totalCompanyVal.toLocaleString('en-IN')}</span>
-                          {hasAnyDepotStock && (
-                            <span className="ml-2 text-success-fg font-semibold">
-                              • Depot Stock Ready: {fullStockOrderCount} Full{partialStockOrderCount > 0 ? `, ${partialStockOrderCount} Partial` : ''}
+                return (
+                  <div key={grp.groupKey} className={`${THEME_CLASSES.card} p-5 space-y-4`}>
+                    {/* Group Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-border">
+                      <div className="flex items-center gap-3">
+                        <CompanyLogo logoUrl={comp.logo_url} name={comp.name} code={comp.code} size="md" />
+                        <div>
+                          <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
+                            {comp.name}
+                            <span className={`${THEME_CLASSES.badgeBrand} font-mono`}>
+                              {comp.code}
                             </span>
-                          )}
-                        </p>
+                            <span className={THEME_CLASSES.badgeInfo}>
+                              {dpName}
+                            </span>
+                            <span className={THEME_CLASSES.badgeNeutral}>
+                              GST: {comp.gstin}
+                            </span>
+                          </h3>
+                          <p className="text-xs text-fg-muted mt-0.5 tabular-nums">
+                            <span className="text-success-fg font-bold">{grpOrders.length} Store Orders</span> | {planItems.length} Unique SKUs | Verified Demand: <span className="font-semibold text-fg-emphasized">{grp.totalDemandQty.toLocaleString()} pcs</span>
+                            <span className="ml-2 text-brand-fg font-semibold">
+                              • Net PO: {grp.totalNetPoQty.toLocaleString()} pcs (₹{grp.totalNetPoValue.toLocaleString('en-IN')})
+                            </span>
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => submitNetPrincipalPoForGroup(grp)}
+                          className={THEME_CLASSES.buttonPrimary}
+                        >
+                          <Building size={14} /> Submit Principal PO
+                          <span className="px-1.5 py-0.5 rounded bg-surface/20 text-[10px] font-bold tabular-nums">
+                            {grpOrders.length}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleExportCompanyGroupCsv(grp)}
+                          className={THEME_CLASSES.buttonSecondary}
+                        >
+                          <Download size={14} /> Download Net PO (CSV)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyGroupSummaryText(grp)}
+                          className={THEME_CLASSES.buttonSecondary}
+                        >
+                          <Copy size={13} /> Copy Net PO Summary
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedGroupKey(isExpanded ? null : grp.groupKey)}
+                          className={THEME_CLASSES.buttonSecondary}
+                        >
+                          {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                          {isExpanded ? 'Hide Stores' : `Store Orders (${grpOrders.length})`}
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      {/* Fast-Track Confirmation from Existing Depot Stock */}
-                      <button
-                        onClick={() => {
-                          if (verifiedCompanyOrders.length === 0) {
-                            setPoActionBanner({
-                              type: 'error',
-                              text: `No VERIFIED orders available to confirm from Depot Stock for ${comp.name}.`,
-                            });
-                            return;
-                          }
-                          setDepotStockModal({
-                            company: comp,
-                            eligibleOrders: verifiedCompanyOrders,
-                            evaluations: depotEvals,
-                          });
-                        }}
-                        disabled={!hasAnyDepotStock || verifiedCompanyOrders.length === 0}
-                        className={
-                          hasAnyDepotStock && verifiedCompanyOrders.length > 0
-                            ? THEME_CLASSES.buttonSuccess
-                            : `${THEME_CLASSES.buttonSecondary} opacity-50 cursor-not-allowed`
-                        }
-                        title={
-                          hasAnyDepotStock
-                            ? 'Fast-track VERIFIED orders to CONFIRMED directly from available depot stock (supports partial split)'
-                            : 'Insufficient live depot stock for verified orders'
-                        }
-                      >
-                        <Warehouse size={14} /> Confirm from Depot Stock
-                        {hasAnyDepotStock && (
-                          <span className="px-1.5 py-0.5 rounded bg-surface/20 text-[10px] font-bold tabular-nums">
-                            {fullStockOrderCount + partialStockOrderCount}
-                          </span>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (verifiedCompanyOrders.length === 0) {
-                            setPoActionBanner({
-                              type: 'error',
-                              text: `No VERIFIED orders ready to submit Principal PO for ${comp.name}. Billing Executive must verify pending orders in Billing → Verify Orders first.`,
-                            });
-                            return;
-                          }
-                          const poSkuMap: Record<
-                            string,
-                            { sku_id: string; code: string; name: string; pack: string; qty: number; landing: number }
-                          > = {};
-                          verifiedCompanyOrders.forEach((o) => {
-                            (o.lines || [])
-                              .filter((l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id)
-                              .forEach((l) => {
-                                const skuObj = skus.find((s) => s.id === l.sku_id);
-                                if (!poSkuMap[l.sku_id]) {
-                                  poSkuMap[l.sku_id] = {
-                                    sku_id: l.sku_id,
-                                    code: skuObj?.code || 'SKU-00',
-                                    name: l.sku_name,
-                                    pack: skuObj?.pack_size || '1x12',
-                                    qty: 0,
-                                    landing: skuObj?.landing_price || l.unit_price * 0.85,
-                                  };
-                                }
-                                poSkuMap[l.sku_id].qty += l.verified_quantity ?? l.quantity;
-                              });
-                          });
-                          const items = Object.values(poSkuMap).map((it) => ({
-                            sku_id: it.sku_id,
-                            sku_code: it.code,
-                            sku_name: it.name,
-                            pack_size: it.pack,
-                            total_quantity: it.qty,
-                            demanded_quantity: it.qty,
-                            purchase_price: it.landing,
-                            master_landing_price: it.landing,
-                            total_amount: it.qty * it.landing,
-                            verified_rate: true,
-                            is_rate_verified: true,
-                          }));
-                          if (items.length === 0) {
-                            setPoActionBanner({
-                              type: 'error',
-                              text: `Verified orders for ${comp.name} have no matching SKU lines to build a Principal PO.`,
-                            });
-                            return;
-                          }
-                          const poNumber = `PO-${comp.code}-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
-                          const totalPOVal = items.reduce((s, i) => s + i.total_amount, 0);
-                          const totalPOUnits = items.reduce((s, i) => s + i.total_quantity, 0);
-
-                          addPurchaseOrder({
-                            id: `po_${Date.now()}_${comp.code.toLowerCase()}`,
-                            tenant_id: activeTenant?.id || 'tenant_ms_enterprises',
-                            po_number: poNumber,
-                            company_id: comp.id,
-                            company_name: comp.name,
-                            company_code: comp.code,
-                            status: 'SUBMITTED_TO_PRINCIPLE',
-                            gate_verified_by: currentUser?.name || 'Order Puncher',
-                            items,
-                            total_quantity: totalPOUnits,
-                            total_amount: totalPOVal,
-                            created_at: new Date().toISOString(),
-                            submitted_at: new Date().toISOString(),
-                            linked_order_ids: verifiedCompanyOrders.map((o) => o.id),
-                            notes: `Generated from ${verifiedCompanyOrders.length} verified store orders. Sent to ${comp.name} ERP portal.`,
-                          });
-
-                          setPoActionBanner({
-                            type: 'success',
-                            showPoTabLink: true,
-                            text: `Principal PO ${poNumber} submitted for ${comp.name} (${items.length} SKUs, ${totalPOUnits.toLocaleString()} units, ₹${totalPOVal.toLocaleString('en-IN')}). ${verifiedCompanyOrders.length} order(s) transitioned to CONFIRMED and queued on Tomorrow's Dispatch Sheet.`,
-                          });
-                        }}
-                        className={
-                          verifiedCompanyOrders.length > 0
-                            ? THEME_CLASSES.buttonPrimary
-                            : THEME_CLASSES.buttonSecondary
-                        }
-                        title={
-                          verifiedCompanyOrders.length > 0
-                            ? `Generate and submit PO for ${verifiedCompanyOrders.length} verified order(s)`
-                            : 'No VERIFIED orders ready for this company yet'
-                        }
-                      >
-                        <Building size={14} /> Submit Principal PO
-                        {verifiedCompanyOrders.length > 0 && (
-                          <span className="px-1.5 py-0.5 rounded bg-surface/20 text-[10px] font-bold tabular-nums">
-                            {verifiedCompanyOrders.length}
-                          </span>
-                        )}
-                      </button>
-                      <button
-                        onClick={() => handleExportCompanyCsv(comp, companyOrders)}
-                        className={THEME_CLASSES.buttonSecondary}
-                        title="Download primary purchase order CSV aggregated SKU-wise"
-                      >
-                        <Download size={14} /> Export PO (CSV)
-                      </button>
-                      <button
-                        onClick={() => handleCopyCompanySummaryText(comp, companyOrders)}
-                        className={THEME_CLASSES.buttonSecondary}
-                        title="Copy text summary to paste in manufacturer portal"
-                      >
-                        <Copy size={13} /> Copy Text
-                      </button>
-                      <button
-                        onClick={() => setExpandedCompanyId(isExpanded ? null : comp.id)}
-                        className={THEME_CLASSES.buttonSecondary}
-                      >
-                        {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                        {isExpanded ? 'Hide Stores' : `Store Orders (${companyOrders.length})`}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* SKU Aggregation Table */}
-                  {skuList.length === 0 ? (
-                    <div className="p-6 text-center text-fg-subtle text-xs italic bg-muted rounded-xl border border-dashed border-border">
-                      No verified store orders captured for {comp.name} under current filter scope.
-                    </div>
-                  ) : (
-                    <div className="space-y-4">
-                      <div className={THEME_CLASSES.tableWrapper}>
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-left border-collapse text-xs">
-                            <thead>
-                              <tr className={THEME_CLASSES.tableHeadRow}>
-                                <th className="py-2.5 px-3">SKU Code</th>
-                                <th className="py-2.5 px-3">Product Description</th>
-                                <th className="py-2.5 px-3">Pack Size</th>
-                                <th className="py-2.5 px-3 text-right">Consolidated Qty (pcs)</th>
-                                <th className="py-2.5 px-3 text-right">Depot Avail (Live)</th>
-                                <th className="py-2.5 px-3 text-right">Rate (₹)</th>
-                                <th className="py-2.5 px-3 text-right">Total Gross Value (₹)</th>
+                    {/* SKU Net PO Table */}
+                    <div className={THEME_CLASSES.tableWrapper}>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className={THEME_CLASSES.tableHeadRow}>
+                              <th className="py-2.5 px-3">SKU Code</th>
+                              <th className="py-2.5 px-3">Product Description</th>
+                              <th className="py-2.5 px-3">Pack Size</th>
+                              <th className="py-2.5 px-3 text-right">Verified Order Qty</th>
+                              <th className="py-2.5 px-3 text-right">Leftover Warehouse Stock</th>
+                              <th className="py-2.5 px-3 text-right">Net PO Qty</th>
+                              <th className="py-2.5 px-3 text-right">Rate (₹)</th>
+                              <th className="py-2.5 px-3 text-right">Net PO Value (₹)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border text-fg">
+                            {planItems.map((item) => (
+                              <tr key={item.skuId} className={`${THEME_CLASSES.tableRow} font-mono text-[11px]`}>
+                                <td className="py-2 px-3 font-bold text-brand-fg">{item.skuCode}</td>
+                                <td className="py-2 px-3 font-sans font-semibold text-fg-emphasized">{item.skuName}</td>
+                                <td className="py-2 px-3 font-sans text-fg-muted">{item.packSize}</td>
+                                <td className="py-2 px-3 text-right font-bold text-fg-emphasized tabular-nums">
+                                  {item.totalVerifiedDemand.toLocaleString()}
+                                </td>
+                                <td className="py-2 px-3 text-right font-bold tabular-nums">
+                                  <span
+                                    className={
+                                      item.leftoverAvailable >= item.totalVerifiedDemand
+                                        ? THEME_CLASSES.badgeSuccess
+                                        : item.leftoverAvailable > 0
+                                        ? THEME_CLASSES.badgePending
+                                        : THEME_CLASSES.badgeAlert
+                                    }
+                                  >
+                                    {item.leftoverAvailable.toLocaleString()} pcs
+                                  </span>
+                                </td>
+                                <td className="py-2 px-3 text-right font-bold text-warning-fg tabular-nums">
+                                  {item.netPoQuantity.toLocaleString()} pcs
+                                </td>
+                                <td className="py-2 px-3 text-right text-fg-muted tabular-nums">
+                                  ₹{item.landingPrice}
+                                </td>
+                                <td className="py-2 px-3 text-right font-bold text-success-fg tabular-nums">
+                                  ₹{item.netPoLandingValue.toLocaleString('en-IN')}
+                                </td>
                               </tr>
-                            </thead>
-                            <tbody className="divide-y divide-border text-fg">
-                              {skuList.map((item, idx) => (
-                                <tr key={idx} className={`${THEME_CLASSES.tableRow} font-mono text-[11px]`}>
-                                  <td className="py-2 px-3 font-bold text-brand-fg">{item.code}</td>
-                                  <td className="py-2 px-3 font-sans font-semibold text-fg-emphasized">{item.name}</td>
-                                  <td className="py-2 px-3 font-sans text-fg-muted">{item.pack}</td>
-                                  <td className="py-2 px-3 text-right font-bold text-warning-fg tabular-nums">{item.quantity.toLocaleString()}</td>
-                                  <td className="py-2 px-3 text-right font-bold tabular-nums">
-                                    <span
-                                      className={
-                                        item.depotAvail >= item.quantity
-                                          ? THEME_CLASSES.badgeSuccess
-                                          : item.depotAvail > 0
-                                          ? THEME_CLASSES.badgePending
-                                          : THEME_CLASSES.badgeAlert
-                                      }
-                                    >
-                                      {item.depotAvail.toLocaleString()} pcs
+                            ))}
+                            <tr className="bg-muted font-bold border-t border-border-strong text-xs">
+                              <td colSpan={3} className="py-3 px-3 text-fg uppercase font-sans">
+                                Total Net PO for {comp.name} ({dpName}):
+                              </td>
+                              <td className="py-3 px-3 text-right font-mono text-fg-emphasized text-sm tabular-nums">
+                                {grp.totalDemandQty.toLocaleString()} pcs
+                              </td>
+                              <td className="py-3 px-3"></td>
+                              <td className="py-3 px-3 text-right font-mono text-warning-fg text-sm tabular-nums">
+                                {grp.totalNetPoQty.toLocaleString()} pcs
+                              </td>
+                              <td className="py-3 px-3"></td>
+                              <td className="py-3 px-3 text-right font-mono text-success-fg text-sm tabular-nums">
+                                ₹{grp.totalNetPoValue.toLocaleString('en-IN')}
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Expandable Store Orders Breakdown Drawer */}
+                    {isExpanded && (
+                      <div className="bg-muted border border-border p-4 rounded-xl space-y-3">
+                        <div className="flex items-center justify-between text-xs font-semibold border-b border-border pb-2">
+                          <span className="text-fg flex items-center gap-1.5 font-bold">
+                            <Building size={14} className="text-brand-fg" />
+                            Store Orders Included ({grpOrders.length})
+                          </span>
+                        </div>
+
+                        <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                          {grpOrders.map((ord) => {
+                            const compLines = (ord.lines || []).filter(
+                              (l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id
+                            );
+                            const compQty = compLines.reduce((s, l) => s + (l.verified_quantity ?? l.quantity), 0);
+                            const compVal = compLines.reduce((s, l) => s + l.total, 0);
+
+                            return (
+                              <div
+                                key={ord.id}
+                                className="bg-surface border border-border p-3 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs"
+                              >
+                                <div>
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-mono font-bold text-brand-fg">{ord.order_number}</span>
+                                    <span className="text-fg-subtle tabular-nums">
+                                      {formatBestISTDateTime([ord.created_at, ord.order_date])}
                                     </span>
-                                  </td>
-                                  <td className="py-2 px-3 text-right text-fg-muted tabular-nums">₹{item.unit_price}</td>
-                                  <td className="py-2 px-3 text-right font-bold text-success-fg tabular-nums">₹{item.total.toLocaleString('en-IN')}</td>
-                                </tr>
-                              ))}
-                              <tr className="bg-muted font-bold border-t border-border-strong text-xs">
-                                <td colSpan={3} className="py-3 px-3 text-fg uppercase font-sans">
-                                  Total Consolidated Primary Order for {comp.name}:
-                                </td>
-                                <td className="py-3 px-3 text-right font-mono text-warning-fg text-sm tabular-nums">
-                                  {totalCompanyQty.toLocaleString()} pcs
-                                </td>
-                                <td className="py-3 px-3"></td>
-                                <td className="py-3 px-3"></td>
-                                <td className="py-3 px-3 text-right font-mono text-success-fg text-sm tabular-nums">
-                                  ₹{totalCompanyVal.toLocaleString('en-IN')}
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
+                                    <span className={getStatusBadgeClasses(ord.status)}>
+                                      {formatHumanStatus(ord.status)}
+                                    </span>
+                                    {ord.commission_agent_name && (
+                                      <span className="text-[10px] text-fg-subtle">
+                                        Agent: {ord.commission_agent_name}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-fg font-semibold mt-0.5">
+                                    {ord.retailer_name_raw}{' '}
+                                    <span className="text-fg-muted font-normal">| {ord.beat_name}</span>
+                                  </p>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <div className="text-right tabular-nums">
+                                    <div className="text-fg-subtle text-[11px]">
+                                      {compLines.length} {comp.code} SKUs | {compQty} Pcs
+                                    </div>
+                                    <div className="font-bold text-success-fg font-mono">
+                                      ₹{compVal.toLocaleString('en-IN')}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenOrderDetail(ord)}
+                                    className={`${THEME_CLASSES.buttonSecondary} !p-1.5`}
+                                    title="View full order line details"
+                                  >
+                                    <Eye size={14} />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
-
-                      {/* Expandable Store Orders Breakdown Drawer */}
-                      {isExpanded && (
-                        <div className="bg-muted border border-border p-4 rounded-xl space-y-3">
-                          <div className="flex items-center justify-between text-xs font-semibold border-b border-border pb-2">
-                            <span className="text-fg flex items-center gap-1.5 font-bold">
-                              <Building size={14} className="text-brand-fg" />
-                              Underlying Store Orders with {comp.code} SKUs ({companyOrders.length})
-                            </span>
-                            <span className="text-[11px] text-fg-muted tabular-nums">
-                              {comp.code} Order Portion Total: <strong className="text-success-fg font-mono">₹{totalCompanyVal.toLocaleString('en-IN')}</strong>
-                            </span>
-                          </div>
-
-                          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                            {companyOrders.map((ord) => {
-                              const compLines = (ord.lines || []).filter(
-                                (l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id
-                              );
-                              const compQty = compLines.reduce((s, l) => s + l.quantity, 0);
-                              const compVal = compLines.reduce((s, l) => s + l.total, 0);
-                              const stockEval = depotEvals[ord.id];
-                              const isVerStatus = ord.status === 'VERIFIED' || ord.status === 'VERIFIED_BY_BILLING';
-
-                              return (
-                                <div
-                                  key={ord.id}
-                                  className="bg-surface border border-border p-3 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs"
-                                >
-                                  <div>
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <span className="font-mono font-bold text-brand-fg">{ord.order_number}</span>
-                                      <span className="text-fg-subtle tabular-nums">{formatBestISTDateTime([ord.created_at, ord.order_date])}</span>
-                                      <span className={getStatusBadgeClasses(ord.status)}>
-                                        {formatHumanStatus(ord.status)}
-                                      </span>
-                                      {isVerStatus && stockEval && (
-                                        <span
-                                          className={
-                                            stockEval.status === 'FULL_STOCK'
-                                              ? THEME_CLASSES.badgeSuccess
-                                              : stockEval.status === 'PARTIAL_STOCK'
-                                              ? THEME_CLASSES.badgePending
-                                              : THEME_CLASSES.badgeAlert
-                                          }
-                                        >
-                                          {stockEval.status === 'FULL_STOCK'
-                                            ? 'Depot: Full Stock'
-                                            : stockEval.status === 'PARTIAL_STOCK'
-                                            ? `Depot: Partial (${stockEval.totalFulfillableQty}/${stockEval.totalOrderedQty})`
-                                            : 'Depot: No Stock (PO Needed)'}
-                                        </span>
-                                      )}
-                                      {ord.commission_agent_name && (
-                                        <span className="text-[10px] text-fg-subtle">
-                                          Agent: {ord.commission_agent_name}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <p className="text-fg font-semibold mt-0.5">
-                                      {ord.retailer_name_raw} <span className="text-fg-muted font-normal">| {ord.beat_name}</span>
-                                    </p>
-                                  </div>
-
-                                  <div className="flex items-center gap-2">
-                                    <div className="text-right tabular-nums">
-                                      <div className="text-fg-subtle text-[11px]">
-                                        {compLines.length} {comp.code} SKUs | {compQty} Pcs
-                                      </div>
-                                      <div className="font-bold text-success-fg font-mono">
-                                        ₹{compVal.toLocaleString('en-IN')}
-                                      </div>
-                                    </div>
-                                    {isVerStatus && stockEval?.status === 'FULL_STOCK' && !stockEval.isMultiCompanyOrder && (
-                                      <button
-                                        onClick={() => {
-                                          const res = confirmOrdersFromDepotStock([ord.id], currentUser?.name || 'Order Puncher');
-                                          setPoActionBanner({
-                                            type: res.success ? 'success' : 'error',
-                                            text: res.message,
-                                          });
-                                        }}
-                                        className={`${THEME_CLASSES.buttonSuccess} !px-2.5 !py-1 !text-[10px]`}
-                                        title="Confirm directly from Depot Stock without Principal PO"
-                                      >
-                                        <Warehouse size={11} /> Confirm Stock
-                                      </button>
-                                    )}
-                                    {isVerStatus && stockEval?.status === 'PARTIAL_STOCK' && (
-                                      <button
-                                        onClick={() => {
-                                          setDepotStockModal({
-                                            company: comp,
-                                            eligibleOrders: [ord],
-                                            evaluations: { [ord.id]: stockEval },
-                                          });
-                                        }}
-                                        className="px-2.5 py-1 rounded-lg bg-warning-subtle hover:bg-warning-muted text-warning-fg border border-warning-border text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-                                        title="Split available depot stock & route shortage to Principal PO"
-                                      >
-                                        <GitBranch size={11} /> Split Stock / PO
-                                      </button>
-                                    )}
-                                    <button
-                                      onClick={() => handleOpenOrderDetail(ord)}
-                                      className={`${THEME_CLASSES.buttonSecondary} !p-1.5`}
-                                      title="View full order line details"
-                                    >
-                                      <Eye size={14} />
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                    )}
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       )}
@@ -2204,63 +1319,7 @@ export const OrderCapture: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 4: PORTAL SUBMISSION HISTORY */}
-      {activeTab === 'AUDIT_LOGS' && (
-        <div className="space-y-4">
-          <div className={`${THEME_CLASSES.card} p-4 flex items-center justify-between`}>
-            <div>
-              <h3 className="text-sm font-bold text-fg-emphasized flex items-center gap-2">
-                <FileText size={16} className="text-brand-fg" /> Principal Portal Compilation Audit Trail
-              </h3>
-              <p className="text-xs text-fg-muted mt-0.5">
-                Log of compiled order CSV exports generated for principal portals (Britannia, Marico, Parle, ITC, etc.).
-              </p>
-            </div>
-          </div>
-
-          <div className={THEME_CLASSES.tableWrapper}>
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className={THEME_CLASSES.tableHeadRow}>
-                  <th className="py-3 px-4">Export Timestamp</th>
-                  <th className="py-3 px-4">Principal Company</th>
-                  <th className="py-3 px-4 text-center">Orders Included</th>
-                  <th className="py-3 px-4 text-center">SKU Count</th>
-                  <th className="py-3 px-4 text-right">Total Quantity</th>
-                  <th className="py-3 px-4 text-right">Total Value (₹)</th>
-                  <th className="py-3 px-4">Exported File</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border text-fg">
-                {sortNewestFirst(auditLogs).map((log) => (
-                  <tr key={log.id} className={THEME_CLASSES.tableRow}>
-                    <td className="py-3 px-4 font-mono text-fg-muted tabular-nums">{formatISTDateTime(log.timestamp)}</td>
-                    <td className="py-3 px-4 font-bold text-fg-emphasized">
-                      {log.company_name} ({log.company_code})
-                    </td>
-                    <td className="py-3 px-4 text-center font-mono font-bold text-brand-fg tabular-nums">{log.order_count}</td>
-                    <td className="py-3 px-4 text-center font-mono tabular-nums">{log.sku_count}</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-warning-fg tabular-nums">
-                      {log.total_quantity.toLocaleString()} pcs
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-success-fg tabular-nums">
-                      ₹{log.total_value.toLocaleString('en-IN')}
-                    </td>
-                    <td className="py-3 px-4">
-                      <span className="text-[11px] font-mono text-fg-muted flex items-center gap-1">
-                        <Download size={12} className="text-brand-fg" />
-                        {log.file_name}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* TAB: DISTRIBUTORS & INSTITUTIONS (BE DIRECT SCOPE) */}
+      {/* TAB: DISTRIBUTORS & INSTITUTIONS */}
       {activeTab === 'DISTRIBUTORS_INSTITUTIONS' && (
         <BEDistributorOrdersView />
       )}
@@ -2490,11 +1549,6 @@ export const OrderCapture: React.FC = () => {
                     </div>
                   )}
 
-                  {newRetGstin.length === 0 && (
-                    <p className="text-[10px] text-fg-subtle italic">
-                      Tip: For unregistered / composition stores, leave the GSTIN field empty.
-                    </p>
-                  )}
 
                   <div className="flex justify-end gap-2 pt-3 border-t border-border">
                     <button
@@ -2517,54 +1571,6 @@ export const OrderCapture: React.FC = () => {
                 </form>
               );
             })()}
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: SANITY EXCEPTION FLAGGING */}
-      {flaggingOrder && (
-        <div className={THEME_CLASSES.modalBackdrop}>
-          <div className={`${THEME_CLASSES.modalPanel} max-w-md p-6 space-y-4`}>
-            <div className="flex items-center justify-between pb-2 border-b border-border">
-              <h3 className="text-sm font-bold text-destructive-fg flex items-center gap-2">
-                <AlertOctagon size={16} /> Flag Order Sanity Exception
-              </h3>
-              <button onClick={() => setFlaggingOrder(null)} className="text-fg-muted hover:text-fg-emphasized font-bold text-xs cursor-pointer">
-                ✕
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveFlag} className="space-y-3 text-xs">
-              <p className="text-fg-muted">
-                Flagging order <strong className="text-fg-emphasized">{flaggingOrder.order_number}</strong> ({flaggingOrder.retailer_name_raw}).
-                This notifies the field agent / office admin for clarification.
-              </p>
-
-              <div>
-                <label className="block text-[11px] text-fg-muted mb-1">Exception / Flag Reason *</label>
-                <textarea
-                  required
-                  rows={3}
-                  placeholder="e.g. SKU rate variance, missing GSTIN or suspicious order quantity..."
-                  value={flagReason}
-                  onChange={(e) => setFlagReason(e.target.value)}
-                  className={`${THEME_CLASSES.input} w-full p-2.5`}
-                ></textarea>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setFlaggingOrder(null)}
-                  className={THEME_CLASSES.buttonSecondary}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className={THEME_CLASSES.buttonDestructiveSolid}>
-                  Flag & Request Clarification
-                </button>
-              </div>
-            </form>
           </div>
         </div>
       )}
@@ -2630,6 +1636,7 @@ export const OrderCapture: React.FC = () => {
                     'VERIFIED',
                     'VERIFIED_BY_BILLING',
                     'CONFIRMED',
+                    'READY_FOR_DISPATCH',
                     'INVOICED',
                     'DELIVERED',
                     'PO_GENERATED',
@@ -2765,6 +1772,7 @@ export const OrderCapture: React.FC = () => {
                     'VERIFIED',
                     'VERIFIED_BY_BILLING',
                     'CONFIRMED',
+                    'READY_FOR_DISPATCH',
                     'INVOICED',
                     'VERIFIED_AND_INVOICED',
                     'DELIVERED',
@@ -3047,370 +2055,6 @@ export const OrderCapture: React.FC = () => {
                 </div>
               </div>
             )}
-          </div>
-        </div>
-      )}
-
-      {/* RATE & QUANTITY VERIFICATION GATE MODAL */}
-      {rateVerifyModal && (
-        <div className={THEME_CLASSES.modalBackdrop}>
-          <div className={`${THEME_CLASSES.modalPanel} max-w-4xl max-h-[90vh] overflow-y-auto p-6 space-y-5`}>
-            <div className="flex items-center justify-between pb-3 border-b border-border">
-              <div className="flex items-center gap-3">
-                <CompanyLogo
-                  logoUrl={rateVerifyModal.company.logo_url}
-                  name={rateVerifyModal.company.name}
-                  code={rateVerifyModal.company.code}
-                  size="md"
-                />
-                <div>
-                  <h3 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
-                    Verify Rates &amp; Quantities Gate — {rateVerifyModal.company.name}
-                  </h3>
-                  <p className="text-xs text-fg-muted mt-0.5">
-                    Stage 3 PO-Only Gate: Read-only Admin SKU Master Landing Rates &amp; BE-Verified Quantities ({rateVerifyModal.orders.length} underlying store orders)
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => {
-                  setRateVerifyModal(null);
-                  setModalFormError(null);
-                }}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                ✕
-              </button>
-            </div>
-
-            {modalFormError && (
-              <div className="p-2.5 rounded-xl bg-destructive-subtle border border-destructive-border text-destructive-fg text-xs font-medium flex items-center justify-between gap-2">
-                <span>{modalFormError}</span>
-                <button type="button" onClick={() => setModalFormError(null)} className="font-bold cursor-pointer">✕</button>
-              </div>
-            )}
-
-            {/* SKU Line Item Audit Table */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-fg-muted font-semibold">SKU Line Items ({rateVerifyModal.items.length})</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const allTrue = rateVerifyModal.items.every((i) => i.verified);
-                    setRateVerifyModal({
-                      ...rateVerifyModal,
-                      items: rateVerifyModal.items.map((i) => ({ ...i, verified: !allTrue })),
-                    });
-                  }}
-                  className="text-brand-fg hover:underline font-semibold text-xs flex items-center gap-1 cursor-pointer"
-                >
-                  <CheckSquare size={13} /> {rateVerifyModal.items.every((i) => i.verified) ? 'Uncheck All' : 'Verify All SKU Lines'}
-                </button>
-              </div>
-
-              <div className={THEME_CLASSES.tableWrapper}>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className={THEME_CLASSES.tableHeadRow}>
-                        <th className="py-2.5 px-3">SKU Code</th>
-                        <th className="py-2.5 px-3">Product Description</th>
-                        <th className="py-2.5 px-3">Pack</th>
-                        <th className="py-2.5 px-3 text-right">Demanded Qty</th>
-                        <th className="py-2.5 px-3 text-right">Store Selling Rate</th>
-                        <th className="py-2.5 px-3 text-right">Master Landing Price</th>
-                        <th className="py-2.5 px-3 text-right">Gross PO Value</th>
-                        <th className="py-2.5 px-3 text-center">Verify Gate</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border text-fg">
-                      {rateVerifyModal.items.map((it, idx) => (
-                        <tr key={idx} className={`${THEME_CLASSES.tableRow} text-[11px] font-mono`}>
-                          <td className="py-2.5 px-3 font-bold text-brand-fg">{it.sku_code}</td>
-                          <td className="py-2.5 px-3 font-sans font-semibold text-fg-emphasized">{it.sku_name}</td>
-                          <td className="py-2.5 px-3 font-sans text-fg-muted">{it.pack_size}</td>
-                          <td className="py-2.5 px-3 text-right font-bold text-warning-fg tabular-nums">{it.total_quantity.toLocaleString()} pcs</td>
-                          <td className="py-2.5 px-3 text-right text-fg-muted tabular-nums">₹{it.store_avg_price}</td>
-                          <td className="py-2.5 px-3 text-right font-bold text-info-fg tabular-nums">₹{it.master_landing_price}</td>
-                          <td className="py-2.5 px-3 text-right font-bold text-success-fg tabular-nums">₹{it.total_landing_amount.toLocaleString('en-IN')}</td>
-                          <td className="py-2.5 px-3 text-center">
-                            <input
-                              type="checkbox"
-                              checked={it.verified}
-                              onChange={(e) => {
-                                const copy = [...rateVerifyModal.items];
-                                copy[idx].verified = e.target.checked;
-                                setRateVerifyModal({ ...rateVerifyModal, items: copy });
-                              }}
-                              className="w-4 h-4 rounded text-brand-solid bg-surface border-border cursor-pointer"
-                            />
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            {/* Summary & Confirmation */}
-            <div className="bg-muted border border-border p-4 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs tabular-nums">
-              <div>
-                <div className="text-fg-muted">Total Primary PO Landing Value:</div>
-                <div className="text-base font-bold text-success-fg font-mono">
-                  ₹{rateVerifyModal.items.reduce((s, i) => s + i.total_landing_amount, 0).toLocaleString('en-IN')}
-                </div>
-              </div>
-              <div className="text-right">
-                <div className="text-fg-muted">Verification Status:</div>
-                <div className="text-xs font-bold text-info-fg font-mono">
-                  {rateVerifyModal.items.filter((i) => i.verified).length} of {rateVerifyModal.items.length} SKUs Verified
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setRateVerifyModal(null);
-                  setModalFormError(null);
-                }}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                Close Without Saving
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const allVerified = rateVerifyModal.items.every((i) => i.verified);
-                  if (!allVerified) {
-                    setModalFormError('Please check and verify all SKU lines before generating the Principal PO.');
-                    return;
-                  }
-
-                  const poNumber = `PO-${rateVerifyModal.company.code}-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
-                  const items = rateVerifyModal.items.map((i) => ({
-                    sku_id: i.sku_id,
-                    sku_code: i.sku_code,
-                    sku_name: i.sku_name,
-                    pack_size: i.pack_size,
-                    total_quantity: i.total_quantity,
-                    demanded_quantity: i.total_quantity,
-                    purchase_price: i.master_landing_price,
-                    master_landing_price: i.master_landing_price,
-                    total_amount: i.total_landing_amount,
-                    verified_rate: true,
-                    is_rate_verified: true,
-                  }));
-
-                  const totalUnits = items.reduce((s, i) => s + i.total_quantity, 0);
-                  const totalVal = items.reduce((s, i) => s + i.total_amount, 0);
-
-                  addPurchaseOrder({
-                    id: `po_${Date.now()}_${rateVerifyModal.company.code.toLowerCase()}`,
-                    tenant_id: activeTenant?.id || 't1',
-                    po_number: poNumber,
-                    company_id: rateVerifyModal.company.id,
-                    company_name: rateVerifyModal.company.name,
-                    company_code: rateVerifyModal.company.code,
-                    status: 'SUBMITTED_TO_PRINCIPLE',
-                    gate_verified_by: currentUser?.name || 'Order Puncher',
-                    items,
-                    total_quantity: totalUnits,
-                    total_amount: totalVal,
-                    created_at: new Date().toISOString(),
-                    submitted_at: new Date().toISOString(),
-                    linked_order_ids: rateVerifyModal.orders.map((o) => o.id),
-                    notes: `Verified by Order Puncher Rate Gate. Submitted to ${rateVerifyModal.company.name}.`,
-                  });
-
-                  setPoActionBanner({
-                    type: 'success',
-                    showPoTabLink: true,
-                    text: `Rates & Quantities verified. Principal PO ${poNumber} submitted and ${rateVerifyModal.orders.length} store order(s) updated to CONFIRMED.`,
-                  });
-                  setModalFormError(null);
-                  setRateVerifyModal(null);
-                  setActiveTab('PRINCIPLE_POS');
-                }}
-                className={THEME_CLASSES.buttonPrimary}
-              >
-                <CheckCircle2 size={15} /> Lock Gate & Submit Principal PO
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* FAST-TRACK CONFIRMATION FROM EXISTING DEPOT STOCK & PARTIAL SPLIT MODAL */}
-      {depotStockModal && (
-        <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
-          <div className={`${THEME_CLASSES.modalPanel} max-w-3xl p-6 space-y-4 my-8`}>
-            <div className="flex items-start justify-between gap-3 pb-3 border-b border-border">
-              <div className="flex items-center gap-3">
-                <CompanyLogo
-                  logoUrl={depotStockModal.company.logo_url}
-                  name={depotStockModal.company.name}
-                  code={depotStockModal.company.code}
-                  size="md"
-                />
-                <div>
-                  <h3 className="text-base font-bold text-fg-emphasized">
-                    Fast-Track Confirmation from Existing Depot Stock ({depotStockModal.company.code})
-                  </h3>
-                  <p className="text-xs text-fg-muted">
-                    Live Stock Check deducts un-dispatched CONFIRMED/INVOICED reservations. Confirm full orders directly or split partial stock & route shortages to Principal PO.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDepotStockModal(null)}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="space-y-3 max-h-[55vh] overflow-y-auto pr-1 text-xs">
-              {depotStockModal.eligibleOrders.map((ord) => {
-                const ev = depotStockModal.evaluations[ord.id];
-                if (!ev) return null;
-                const dp = dispatchPoints.find((d) => d.id === ev.dispatchPointId);
-
-                return (
-                  <div
-                    key={ord.id}
-                    className={`p-3.5 rounded-xl border space-y-2.5 bg-muted ${
-                      ev.status === 'FULL_STOCK'
-                        ? 'border-success-border'
-                        : ev.status === 'PARTIAL_STOCK'
-                        ? 'border-warning-border'
-                        : 'border-border opacity-75'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-mono font-bold text-fg-emphasized">{ord.order_number}</span>
-                          <span className="text-fg-muted">| {ord.retailer_name_raw}</span>
-                          <span className={THEME_CLASSES.badgeNeutral}>
-                            {dp?.name || ev.dispatchPointId}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-fg-muted mt-0.5 tabular-nums">
-                          Total Value: <strong className="text-success-fg">₹{(ord.total_amount || 0).toLocaleString('en-IN')}</strong>
-                          {' • '}Fulfillable: <strong className="text-fg-emphasized">{ev.totalFulfillableQty} / {ev.totalOrderedQty} pcs</strong>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        {ev.status === 'FULL_STOCK' && !ev.isMultiCompanyOrder && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const res = confirmOrdersFromDepotStock([ord.id], currentUser?.name || 'Order Puncher');
-                              setPoActionBanner({
-                                type: res.success ? 'success' : 'error',
-                                text: res.message,
-                              });
-                              setDepotStockModal(null);
-                            }}
-                            className={THEME_CLASSES.buttonSuccess}
-                          >
-                            <CheckCircle2 size={13} /> Confirm Full from Depot Stock
-                          </button>
-                        )}
-                        {(ev.status === 'PARTIAL_STOCK' || (ev.status === 'FULL_STOCK' && ev.isMultiCompanyOrder && ev.totalFulfillableQty > 0)) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const allocMap: Record<string, number> = {};
-                              ev.lines.forEach((l) => {
-                                allocMap[l.lineId] = l.fulfillableQty;
-                              });
-                              const res = splitAndConfirmOrderFromDepotStock(
-                                ord.id,
-                                allocMap,
-                                currentUser?.name || 'Order Puncher'
-                              );
-                              setPoActionBanner({
-                                type: res.success ? 'success' : 'error',
-                                text: res.message,
-                              });
-                              setDepotStockModal(null);
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-warning-solid hover:bg-warning-emph text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <GitBranch size={13} /> Split Available ({ev.totalFulfillableQty} pcs) & Route Shortage ({ev.totalShortageQty} pcs) to PO
-                          </button>
-                        )}
-                        {ev.status === 'NO_STOCK' && (
-                          <span className={THEME_CLASSES.badgeAlert}>
-                            No Depot Stock — Use Principal PO
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2 border-t border-border">
-                      {ev.lines.map((l) => (
-                        <div
-                          key={l.lineId}
-                          className="p-2 rounded-lg bg-surface border border-border flex items-center justify-between text-[11px]"
-                        >
-                          <span className="text-fg font-medium truncate pr-2">{l.skuName}</span>
-                          <span className="font-mono shrink-0 tabular-nums">
-                            <span className="text-success-fg font-bold">{l.fulfillableQty}</span>
-                            <span className="text-fg-subtle"> / {l.orderedQty} pcs</span>
-                            {l.shortageQty > 0 && (
-                              <span className="ml-1.5 text-warning-fg">(-{l.shortageQty} PO)</span>
-                            )}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-border">
-              <button
-                type="button"
-                onClick={() => setDepotStockModal(null)}
-                className={THEME_CLASSES.buttonSecondary}
-              >
-                Close
-              </button>
-              {(() => {
-                const fullIds = depotStockModal.eligibleOrders
-                  .filter((o) => {
-                    const ev = depotStockModal.evaluations[o.id];
-                    return ev && ev.status === 'FULL_STOCK' && !ev.isMultiCompanyOrder;
-                  })
-                  .map((o) => o.id);
-                if (fullIds.length === 0) return null;
-                return (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const res = confirmOrdersFromDepotStock(fullIds, currentUser?.name || 'Order Puncher');
-                      setPoActionBanner({
-                        type: res.success ? 'success' : 'error',
-                        text: res.message,
-                      });
-                      setDepotStockModal(null);
-                    }}
-                    className={THEME_CLASSES.buttonSuccess}
-                  >
-                    <Warehouse size={14} /> Confirm All Full-Stock Orders ({fullIds.length})
-                  </button>
-                );
-              })()}
-            </div>
           </div>
         </div>
       )}

@@ -681,9 +681,6 @@ export const AdminOwnerAnalytics: React.FC<AdminOwnerAnalyticsProps> = ({
                 <BarChart3 size={15} className="text-brand-fg" />
                 Sales vs. Collection Trend (Last {trendRange} Days)
               </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                Daily Billed Sales (bars) vs. Verified Cash &amp; Bank Collections (line).
-              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5 text-xs">
               <div className="flex items-center gap-2.5 font-mono tabular-nums text-[11px]">
@@ -892,9 +889,6 @@ export const AdminOwnerAnalytics: React.FC<AdminOwnerAnalyticsProps> = ({
                   {periodLabel}
                 </span>
               </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                Sales split by principal (brand orders). Click any bar to cross-filter SKUs.
-              </p>
             </div>
             {selectedCompanyId && (
               <button
@@ -991,9 +985,6 @@ export const AdminOwnerAnalytics: React.FC<AdminOwnerAnalyticsProps> = ({
                   {periodLabel}
                 </span>
               </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                Sales share across customer orders ({periodLabel}) and live net receivable.
-              </p>
             </div>
             <button
               type="button"
@@ -1065,9 +1056,6 @@ export const AdminOwnerAnalytics: React.FC<AdminOwnerAnalyticsProps> = ({
                   Live Snapshot
                 </span>
               </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                Live utilization against each party&apos;s own approved credit limit.
-              </p>
             </div>
             <button
               type="button"
@@ -1189,9 +1177,6 @@ export const AdminOwnerAnalytics: React.FC<AdminOwnerAnalyticsProps> = ({
                 Live Snapshot
               </span>
             </h2>
-            <p className="text-[11px] text-fg-muted mt-0.5">
-              Live sellable closing stock value at landing price alongside depot crate ledger and party custody.
-            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="inline-flex rounded-lg border border-border overflow-hidden bg-muted">
@@ -1357,11 +1342,6 @@ export const AdminOwnerAnalytics: React.FC<AdminOwnerAnalyticsProps> = ({
                   </button>
                 )}
               </h2>
-              <p className="text-[11px] text-fg-muted mt-0.5">
-                {selectedCompanyName
-                  ? `Filtered to ${selectedCompanyName} non-cancelled order lines.`
-                  : 'Ranked from all non-cancelled order lines by delivered/ordered value.'}
-              </p>
             </div>
             <Boxes size={15} className="text-fg-subtle shrink-0" />
           </div>

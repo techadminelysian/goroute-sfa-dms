@@ -12,9 +12,11 @@ import {
 } from './caRoutingLogic';
 import {
   isOrderAwaitingPhysicalDispatch,
+  isOrderReservingDepotStock,
   getDepotAvailableStockMap,
   evaluateOrdersAgainstDepotStock,
-  buildSplitOrdersForDepotAndPO,
+  computeNetPrincipalPoSkuPlan,
+  isOrderUnpunchedForCompany,
 } from './stockAvailability';
 import { normalizeFirestoreOrder, normalizeFirestoreUser, ORDER_STATUS_PRIORITY } from '../firebase/firestoreService';
 import { calculatePartyCreditBreakdown } from './creditLedger';
@@ -452,75 +454,127 @@ export async function runBEVerificationTestSuite() {
     `Got batch1=${batchEval['ord_batch_1']?.status}(${batchEval['ord_batch_1']?.totalFulfillableQty}), batch2=${batchEval['ord_batch_2']?.status}(${batchEval['ord_batch_2']?.totalFulfillableQty}, short=${batchEval['ord_batch_2']?.totalShortageQty})`
   );
 
-  // TC-09: Partial Depot Stock Split + Proportional Tax Recalculation
-  const splitSourceOrder: Order = {
+  // TC-09: 1-Order Lifecycle — Net Principal PO (Verified Demand - Leftover Stock), Whole-Order MULTI Check, and PO_GENERATED Multi-Brand Visibility
+  const multiCompanies: Company[] = [
+    {
+      id: 'comp_1',
+      tenant_id: 't1',
+      name: 'Company One',
+      code: 'C1',
+      gstin: '27AAA0000A1Z5',
+      relationship_type: 'CF',
+      contact_person: 'Contact One',
+      email: 'c1@test.in',
+      phone: '9876543210',
+      dispatch_point_id: 'dp_1',
+    },
+    {
+      id: 'comp_2',
+      tenant_id: 't1',
+      name: 'Company Two',
+      code: 'C2',
+      gstin: '27AAA0000A2Z5',
+      relationship_type: 'CF',
+      contact_person: 'Contact Two',
+      email: 'c2@test.in',
+      phone: '9876543211',
+      dispatch_point_id: 'dp_1',
+    },
+  ];
+  const multiTestSkus: SKU[] = [
+    ...testSkus,
+    {
+      id: 'sku_comp2_a',
+      tenant_id: 't1',
+      company_id: 'comp_2',
+      code: 'S2A',
+      name: 'Comp2 Butter',
+      category: 'Dairy',
+      hsn_code: '0405',
+      mrp: 100,
+      landing_price: 80,
+      selling_price: 90,
+      below_cost_flag: false,
+      expected_claim_per_unit: 0,
+      pack_size: '500g',
+      tax_rate: 5,
+    },
+  ];
+  const singleOrderForNetPo: Order = {
     ...sampleCFSOrder,
-    id: 'ord_split_src',
-    order_number: '#ORD-100',
+    id: 'ord_net_po_multi',
+    order_number: '#CFS-NET-01',
+    company_id: 'MULTI',
+    company_ids: ['comp_1', 'comp_2'],
     dispatch_point_id: 'dp_1',
     status: 'VERIFIED',
-    total_amount: 2900,
-    tax_amount: 285,
+    total_amount: 3900,
     lines: [
       {
-        id: 'ls1',
+        id: 'ln_m1',
         tenant_id: 't1',
-        order_id: 'ord_split_src',
+        order_id: 'ord_net_po_multi',
         sku_id: 'sku_gst_5',
         sku_name: 'Tea 5%',
         company_id: 'comp_1',
-        quantity: 10,
-        verified_quantity: 10,
+        quantity: 80,
+        verified_quantity: 80,
         unit_price: 100,
         landing_price: 90,
-        discount_percentage: 10,
-        discount_amount: 100,
-        total: 900,
+        total: 8000,
         is_below_cost: false,
         expected_claim_total: 0,
       },
       {
-        id: 'ls2',
+        id: 'ln_m2',
         tenant_id: 't1',
-        order_id: 'ord_split_src',
-        sku_id: 'sku_gst_12',
-        sku_name: 'Juice 12%',
-        company_id: 'comp_1',
+        order_id: 'ord_net_po_multi',
+        sku_id: 'sku_comp2_a',
+        sku_name: 'Comp2 Butter',
+        company_id: 'comp_2',
         quantity: 10,
         verified_quantity: 10,
-        unit_price: 200,
-        landing_price: 100,
-        discount_percentage: 0,
-        discount_amount: 0,
-        total: 2000,
+        unit_price: 90,
+        landing_price: 80,
+        total: 900,
         is_below_cost: false,
         expected_claim_total: 0,
       },
     ],
   };
-  const { confirmedOrder: splitConfirmed, shortageOrder: splitShortage } = buildSplitOrdersForDepotAndPO(
-    splitSourceOrder,
-    { ls1: 6, ls2: 0 },
-    testSkus,
-    'Order Puncher'
+  // ledgerBeforeDispatch has 75 on-hand for sku_gst_5 (with undispatchedReservedOrder taking 20 => 55 leftover; 0 for sku_comp2_a).
+  const wholeMultiEval = evaluateOrdersAgainstDepotStock(
+    [singleOrderForNetPo],
+    'ALL',
+    ledgerBeforeDispatch,
+    [undispatchedReservedOrder, singleOrderForNetPo],
+    multiTestSkus,
+    multiCompanies
   );
+  const netPlanComp1 = computeNetPrincipalPoSkuPlan({
+    orders: [undispatchedReservedOrder, singleOrderForNetPo],
+    companies: multiCompanies,
+    skus: multiTestSkus,
+    stockLedger: ledgerBeforeDispatch,
+    companyId: 'comp_1',
+  });
+  const poGenMultiOrder: Order = {
+    ...singleOrderForNetPo,
+    status: 'PO_GENERATED',
+    po_punched_company_ids: ['comp_1'],
+    po_ids_by_company: { comp_1: 'po_1' },
+  };
   assert(
-    'TC-09: Partial Depot Stock Split calculates child CONFIRMED (-STK) & shortage VERIFIED totals & inclusive GST accurately',
-    splitConfirmed.status === 'CONFIRMED' &&
-      splitConfirmed.fulfillment_source === 'DEPOT_STOCK' &&
-      splitConfirmed.order_number === '#ORD-100-STK' &&
-      splitConfirmed.parent_order_id === 'ord_split_src' &&
-      splitConfirmed.total_amount === 540 &&
-      splitConfirmed.tax_amount === 25.71 &&
-      splitConfirmed.taxable_subtotal === 514.29 &&
-      splitConfirmed.is_tax_inclusive === true &&
-      splitShortage.status === 'VERIFIED' &&
-      splitShortage.fulfillment_source === 'PRINCIPAL_PO' &&
-      splitShortage.total_amount === 2360 &&
-      splitShortage.tax_amount === 231.43 &&
-      splitShortage.taxable_subtotal === 2128.57 &&
-      splitShortage.is_tax_inclusive === true,
-    `Confirmed: ${splitConfirmed.order_number} amt=${splitConfirmed.total_amount} tax=${splitConfirmed.tax_amount}; Shortage: amt=${splitShortage.total_amount} tax=${splitShortage.tax_amount}`
+    'TC-09: Whole-order MULTI evaluation, Net Principal PO (80 - 55 = 25), and MULTI PO_GENERATED per-company visibility',
+    wholeMultiEval['ord_net_po_multi']?.status === 'PARTIAL_STOCK' &&
+      netPlanComp1.length === 1 &&
+      netPlanComp1[0]?.totalVerifiedDemand === 80 &&
+      netPlanComp1[0]?.leftoverAvailable === 55 &&
+      netPlanComp1[0]?.netPoQuantity === 25 &&
+      !isOrderUnpunchedForCompany(poGenMultiOrder, 'comp_1') &&
+      isOrderUnpunchedForCompany(poGenMultiOrder, 'comp_2') &&
+      ORDER_STATUS_PRIORITY['READY_FOR_DISPATCH'] > ORDER_STATUS_PRIORITY['PO_GENERATED'],
+    `Eval=${wholeMultiEval['ord_net_po_multi']?.status}, NetPlan=${JSON.stringify(netPlanComp1[0])}, UnpunchedC1=${isOrderUnpunchedForCompany(poGenMultiOrder, 'comp_1')}, UnpunchedC2=${isOrderUnpunchedForCompany(poGenMultiOrder, 'comp_2')}`
   );
 
   // TC-10: INVOICED > DELIVERED precedence & exclusion from Pending Dispatch / Stock Reservation
@@ -822,6 +876,136 @@ export async function runBEVerificationTestSuite() {
       mobileNormalized.lines[1].tax_amount === 50 &&
       breakdownZeroCheck.gstAmount === 0,
     `Got mobileNormalized=${JSON.stringify({ total: mobileNormalized.total_amount, taxable: mobileNormalized.taxable_subtotal, tax: mobileNormalized.tax_amount, lines: mobileNormalized.lines.map((l) => ({ r: l.tax_rate, t: l.tax_amount })) })}`
+  );
+
+  // 19. isOrderReservingDepotStock excludes un-inwarded PO orders while reserving CONFIRMED / READY_FOR_DISPATCH
+  const ledgerStockSample: StockLedgerEntry[] = [
+    {
+      id: 'st_test_res_1',
+      tenant_id: 'tenant_ms_enterprises',
+      timestamp: '2026-12-23T08:00:00Z',
+      entry_type: 'INWARD',
+      dispatch_point_id: 'dp_test_res',
+      sku_id: 'sku_res_1',
+      quantity: 25,
+      reference_doc_id: 'PO-RES-1',
+    } as any,
+  ];
+  const poWaitingOrd: Order = {
+    ...sampleCFSOrder,
+    id: 'ord_po_waiting_res',
+    order_number: '#PO-WAIT-1',
+    dispatch_point_id: 'dp_test_res',
+    status: 'PO_GENERATED',
+    lines: [
+      {
+        id: 'l_pw',
+        tenant_id: 'tenant_ms_enterprises',
+        order_id: 'ord_po_waiting_res',
+        sku_id: 'sku_res_1',
+        sku_name: 'SKU Res 1',
+        quantity: 20,
+        unit_price: 100,
+        landing_price: 85,
+        is_below_cost: false,
+        expected_claim_total: 0,
+        total: 2000,
+      },
+    ],
+  };
+  const readyDispatchOrd: Order = {
+    ...sampleCFSOrder,
+    id: 'ord_ready_res',
+    order_number: '#READY-1',
+    dispatch_point_id: 'dp_test_res',
+    status: 'READY_FOR_DISPATCH',
+    lines: [
+      {
+        id: 'l_rd',
+        tenant_id: 'tenant_ms_enterprises',
+        order_id: 'ord_ready_res',
+        sku_id: 'sku_res_1',
+        sku_name: 'SKU Res 1',
+        quantity: 5,
+        unit_price: 100,
+        landing_price: 85,
+        is_below_cost: false,
+        expected_claim_total: 0,
+        total: 500,
+      },
+    ],
+  };
+  const stockMapWithPoWaiting = getDepotAvailableStockMap(
+    'dp_test_res',
+    ledgerStockSample,
+    [poWaitingOrd, readyDispatchOrd]
+  );
+  assert(
+    '19. isOrderReservingDepotStock excludes PO_GENERATED so un-inwarded POs never drain physical warehouse stock (25 - 5 = 20 avail)',
+    !isOrderReservingDepotStock(poWaitingOrd, ledgerStockSample) &&
+      isOrderReservingDepotStock(readyDispatchOrd, ledgerStockSample) &&
+      stockMapWithPoWaiting['sku_res_1']?.availableForConfirmation === 20,
+    `Got avail=${stockMapWithPoWaiting['sku_res_1']?.availableForConfirmation}`
+  );
+
+  // 20. Non-greedy evaluateOrdersAgainstDepotStock: PARTIAL_STOCK order never drains stock needed by later FULL_STOCK order
+  const largeVerifiedOrder: Order = {
+    ...sampleCFSOrder,
+    id: 'ord_large_partial',
+    order_number: '#ORD-LARGE',
+    dispatch_point_id: 'dp_test_res',
+    status: 'VERIFIED',
+    lines: [
+      {
+        id: 'l_lg',
+        tenant_id: 'tenant_ms_enterprises',
+        order_id: 'ord_large_partial',
+        sku_id: 'sku_res_1',
+        sku_name: 'SKU Res 1',
+        quantity: 50,
+        unit_price: 100,
+        landing_price: 85,
+        is_below_cost: false,
+        expected_claim_total: 0,
+        total: 5000,
+      },
+    ],
+  };
+  const smallVerifiedOrder: Order = {
+    ...sampleCFSOrder,
+    id: 'ord_small_full',
+    order_number: '#ORD-SMALL',
+    dispatch_point_id: 'dp_test_res',
+    status: 'VERIFIED',
+    lines: [
+      {
+        id: 'l_sm',
+        tenant_id: 'tenant_ms_enterprises',
+        order_id: 'ord_small_full',
+        sku_id: 'sku_res_1',
+        sku_name: 'SKU Res 1',
+        quantity: 20,
+        unit_price: 100,
+        landing_price: 85,
+        is_below_cost: false,
+        expected_claim_total: 0,
+        total: 2000,
+      },
+    ],
+  };
+  const nonGreedyEvals = evaluateOrdersAgainstDepotStock(
+    [largeVerifiedOrder, smallVerifiedOrder],
+    'ALL',
+    ledgerStockSample,
+    [poWaitingOrd, readyDispatchOrd, largeVerifiedOrder, smallVerifiedOrder],
+    [{ ...exemptSku, id: 'sku_res_1', company_id: 'comp_amul' }],
+    []
+  );
+  assert(
+    '20. Non-greedy stock evaluation skips deduction on PARTIAL_STOCK order (50 vs 20) so subsequent order (20) gets FULL_STOCK',
+    nonGreedyEvals['ord_large_partial']?.status === 'PARTIAL_STOCK' &&
+      nonGreedyEvals['ord_small_full']?.status === 'FULL_STOCK',
+    `Got evals=${JSON.stringify({ large: nonGreedyEvals['ord_large_partial']?.status, small: nonGreedyEvals['ord_small_full']?.status })}`
   );
 
   const passedCount = results.filter((r) => r.passed).length;

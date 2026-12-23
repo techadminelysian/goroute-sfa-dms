@@ -111,6 +111,9 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
   const tenantId = activeTenant?.id || 'tenant_ms_enterprises';
   const effectiveRole = activeRole || currentUser?.role;
   const isBillingScoped = effectiveRole === 'BILLING';
+  const isDirectBeAutoVerified = ['BILLING', 'ADMIN', 'SUB_ADMIN'].includes(
+    String(effectiveRole || '').toUpperCase()
+  );
   const currentBeId = currentUser?.id || '';
 
   const getLinkedDistributorForUser = (user: User | undefined) => {
@@ -606,6 +609,11 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
     const isSalesRep = selectedUser.role === 'SALES_EXECUTIVE';
     const isCFS = selectedUser.role === 'COMMISSION_AGENT';
     const isDist = selectedUser.role === 'DISTRIBUTOR';
+    const nowIso = new Date().toISOString();
+    const partyGstin =
+      selectedUser.distributor?.gstin ||
+      retailers.find((r) => r.id === selectedUser.id)?.gstin ||
+      '';
 
     const newOrder: Order = {
       id: `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -636,7 +644,7 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
       commission_agent_name: isCFS ? selectedUser.name : undefined,
       order_date: orderDate || getTodayLocalDate(),
       delivery_date: orderDate || getTodayLocalDate(),
-      status: 'PENDING_VERIFICATION',
+      status: isDirectBeAutoVerified ? 'VERIFIED' : 'PENDING_VERIFICATION',
       total_amount: finalGrandTotal,
       total_payable: finalGrandTotal,
       original_total_amount: finalGrandTotal,
@@ -651,10 +659,18 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
       exposure_variance: isCreditTrackedParty ? liveExposure.fundShortage : 0,
       approved_credit_limit_snapshot: isCreditTrackedParty ? liveExposure.creditLimit : 0,
       retailer_outstanding_snapshot: isCreditTrackedParty ? liveExposure.priorUnpaidOrders : 0,
-      be_approval_reason: null,
-      verified_by_user_id: null,
-      verified_at: null,
-      is_locked: false,
+      be_approval_reason: isDirectBeAutoVerified ? 'Direct BE Order' : null,
+      verified_by_user_id: isDirectBeAutoVerified ? currentUser?.id || null : null,
+      verified_by_name: isDirectBeAutoVerified
+        ? currentUser?.name || String(effectiveRole || 'Billing Executive')
+        : null,
+      verified_at: isDirectBeAutoVerified ? nowIso : null,
+      order_invoicing_type: isDirectBeAutoVerified
+        ? partyGstin
+          ? 'REGISTERED_GST'
+          : 'UNREGISTERED_CASH'
+        : undefined,
+      is_locked: isDirectBeAutoVerified,
       source_type: 'BE_DIRECT',
       is_direct_be_order: true,
       notes: orderNotes.trim(),
@@ -677,18 +693,17 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
             <div className="w-10 h-10 rounded-xl bg-brand-subtle border border-brand-border text-brand-fg flex items-center justify-center shrink-0">
               <ShoppingCart size={20} />
             </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className={THEME_CLASSES.heading2}>
-                  New Direct Order
-                </h3>
-                <span className={getStatusBadgeClasses('PENDING_VERIFICATION')}>
-                  PENDING_VERIFICATION
-                </span>
-              </div>
-              <p className="text-xs text-fg-muted mt-0.5">
-                Auto-routed by Principal Company to Dispatch Point • GST-Inclusive PTR pricing
-              </p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className={THEME_CLASSES.heading2}>
+                New Direct Order
+              </h3>
+              <span
+                className={getStatusBadgeClasses(
+                  submittedOrder?.status || (isDirectBeAutoVerified ? 'VERIFIED' : 'PENDING_VERIFICATION')
+                )}
+              >
+                {submittedOrder?.status || (isDirectBeAutoVerified ? 'VERIFIED' : 'PENDING_VERIFICATION')}
+              </span>
             </div>
           </div>
           <button
@@ -1044,15 +1059,10 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
             >
               <div className="space-y-2">
                 <div className="flex items-center justify-between flex-wrap gap-2">
-                  <div>
-                    <span className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-1.5">
-                      <Layers size={15} className="text-brand-fg" />
-                      <span>SKU Search &amp; Quantity Grid ({draftLines.length} Items)</span>
-                    </span>
-                    <p className="text-[11px] text-fg-muted mt-0.5">
-                      Rates are GST-inclusive PTR • Dispatch Point resolves automatically per Principal Company
-                    </p>
-                  </div>
+                  <span className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-1.5">
+                    <Layers size={15} className="text-brand-fg" />
+                    <span>SKU Search &amp; Quantity Grid ({draftLines.length} Items)</span>
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-1">
@@ -1187,9 +1197,6 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
                 <div className="p-8 text-center bg-surface border border-dashed border-border rounded-xl space-y-2">
                   <ShoppingCart size={28} className="mx-auto text-fg-subtle" />
                   <p className="text-xs font-semibold text-fg-emphasized">No products added to this order yet</p>
-                  <p className="text-[11px] text-fg-muted">
-                    Search above or click &quot;Add Product&quot; to build the order grid.
-                  </p>
                 </div>
               ) : (
                 <div className="overflow-x-auto bg-surface border border-border rounded-xl p-2 space-y-2">

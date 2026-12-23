@@ -423,24 +423,6 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
                 </span>
               )}
             </h2>
-            <p className="text-xs text-fg-muted mt-0.5 max-w-3xl">
-              {queueSection === 'CREDIT_NOTES' ? (
-                <>
-                  Every invoice discount and post-invoice Credit Note enters{' '}
-                  <strong className="text-warning-fg">Pending Admin Approval</strong>.
-                </>
-              ) : queueSection === 'STOCK_CORRECTIONS' ? (
-                <>
-                  Dispatcher inward GRN or dispatch allocation typo corrections never mutate historical stock ledger rows directly. Approving appends an immutable signed correction delta and automatically cascades pre-invoice{' '}
-                  <strong className="text-fg">issued_qty × Master PTR</strong> order values and ledgers.
-                </>
-              ) : (
-                <>
-                  Verify that all linked CFS invoices are 100% gross-settled before approving payout release. Approved requests return to the Accountant to record Bank/UPI UTR settlement; rejecting reverts accruals to{' '}
-                  <strong className="text-success-fg">ELIGIBLE_FOR_PAYOUT</strong>.
-                </>
-              )}
-            </p>
           </div>
         </div>
 
@@ -478,9 +460,6 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
             <div className="text-sm font-bold text-fg-emphasized">
               No {statusFilter === 'ALL' ? '' : statusFilter.replace(/_/g, ' ').toLowerCase()} discount or Credit Note requests
             </div>
-            <p className="max-w-md mx-auto">
-              Discount and Credit Note requests raised during invoicing or from All Invoices will appear here for independent Admin / Sub-Admin review.
-            </p>
           </div>
         ) : (
           <div className="space-y-3">
@@ -674,9 +653,6 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
             <div className="text-sm font-bold text-fg-emphasized">
               No {statusFilter === 'ALL' ? '' : statusFilter.replace(/_/g, ' ').toLowerCase()} Dispatcher typo correction requests
             </div>
-            <p className="max-w-md mx-auto">
-              When a Depot Dispatcher requests a post-entry quantity correction for an Inward GRN or Dispatch Allocation, it enters this Maker-Checker approval queue.
-            </p>
           </div>
         ) : (
           <div className="space-y-3">
@@ -917,9 +893,6 @@ export const CreditNoteApprovalsPanel: React.FC<CreditNoteApprovalsPanelProps> =
             <div className="text-sm font-bold text-fg-emphasized">
               No {statusFilter === 'ALL' ? '' : statusFilter.replace(/_/g, ' ').toLowerCase()} CFS Margin Payout requests
             </div>
-            <p className="max-w-md mx-auto">
-              When the Accountant submits eligible unlocked CFS margin accruals for payout release, they appear here for Admin / Sub-Admin authorization.
-            </p>
           </div>
         ) : (
           <div className="space-y-3">

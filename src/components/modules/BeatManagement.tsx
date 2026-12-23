@@ -195,17 +195,10 @@ export const BeatManagement: React.FC = () => {
 
       {/* Header Banner */}
       <div className="card-surface p-4 rounded-2xl flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-brand-fg uppercase tracking-wider mb-1">
-            <MapPin size={16} /> Standard FMCG Beat Management
-          </div>
-          <h2 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
-            Field Beats &amp; Retailer Clusters ({beats.length} Beats)
-          </h2>
-          <p className="text-xs text-fg-muted mt-0.5">
-            Organize retail outlets into dedicated FMCG territory beats with 1:1 outlet-to-beat mapping and dedicated Commission Agents.
-          </p>
-        </div>
+        <h2 className="text-base font-bold text-fg-emphasized flex items-center gap-2">
+          <MapPin size={16} className="text-brand-fg" />
+          Field Beats &amp; Retailer Clusters ({beats.length} Beats)
+        </h2>
 
         {isAdmin && (
           <button
@@ -260,12 +253,7 @@ export const BeatManagement: React.FC = () => {
         <div className="p-3 rounded-xl bg-warning-subtle border border-warning-border text-warning-fg text-xs flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <AlertTriangle size={16} className="shrink-0" />
-            <div>
-              <span className="font-bold">{unassignedStores.length} Retailer Outlet(s) currently unassigned to any Beat.</span>
-              <p className="text-[11px] opacity-90">
-                In FMCG operations, each outlet should belong to a designated beat for field ordering and delivery schedules.
-              </p>
-            </div>
+            <span className="font-bold">{unassignedStores.length} Retailer Outlet(s) currently unassigned to any Beat.</span>
           </div>
         </div>
       )}
@@ -454,7 +442,6 @@ export const BeatManagement: React.FC = () => {
                   <h4 className="font-bold text-fg-emphasized text-xs flex items-center gap-1.5">
                     <Store size={13} className="text-warning-fg" /> Mapped Outlets
                   </h4>
-                  <span className="text-[10px] text-fg-muted">Click Move to reassign</span>
                 </div>
 
                 <div className="space-y-1.5 max-h-[360px] overflow-y-auto pr-1">
@@ -517,9 +504,6 @@ export const BeatManagement: React.FC = () => {
             <div className="p-8 text-center text-fg-muted space-y-2">
               <MapPin size={28} className="mx-auto text-fg-subtle" />
               <div className="font-semibold text-fg-emphasized">Select a Beat</div>
-              <p className="text-[11px] text-fg-subtle">
-                Click on any beat row in the master table to inspect mapped retailers, dedicated agents, and manage store assignments.
-              </p>
             </div>
           )}
         </div>
@@ -592,9 +576,6 @@ export const BeatManagement: React.FC = () => {
                     </option>
                   ))}
                 </select>
-                <p className="text-[10px] text-fg-subtle mt-1">
-                  Field orders and store visits for this beat will be assigned to this representative.
-                </p>
               </div>
 
               <div>
@@ -725,9 +706,6 @@ export const BeatManagement: React.FC = () => {
                       </option>
                     ))}
                 </select>
-                <p className="text-[10px] text-fg-subtle mt-1">
-                  The outlet will be moved from its current beat to the destination beat.
-                </p>
               </div>
 
               <div className="flex items-center justify-end gap-2 border-t border-border pt-3">

@@ -736,6 +736,7 @@ export const normalizeFirestoreOrder = (
     'VERIFIED',
     'VERIFIED_BY_BILLING',
     'CONFIRMED',
+    'READY_FOR_DISPATCH',
     'PO_GENERATED',
     'PUNCHED_TO_PRINCIPAL',
     'PRINCIPAL_DISPATCHED',
@@ -866,6 +867,14 @@ export const normalizeFirestoreOrder = (
     fulfillment_source: raw.fulfillment_source || null,
     parent_order_id: raw.parent_order_id || null,
     split_sequence: raw.split_sequence != null ? Number(raw.split_sequence) : undefined,
+    po_punched_company_ids: Array.isArray(raw.po_punched_company_ids) ? raw.po_punched_company_ids : undefined,
+    po_ids_by_company:
+      raw.po_ids_by_company && typeof raw.po_ids_by_company === 'object'
+        ? raw.po_ids_by_company
+        : undefined,
+    partial_inward_warning: raw.partial_inward_warning !== undefined ? Boolean(raw.partial_inward_warning) : undefined,
+    inward_short_supply_notes: raw.inward_short_supply_notes || null,
+    excess_delivery_reason: raw.excess_delivery_reason || null,
     dispatched_at: normDispatchedAt,
     picked_up_at: normPickedUpAt,
     picked_up_by_user_id: raw.picked_up_by_user_id || null,
@@ -897,10 +906,11 @@ export const ORDER_STATUS_PRIORITY: Record<string, number> = {
   CONFIRMED: 8,
   PUNCHED_TO_PRINCIPAL: 8,
   PRINCIPAL_DISPATCHED: 9,
-  DISPATCHED: 10,
-  DELIVERED: 11,
-  INVOICED: 12,
-  VERIFIED_AND_INVOICED: 12,
+  READY_FOR_DISPATCH: 10,
+  DISPATCHED: 11,
+  DELIVERED: 12,
+  INVOICED: 13,
+  VERIFIED_AND_INVOICED: 13,
   CANCELLED: 99,
 };
 

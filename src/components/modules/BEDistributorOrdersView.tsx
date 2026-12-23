@@ -640,18 +640,12 @@ export const BEDistributorOrdersView: React.FC<BEDistributorOrdersViewProps> = (
                 Direct Client Orders Queue ({directOrders.length})
               </h3>
             </div>
-            <span className="text-[11px] text-fg-muted">
-              New direct orders enter <strong className="text-warning-fg">PENDING_VERIFICATION</strong> for stock &amp; credit check
-            </span>
           </div>
 
           {directOrders.length === 0 ? (
             <div className="p-8 text-center text-fg-muted text-xs space-y-2">
               <Building2 size={32} className="mx-auto text-fg-subtle" />
               <div className="font-semibold text-fg-emphasized">No Direct Orders Found</div>
-              <p className="text-[11px] text-fg-subtle max-w-sm mx-auto">
-                No orders have been punched yet for Distributors or Institutions. Use the button above to punch a direct verified order.
-              </p>
               <button
                 type="button"
                 onClick={() => setIsPunchModalOpen(true)}

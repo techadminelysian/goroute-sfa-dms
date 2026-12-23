@@ -245,18 +245,13 @@ export const BEAbsenceRemappingTool: React.FC = () => {
           <div className="p-2 bg-warning-subtle text-warning-fg rounded-xl border border-warning-border">
             <Zap size={20} />
           </div>
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-sm font-bold text-fg-emphasized">
-                BE Leave Cover &amp; Desk Handover Tool
-              </h2>
-              <span className={getStatusBadgeClasses('PENDING')}>
-                Non-Destructive Delegation
-              </span>
-            </div>
-            <p className="text-xs text-fg-muted mt-0.5">
-              Delegate an absent BE&apos;s queue temporarily without overwriting permanent mappings, or permanently transfer order raisers when rosters change.
-            </p>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-sm font-bold text-fg-emphasized">
+              BE Leave Cover &amp; Desk Handover Tool
+            </h2>
+            <span className={getStatusBadgeClasses('PENDING')}>
+              Non-Destructive Delegation
+            </span>
           </div>
         </div>
 
@@ -587,9 +582,6 @@ export const BEAbsenceRemappingTool: React.FC = () => {
               <Users size={15} className="text-brand-fg" />
               Current BE Workload Distribution
             </h3>
-            <p className="text-[11px] text-fg-muted">
-              Live snapshot of CFS, Sales Executive, and Distributor allocations and leave status.
-            </p>
 
             <div className="space-y-2.5 pt-1">
               {billingExecutives.map((be) => {

@@ -193,9 +193,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 required
               />
             </div>
-            <p className="text-[11px] text-fg-subtle mt-1">
-              Enter your 10-digit registered mobile number.
-            </p>
           </div>
 
           <div>

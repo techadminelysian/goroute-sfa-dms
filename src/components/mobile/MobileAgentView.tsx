@@ -1994,14 +1994,6 @@ export const MobileAgentView: React.FC = () => {
         </div>
       )}
 
-      {/* Channel Workflow Callout */}
-      <div className="p-2.5 bg-blue-950/40 border border-blue-500/30 rounded-xl text-[11px] text-blue-300 flex items-center gap-2">
-        <Building size={16} className="text-blue-400 shrink-0" />
-        <span>
-          <strong>{t('agencyNetworkTitle', language)} ({agentAssignedStores.length} {t('retailOutlets', language)}):</strong> {t('agencyNetworkDesc', language)}
-        </span>
-      </div>
-
       {/* Sub-Navigation Bar */}
       <div
         className={`grid ${isCfsAgentActive ? 'grid-cols-6' : 'grid-cols-5'} gap-1 bg-slate-900 border border-slate-800 p-1 rounded-xl text-[10px] font-bold`}
@@ -2909,15 +2901,10 @@ export const MobileAgentView: React.FC = () => {
       {/* ------------------------------------------------------------- */}
       {activeTab === 'COLLECT_PAYMENT' && (
         <form onSubmit={handleCollectPaymentSubmit} className="space-y-4 text-xs">
-          <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl space-y-1">
+          <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl">
             <h3 className="font-bold text-white flex items-center gap-1.5 text-xs text-emerald-400">
               <Wallet size={15} /> {language === 'hi' ? 'भुगतान संग्रह (नकद / UPI / चेक)' : 'Collect Payment (Cash / UPI / Cheque)'}
             </h3>
-            <p className="text-[10px] text-slate-400">
-              {language === 'hi'
-                ? 'फील्ड बीट पर दुकानों से प्राप्त भुगतान दर्ज करें। दुकानदार का खाता तुरंत अपडेट होता है।'
-                : 'Record payments collected from retailers on field beat. Updates retailer balance immediately.'}
-            </p>
           </div>
 
           <div className="p-3.5 bg-slate-900 border border-slate-800 rounded-2xl space-y-3">
@@ -3427,7 +3414,7 @@ export const MobileAgentView: React.FC = () => {
       {activeTab === 'MY_MARGIN' && isCfsAgentActive && cfsMarginData && (
         <div className="space-y-3 text-xs">
           {/* Rate & Payout Cycle Banner */}
-          <div className="p-3 bg-slate-900 border border-amber-500/30 rounded-2xl space-y-2">
+          <div className="p-3 bg-slate-900 border border-amber-500/30 rounded-2xl">
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="text-[10px] font-bold uppercase text-amber-400">
@@ -3443,11 +3430,6 @@ export const MobileAgentView: React.FC = () => {
                   : 'Standard Rate'}
               </span>
             </div>
-            <p className="text-[10px] text-slate-400 leading-relaxed">
-              Your invoice collection ledger stays at 100% gross value. Commission unlocks from{' '}
-              <strong className="text-amber-300">Locked</strong> to{' '}
-              <strong className="text-emerald-300">Eligible</strong> once verified customer payments settle 100% of the gross invoice.
-            </p>
           </div>
 
           {/* 5 Lifecycle Summary Tiles */}
@@ -3799,7 +3781,7 @@ export const MobileAgentView: React.FC = () => {
                     </div>
                   </div>
                 ) : isOrderVerifiedByBilling(selectedOrderForDetail) ? (
-                  <div className="p-3.5 bg-cyan-950/30 border border-cyan-500/40 rounded-xl space-y-2">
+                  <div className="p-3.5 bg-cyan-950/30 border border-cyan-500/40 rounded-xl">
                     <div className="flex items-center justify-between text-xs font-bold text-cyan-300">
                       <span className="flex items-center gap-1.5">
                         <Truck size={15} className="text-cyan-400" />
@@ -3809,9 +3791,6 @@ export const MobileAgentView: React.FC = () => {
                         {selectedOrderForDetail.status}
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-300 leading-relaxed">
-                      Delivery confirmation and Gate Pass tracking are finalized by the Depot Dispatcher or Billing Office Desk. You can still collect store payments anytime.
-                    </p>
                   </div>
                 ) : (
                   <div className="p-3.5 bg-amber-950/30 border border-amber-500/40 rounded-xl space-y-2">
@@ -3824,9 +3803,6 @@ export const MobileAgentView: React.FC = () => {
                         Pending
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-300 leading-relaxed">
-                      This order is in <strong>{selectedOrderForDetail.status}</strong> status. Delivery cannot be marked until the <strong>Billing Executive</strong> audits and marks it as <strong>VERIFIED</strong>.
-                    </p>
                     <div className="w-full py-2 px-3 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 text-center font-medium text-[11px] flex items-center justify-center gap-1.5">
                       <ShieldCheck size={13} className="text-amber-400" /> Delivery Locked until Billing Verification
                     </div>
@@ -4187,12 +4163,6 @@ export const MobileAgentView: React.FC = () => {
                         </>
                       )}
                     </div>
-                  )}
-
-                  {onboardGstin.length === 0 && (
-                    <p className="text-[9px] text-slate-500 italic">
-                      💡 Tip: For unregistered / composition stores, you can leave the GSTIN field empty.
-                    </p>
                   )}
 
                   <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">

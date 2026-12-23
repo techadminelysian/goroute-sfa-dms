@@ -695,14 +695,9 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
           <div className="p-2.5 bg-brand-subtle text-brand-fg rounded-xl border border-brand-border">
             <UserCheck size={22} />
           </div>
-          <div>
-            <div className="text-[11px] font-bold uppercase tracking-wider text-brand-fg">
-              Raiser-to-BE Mapping & Verification Engine (CFS • Sales Executive • Distributor)
-            </div>
-            <h2 className={`${THEME_CLASSES.heading2} mt-0.5`}>
-              Billing Executive Order Verification & Credit Exposure Dashboard
-            </h2>
-          </div>
+          <h2 className={THEME_CLASSES.heading2}>
+            Billing Executive Order Verification & Credit Exposure Dashboard
+          </h2>
         </div>
       </div>
 
@@ -1853,7 +1848,6 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
               </div>
               <div>
                 <h3 className={THEME_CLASSES.heading2}>Cancel Order #{activeCancellingOrder.order_number}</h3>
-                <p className="text-xs text-destructive-fg">Credit Limit & Exposure Rejection</p>
               </div>
             </div>
 
@@ -1967,9 +1961,6 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                     <Coins size={16} />
                     Unregistered Cash
                   </div>
-                  <p className="text-[11px] text-fg-muted mt-1.5 leading-relaxed">
-                    Commercial / Form-08 bill. For un-registered or cash retail accounts.
-                  </p>
                 </button>
 
                 <button
@@ -1985,9 +1976,6 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
                     <FileSpreadsheet size={16} />
                     Registered GST
                   </div>
-                  <p className="text-[11px] text-fg-muted mt-1.5 leading-relaxed">
-                    Standard B2B Tax Invoice. Generates SKU-wise itemized GST tax breakup.
-                  </p>
                 </button>
               </div>
             </div>
@@ -2021,15 +2009,10 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
         <div className={`${THEME_CLASSES.modalBackdrop} overflow-y-auto`}>
           <div className={`${THEME_CLASSES.modalPanel} max-w-xl w-full p-6 text-fg space-y-4 my-8`}>
             <div className="flex items-center justify-between pb-3 border-b border-border">
-              <div>
-                <h3 className={`${THEME_CLASSES.heading2} flex items-center gap-2`}>
-                  <Users size={18} className="text-brand-fg" />
-                  Commission Agent Mapping & BE Absence Re-routing
-                </h3>
-                <p className="text-xs text-fg-muted mt-0.5">
-                  Many-to-one mapping: Assign Commission Agents to specific Billing Executives and Dispatch Points.
-                </p>
-              </div>
+              <h3 className={`${THEME_CLASSES.heading2} flex items-center gap-2`}>
+                <Users size={18} className="text-brand-fg" />
+                Commission Agent Mapping & BE Absence Re-routing
+              </h3>
               <button
                 onClick={() => setIsReassignmentModalOpen(false)}
                 className="p-1 rounded-lg hover:bg-muted text-fg-muted hover:text-fg-emphasized cursor-pointer"

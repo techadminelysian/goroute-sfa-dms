@@ -813,7 +813,6 @@ export const CreditManagement: React.FC = () => {
       <PageHeader
         icon={ShieldCheck}
         title="Incoming Payment Verification, Ledger Balancing & Credit Controls"
-        subtitle="Verify incoming UPI, Cash, and RTGS/NEFT payments against invoices, balance party ledgers, and flag mismatches."
         actions={
           <button
             onClick={() => {
@@ -1164,10 +1163,6 @@ export const CreditManagement: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <p className="text-[11px] text-fg-muted max-w-3xl">
-                  100% gross invoice receivables remain locked in the Party Ledger. CFS commission accrues separately as{' '}
-                  <strong className="text-fg">Locked</strong> until verified customer payments settle 100% of the gross invoice, then unlocks for Maker-Checker payout release.
-                </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -1329,15 +1324,10 @@ export const CreditManagement: React.FC = () => {
             {/* Payout Requests Queue */}
             <div className={`${THEME_CLASSES.card} p-4 space-y-3 text-xs`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-fg-emphasized flex items-center gap-2">
-                    <Send size={14} className="text-brand-fg" />
-                    CFS Margin Payout Requests ({scopedPayoutRequests.length})
-                  </h3>
-                  <p className="text-[11px] text-fg-muted mt-0.5">
-                    Accountant creates request → Admin / Sub-Admin approves → Accountant records Bank/UPI UTR payout.
-                  </p>
-                </div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-fg-emphasized flex items-center gap-2">
+                  <Send size={14} className="text-brand-fg" />
+                  CFS Margin Payout Requests ({scopedPayoutRequests.length})
+                </h3>
                 {isCreditNoteApprover && marginPayoutRequests.some((r) => r.status === 'PENDING_ADMIN_APPROVAL') && (
                   <button
                     type="button"
@@ -1437,14 +1427,9 @@ export const CreditManagement: React.FC = () => {
             {/* Order-Wise CFS Margin Ledger Table */}
             <div className={`${THEME_CLASSES.card} p-4 space-y-3 text-xs`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-fg-emphasized">
-                    Order-Wise CFS Margin Ledger ({filteredLedgerEntries.length} entries)
-                  </h3>
-                  <p className="text-[11px] text-fg-muted mt-0.5">
-                    Only <strong className="text-success-fg">ELIGIBLE_FOR_PAYOUT</strong> entries (100% gross invoice settled) can be selected into a Margin Release Request.
-                  </p>
-                </div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-fg-emphasized">
+                  Order-Wise CFS Margin Ledger ({filteredLedgerEntries.length} entries)
+                </h3>
 
                 {canInitiateMarginPayout(effectiveRole) && (
                   <div className="flex flex-wrap items-center gap-2">
@@ -2158,14 +2143,9 @@ export const CreditManagement: React.FC = () => {
                 <div className="p-2 rounded-xl bg-brand-subtle text-brand-fg border border-brand-border">
                   <QrCode size={18} />
                 </div>
-                <div>
-                  <h3 className="text-sm font-bold text-fg">
-                    1. UPI Collected Field &amp; Direct Transfers
-                  </h3>
-                  <p className="text-xs text-fg-muted">
-                    Field staff or customer uploads UPI screenshot &amp; UTR. Accounts reviews received amount and posts to Customer Account Ledger.
-                  </p>
-                </div>
+                <h3 className="text-sm font-bold text-fg">
+                  1. UPI Collected Field &amp; Direct Transfers
+                </h3>
               </div>
             </div>
 
@@ -2221,14 +2201,9 @@ export const CreditManagement: React.FC = () => {
                 <div className="p-2 rounded-xl bg-success-subtle text-success-fg border border-success-border">
                   <Banknote size={18} />
                 </div>
-                <div>
-                  <h3 className="text-sm font-bold text-fg">
-                    2. Agent Cash Handover Tally &amp; Safe-to-Bank Accounting
-                  </h3>
-                  <p className="text-xs text-fg-muted">
-                    Agent physically hands over field cash to Account Executive. AE counts physical cash, logs against retailer/agent ledger, and tracks banking status.
-                  </p>
-                </div>
+                <h3 className="text-sm font-bold text-fg">
+                  2. Agent Cash Handover Tally &amp; Safe-to-Bank Accounting
+                </h3>
               </div>
             </div>
 
@@ -2306,14 +2281,9 @@ export const CreditManagement: React.FC = () => {
                 <div className="p-2 rounded-xl bg-info-subtle text-info-fg border border-info-border">
                   <Building size={18} />
                 </div>
-                <div>
-                  <h3 className="text-sm font-bold text-fg">
-                    3. RTGS / NEFT Institutional Multi-Invoice Split Allocator
-                  </h3>
-                  <p className="text-xs text-fg-muted">
-                    Distributors and institutional buyers transfer bulk payments via bank. Accounts verifies bank statement UTR and allocates across open bills.
-                  </p>
-                </div>
+                <h3 className="text-sm font-bold text-fg">
+                  3. RTGS / NEFT Institutional Multi-Invoice Split Allocator
+                </h3>
               </div>
             </div>
 
@@ -2368,7 +2338,7 @@ export const CreditManagement: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-fg-muted mt-0.5">
-                Unified credit control across {distributorPartyCount} Distributors, {cfsPartyCount} active CFS Agents, and {retailerPartyCount} Retail Outlets. Limit updates and party removals sync live to the Mobile App.
+                {distributorPartyCount} Distributors • {cfsPartyCount} active CFS Agents • {retailerPartyCount} Retail Outlets
               </p>
             </div>
 
@@ -2639,9 +2609,6 @@ export const CreditManagement: React.FC = () => {
                     Employee Remittance Account
                   </span>
                 </div>
-                <p className="text-[11px] text-fg-muted max-w-3xl">
-                  Stock becomes a Sales Rep&apos;s Pending Remittance liability when DISPATCHED from Depot. Sales Reps remit against their overall running balance (with optional order tags). Strictly isolated from B2B Customer Party Ledger &amp; Credit Limits.
-                </p>
               </div>
               <div
                 className={`px-3 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 ${
@@ -2705,7 +2672,6 @@ export const CreditManagement: React.FC = () => {
                   <Users size={15} className="text-info-fg" />
                   <span>Sales Executive Running Remittance Balances</span>
                 </h3>
-                <span className="text-[11px] text-fg-muted">Zero Credit Limit • Running Stock Liability</span>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
@@ -3185,7 +3151,6 @@ export const CreditManagement: React.FC = () => {
                       <div className="font-mono text-[11px] font-bold text-fg break-all">
                         {reviewingPayment.proof_url || reviewingPayment.reference_number || 'No image proof uploaded'}
                       </div>
-                      <p className="text-[10px] text-fg-muted">Verify against bank statement / cash vault before posting.</p>
                     </div>
                   )}
                 </div>
@@ -4168,9 +4133,6 @@ export const CreditManagement: React.FC = () => {
                   onChange={(e) => setAdjustLimitInput(e.target.value)}
                   className={`${THEME_CLASSES.input} w-full px-3 py-2 text-sm font-mono font-bold text-success-fg tabular-nums`}
                 />
-                <p className="text-[10px] text-fg-muted mt-1">
-                  Updates immediately in Cloud Firestore and syncs live to the Mobile App.
-                </p>
               </div>
 
               <div className="pt-2 flex justify-end gap-2">

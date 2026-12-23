@@ -208,6 +208,7 @@ export function mapOrderStatusToDispatchAllocationStatus(order: Order): Dispatch
 export function isOrderEligibleForDispatchAllocation(order: Order): boolean {
   return (
     order.status === 'CONFIRMED' ||
+    order.status === 'READY_FOR_DISPATCH' ||
     order.status === 'DISPATCHED' ||
     order.status === 'DELIVERED' ||
     order.status === 'INVOICED' ||

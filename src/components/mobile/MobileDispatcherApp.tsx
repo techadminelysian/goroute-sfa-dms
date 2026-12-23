@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAppStore } from '../../data/store';
 import {
   StockLedgerEntry,
@@ -20,7 +20,8 @@ import {
   getTodayISTDateString,
   getTomorrowISTDateString,
   partitionDispatchOrdersForDate,
-  getOrderEffectiveDispatchDate
+  getOrderEffectiveDispatchDate,
+  isOrderAlreadyDispatched
 } from '../../utils/dispatchBatching';
 import {
   formatHumanRole,
@@ -136,10 +137,25 @@ export const MobileDispatcherApp: React.FC = () => {
     'CONSOLIDATED_DEMAND' | 'INWARD_DOCK' | 'INSTITUTIONAL_ORDERS' | 'PENDING_PROOFS' | 'WAREHOUSE_STOCK'
   >('CONSOLIDATED_DEMAND');
 
-  // Daily Fresh Dispatch Batch Date Filter (Defaults strictly to Tomorrow IST)
+  // Daily Fresh Dispatch Batch Date Filter (Auto-selects Today IST when today READY_FOR_DISPATCH / CONFIRMED orders exist at this depot)
   const todayIST = getTodayISTDateString();
   const tomorrowIST = getTomorrowISTDateString();
-  const [selectedDispatchDate, setSelectedDispatchDate] = useState<string>(tomorrowIST);
+  const manualDispatchDateRef = useRef<boolean>(false);
+  const hasTodayReadyDepotOrders = orders.some(
+    (o) =>
+      doesOrderBelongToDispatchPoint(o, selectedDpId, companies, skus, dispatchPoints) &&
+      !isOrderAlreadyDispatched(o) &&
+      (o.status === 'READY_FOR_DISPATCH' || o.status === 'CONFIRMED') &&
+      getOrderEffectiveDispatchDate(o) === todayIST
+  );
+  const [selectedDispatchDate, setSelectedDispatchDate] = useState<string>(() =>
+    hasTodayReadyDepotOrders ? todayIST : tomorrowIST
+  );
+  useEffect(() => {
+    if (!manualDispatchDateRef.current) {
+      setSelectedDispatchDate(hasTodayReadyDepotOrders ? todayIST : tomorrowIST);
+    }
+  }, [hasTodayReadyDepotOrders, todayIST, tomorrowIST]);
   const [showPriorBacklog, setShowPriorBacklog] = useState<boolean>(false);
   const [dispatchActionNotice, setDispatchActionNotice] = useState<string | null>(null);
   const [confirmMobileFinalize, setConfirmMobileFinalize] = useState<boolean>(false);
@@ -792,15 +808,6 @@ export const MobileDispatcherApp: React.FC = () => {
         </div>
       </div>
 
-      {/* Role Mandate Notice Callout */}
-      <div className="p-2.5 bg-blue-950/40 border border-blue-500/30 rounded-xl text-[11px] text-blue-300 flex items-start gap-2">
-        <Building2 size={16} className="text-blue-400 shrink-0 mt-0.5" />
-        <div>
-          <strong className="text-white block font-bold">Warehouse Stock Controller Role:</strong>
-          Spot entry factory inward GRNs, fulfill consolidated demand pushed by Billing Exec (Sub-Distributors, Agents, Delivery Executives), adjust shortages/excess, and issue signed Outward Gate Passes.
-        </div>
-      </div>
-
       {/* Main Sub-Navigation Tabs */}
       <div className="grid grid-cols-5 gap-1 bg-slate-900 border border-slate-800 p-1 rounded-xl text-[9px] font-bold">
         <button
@@ -899,7 +906,10 @@ export const MobileDispatcherApp: React.FC = () => {
             <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[10px]">
               <button
                 type="button"
-                onClick={() => setSelectedDispatchDate(tomorrowIST)}
+                onClick={() => {
+                  manualDispatchDateRef.current = true;
+                  setSelectedDispatchDate(tomorrowIST);
+                }}
                 className={`flex-1 py-1 px-2 rounded-lg font-bold flex items-center justify-center gap-1 ${
                   selectedDispatchDate === tomorrowIST ? 'bg-emerald-600 text-white' : 'text-slate-400'
                 }`}
@@ -908,7 +918,10 @@ export const MobileDispatcherApp: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setSelectedDispatchDate(todayIST)}
+                onClick={() => {
+                  manualDispatchDateRef.current = true;
+                  setSelectedDispatchDate(todayIST);
+                }}
                 className={`flex-1 py-1 px-2 rounded-lg font-bold ${
                   selectedDispatchDate === todayIST ? 'bg-blue-600 text-white' : 'text-slate-400'
                 }`}
@@ -918,7 +931,11 @@ export const MobileDispatcherApp: React.FC = () => {
               <input
                 type="date"
                 value={selectedDispatchDate}
-                onChange={(e) => e.target.value && setSelectedDispatchDate(e.target.value)}
+                onChange={(e) => {
+                  if (!e.target.value) return;
+                  manualDispatchDateRef.current = true;
+                  setSelectedDispatchDate(e.target.value);
+                }}
                 className="bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-0.5 text-[10px] text-white font-mono"
                 aria-label="Mobile depot dispatch date"
               />
@@ -1547,13 +1564,10 @@ export const MobileDispatcherApp: React.FC = () => {
       {/* ------------------------------------------------------------- */}
       {activeTab === 'INSTITUTIONAL_ORDERS' && (
         <div className="space-y-3 text-xs">
-          <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl space-y-1">
+          <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl">
             <h3 className="font-bold text-white flex items-center gap-1.5 text-xs text-purple-400">
               <Building size={15} /> Direct Institutional & Corporate Orders
             </h3>
-            <p className="text-[10px] text-slate-400">
-              Approved bulk orders (Hotels, Hospitals, Canteens, B2B Clients) pushed directly by Billing Executive.
-            </p>
           </div>
 
           <div className="space-y-2.5">
@@ -1810,7 +1824,7 @@ export const MobileDispatcherApp: React.FC = () => {
       {/* ------------------------------------------------------------- */}
       {activeTab === 'WAREHOUSE_STOCK' && (
         <div className="space-y-2.5 text-xs">
-          <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl space-y-1">
+          <div className="p-3 bg-slate-900 border border-slate-800 rounded-2xl">
             <div className="flex items-center justify-between">
               <span className="font-bold text-white flex items-center gap-1.5 text-xs text-emerald-400">
                 <Boxes size={15} /> Real-time Warehouse Inventory Ledger
@@ -1819,9 +1833,6 @@ export const MobileDispatcherApp: React.FC = () => {
                 {currentDepot.name}
               </span>
             </div>
-            <p className="text-[10px] text-slate-400 font-mono">
-              Live Stock = Inward GRNs - Dispatched Gate Passes
-            </p>
           </div>
 
           {skus.map((s) => {
@@ -1879,10 +1890,6 @@ export const MobileDispatcherApp: React.FC = () => {
                 <X size={14} />
               </button>
             </div>
-
-            <p className="text-[10px] text-slate-400">
-              Enter exact stock being pushed outward against demanded quantities. Adjust for warehouse shortages or buffer excess.
-            </p>
 
             <form onSubmit={handleConfirmOutwardAllocation} className="space-y-3 text-xs">
               {/* SKU-by-SKU Allocation Matrix */}

@@ -54,9 +54,6 @@ export const StoreOnboardSuccessModal: React.FC<StoreOnboardSuccessModalProps> =
           </div>
 
           <h2 className="text-lg font-bold text-fg-emphasized">Store Onboarded Successfully!</h2>
-          <p className="text-xs text-fg-muted mt-1 max-w-xs mx-auto">
-            The outlet has been registered and is now active for instant order punching and beat distribution.
-          </p>
         </div>
 
         {/* Store Detail Summary Card */}

@@ -873,10 +873,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
             <div className="space-y-2 text-xs">
               <div className="p-3 bg-destructive-subtle border border-destructive-border rounded-xl flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-bold text-fg-emphasized">Below-Cost Margin Flags ({flaggedOrders.length})</div>
-                  <div className="text-[11px] text-fg-muted">Selling price below landing price detected</div>
-                </div>
+                <div className="font-bold text-fg-emphasized">Below-Cost Margin Flags ({flaggedOrders.length})</div>
                 <button
                   type="button"
                   onClick={() => onNavigate('claims')}
@@ -887,10 +884,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </div>
 
               <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-bold text-fg-emphasized">Over-Limit Parties ({overLimitParties.length})</div>
-                  <div className="text-[11px] text-fg-muted">CFS, Distributors &amp; Retailers exceeding their credit limit</div>
-                </div>
+                <div className="font-bold text-fg-emphasized">Over-Limit Parties ({overLimitParties.length})</div>
                 <button
                   type="button"
                   onClick={() => onNavigate('credit')}
@@ -1581,6 +1575,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       'VERIFIED',
       'VERIFIED_BY_BILLING',
       'CONFIRMED',
+      'READY_FOR_DISPATCH',
       'APPROVED',
       'PO_GENERATED',
       'PUNCHED_TO_PRINCIPAL',
@@ -2766,9 +2761,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                             Order Line Items (
                             {selectedOrderForReview.lines?.length || 0})
                           </span>
-                          <span className="text-[11px] text-fg-muted">
-                            Check SKU, quantities & rates
-                          </span>
                         </div>
 
                         <div className={THEME_CLASSES.tableWrapper}>
@@ -2878,9 +2870,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                               <Coins size={14} />
                               Unregistered Cash
                             </div>
-                            <div className="text-[11px] text-fg-muted mt-1">
-                              Cash retail or composite sale. Form-08 commercial bill without B2B GST tax credit.
-                            </div>
                           </button>
 
                           <button
@@ -2895,9 +2884,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                             <div className="flex items-center gap-1.5 font-bold text-xs">
                               <FileSpreadsheet size={14} />
                               Registered GST
-                            </div>
-                            <div className="text-[11px] text-fg-muted mt-1">
-                              Official B2B Tax Invoice with item-level GST tax credit pass-through.
                             </div>
                           </button>
                         </div>

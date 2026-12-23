@@ -6,7 +6,6 @@ import {
   Invoice,
   InwardReceipt,
   Order,
-  OrderLine,
   Payment,
   Retailer,
   SKU,
@@ -14,10 +13,8 @@ import {
   StockTransfer,
   User,
 } from '../types';
-import { calculateInclusiveLineTaxBreakdown, resolveLineTaxRate } from './caRoutingLogic';
 import { OrderCreditExposureSummary, resolveOrderCreditExposure } from './creditLedger';
-import { computeNextDayDispatchAssignment } from './dispatchBatching';
-import { resolveOrderPrimaryDispatchPointId, UNMAPPED_DISPATCH_POINT_ID } from './dispatchRouting';
+import { resolveDispatchPointIdForCompany, resolveOrderPrimaryDispatchPointId, UNMAPPED_DISPATCH_POINT_ID } from './dispatchRouting';
 import { getStockLedgerEntrySignedDelta } from './dispatcherSync';
 
 export interface DepotSkuStockInfo {
@@ -82,15 +79,55 @@ export function isOrderAwaitingPhysicalDispatch(
 
   return (
     order.status === 'CONFIRMED' ||
+    order.status === 'READY_FOR_DISPATCH' ||
     order.status === 'APPROVED' ||
-    order.status === 'PUNCHED_TO_PRINCIPAL'
+    order.status === 'PO_GENERATED' ||
+    order.status === 'PUNCHED_TO_PRINCIPAL' ||
+    order.status === 'PRINCIPAL_DISPATCHED'
+  );
+}
+
+/**
+ * Determines whether an order physically reserves already-on-hand depot stock.
+ * Strictly covers CONFIRMED, READY_FOR_DISPATCH, and APPROVED orders whose
+ * DISPATCH_OUT has not yet occurred, and excludes un-inwarded Principal PO orders
+ * (PO_GENERATED, PUNCHED_TO_PRINCIPAL, PRINCIPAL_DISPATCHED) so pending factory POs
+ * never drain physical leftover warehouse stock on paper.
+ */
+export function isOrderReservingDepotStock(
+  order: Order,
+  stockLedger: StockLedgerEntry[] = []
+): boolean {
+  if (
+    order.status === 'CANCELLED' ||
+    order.status === 'DISPATCHED' ||
+    order.status === 'DELIVERED' ||
+    order.status === 'INVOICED' ||
+    order.status === 'VERIFIED_AND_INVOICED'
+  ) {
+    return false;
+  }
+  if (order.dispatched_at) {
+    return false;
+  }
+  const hasDispatchOutEntry = stockLedger.some(
+    (st) => st.entry_type === 'DISPATCH_OUT' && st.linked_order_id === order.id
+  );
+  if (hasDispatchOutEntry) {
+    return false;
+  }
+
+  return (
+    order.status === 'CONFIRMED' ||
+    order.status === 'READY_FOR_DISPATCH' ||
+    order.status === 'APPROVED'
   );
 }
 
 /**
  * Computes live depot stock availability per SKU at a given dispatch point:
  *   physicalOnHand = SUM(INWARD + RETURN + CLOSING_TRANSFER_IN) - SUM(DISPATCH_OUT + ADJUSTMENT_DAMAGE + CLOSING_TRANSFER_OUT)
- *   reservedUndispatched = SUM(lines of un-dispatched CONFIRMED/INVOICED orders at same depot)
+ *   reservedUndispatched = SUM(lines of un-dispatched CONFIRMED/READY_FOR_DISPATCH/APPROVED orders at same depot)
  *   availableForConfirmation = max(0, physicalOnHand - reservedUndispatched)
  */
 export function getDepotAvailableStockMap(
@@ -127,7 +164,7 @@ export function getDepotAvailableStockMap(
   for (const ord of orders) {
     if (ord.dispatch_point_id !== dispatchPointId) continue;
     if (excludeSet.has(ord.id)) continue;
-    if (!isOrderAwaitingPhysicalDispatch(ord, stockLedger)) continue;
+    if (!isOrderReservingDepotStock(ord, stockLedger)) continue;
 
     for (const line of ord.lines || []) {
       const rec = ensureEntry(line.sku_id);
@@ -195,6 +232,7 @@ export function evaluateOrdersAgainstDepotStock(
     let totalFulfillableQty = 0;
     let totalShortageQty = 0;
     const lineEvals: OrderLineStockEvaluation[] = [];
+    const tentativeDeductions: Array<{ skuId: string; qty: number }> = [];
 
     for (const l of allLines) {
       const skuComp = l.company_id || skus.find((s) => s.id === l.sku_id)?.company_id;
@@ -206,7 +244,7 @@ export function evaluateOrdersAgainstDepotStock(
       const shortageQty = Math.max(0, orderedQty - fulfillableQty);
 
       if (isTargetCompanyLine && fulfillableQty > 0) {
-        rem[l.sku_id] = avail - fulfillableQty;
+        tentativeDeductions.push({ skuId: l.sku_id, qty: fulfillableQty });
       }
 
       totalOrderedQty += orderedQty;
@@ -231,6 +269,15 @@ export function evaluateOrdersAgainstDepotStock(
         ? 'PARTIAL_STOCK'
         : 'NO_STOCK';
 
+    // Only commit stock deduction when the entire order achieves FULL_STOCK;
+    // partial-stock orders go through Net Principal PO and must never drain stock
+    // needed by subsequent FULL_STOCK orders.
+    if (status === 'FULL_STOCK') {
+      for (const ded of tentativeDeductions) {
+        rem[ded.skuId] = Math.max(0, (rem[ded.skuId] || 0) - ded.qty);
+      }
+    }
+
     results[ord.id] = {
       orderId: ord.id,
       orderNumber: ord.order_number,
@@ -247,175 +294,178 @@ export function evaluateOrdersAgainstDepotStock(
   return results;
 }
 
-function recalculateOrderFinancials(lines: OrderLine[], skus: SKU[]): {
-  lines: OrderLine[];
-  totalAmount: number;
-  taxAmount: number;
-  taxableSubtotal: number;
-  companyIds: string[];
-  hasBelowCost: boolean;
-} {
-  let grossTotal = 0;
-  let totalTax = 0;
-  let hasBelowCost = false;
-  const companySet = new Set<string>();
-
-  const normalizedLines = lines.map((l) => {
-    const sku = skus.find((s) => s.id === l.sku_id);
-    const qty = Number(l.quantity) || 0;
-    const unitPrice = Number(l.unit_price) || 0;
-    const discountPct = Number(l.discount_percentage) || 0;
-    const grossBeforeDisc = qty * unitPrice;
-    const discountAmt = discountPct > 0 ? Math.round((grossBeforeDisc * discountPct) / 100 * 100) / 100 : 0;
-    const lineTotal = Math.round((grossBeforeDisc - discountAmt) * 100) / 100;
-    const resolvedRate = resolveLineTaxRate(l, sku);
-    const taxRate = resolvedRate !== null ? resolvedRate : 0;
-    const breakdown = calculateInclusiveLineTaxBreakdown(lineTotal, taxRate);
-    const landing = Number(l.landing_price) || sku?.landing_price || 0;
-    const isBelow = landing > 0 && unitPrice < landing;
-
-    if (isBelow) hasBelowCost = true;
-    if (l.company_id || sku?.company_id) {
-      companySet.add((l.company_id || sku?.company_id)!);
-    }
-
-    grossTotal += breakdown.grossTotal;
-    totalTax += breakdown.gstAmount;
-
-    return {
-      ...l,
-      quantity: qty,
-      verified_quantity: qty,
-      discount_amount: discountAmt,
-      total: breakdown.grossTotal,
-      tax_rate: taxRate,
-      gst_percent: taxRate,
-      tax_amount: breakdown.gstAmount,
-      gst_amount: breakdown.gstAmount,
-      taxable_subtotal: breakdown.taxableSubtotal,
-      is_tax_inclusive: true,
-      is_below_cost: isBelow,
-      expected_claim_total: isBelow ? Math.round((landing - unitPrice) * qty * 100) / 100 : 0,
-    };
-  });
-
-  const roundedTotal = Math.round(grossTotal * 100) / 100;
-  const roundedTax = Math.round(Math.min(roundedTotal, totalTax) * 100) / 100;
-  const roundedTaxable = Math.round(Math.max(0, roundedTotal - roundedTax) * 100) / 100;
-
-  return {
-    lines: normalizedLines,
-    totalAmount: roundedTotal,
-    taxAmount: roundedTax,
-    taxableSubtotal: roundedTaxable,
-    companyIds: Array.from(companySet),
-    hasBelowCost,
-  };
+export interface NetPrincipalPoSkuPlanItem {
+  dispatchPointId: string;
+  companyId: string;
+  skuId: string;
+  skuCode: string;
+  skuName: string;
+  packSize: string;
+  landingPrice: number;
+  unitPriceAvg: number;
+  totalVerifiedDemand: number;
+  leftoverAvailable: number;
+  netPoQuantity: number;
+  coveredByStockQuantity: number;
+  totalOrderValue: number;
+  netPoLandingValue: number;
+  linkedOrderIds: string[];
 }
 
 /**
- * Splits a VERIFIED order into:
- *  - confirmedOrder: fulfillable SKUs/quantities from depot stock (status: 'CONFIRMED', fulfillment_source: 'DEPOT_STOCK')
- *  - shortageOrder: remaining shortage quantities kept in 'VERIFIED' status for Principal PO consolidation
+ * Determines whether an order is still un-punched for a specific Principal Company.
+ * Supports single-brand and MULTI-brand orders across VERIFIED, VERIFIED_BY_BILLING,
+ * and PO_GENERATED (when that specific company has not yet been punched).
  */
-export function buildSplitOrdersForDepotAndPO(
-  order: Order,
-  fulfillableQtyByLineId: Record<string, number>,
-  skus: SKU[],
-  confirmedByUserName: string
-): {
-  confirmedOrder: Order;
-  shortageOrder: Order;
-} {
-  const now = new Date().toISOString();
-  const dispatchAssignment = computeNextDayDispatchAssignment(now);
-  const baseSplitSeq = (order.split_sequence || 0) + 1;
-  const stkOrderId = `ord_stk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  const stkOrderNumber = order.order_number.endsWith('-STK')
-    ? `${order.order_number}-${baseSplitSeq}`
-    : `${order.order_number}-STK`;
+export function isOrderUnpunchedForCompany(order: Order, companyId: string): boolean {
+  if (!order || order.status === 'CANCELLED') return false;
+  if (order.status === 'VERIFIED' || order.status === 'VERIFIED_BY_BILLING') {
+    return true;
+  }
+  if (order.status === 'PO_GENERATED') {
+    const punchedSet = new Set(order.po_punched_company_ids || []);
+    const hasCompanyPo = Boolean(order.po_ids_by_company?.[companyId]);
+    return !punchedSet.has(companyId) && !hasCompanyPo;
+  }
+  return false;
+}
 
-  const confirmedRawLines: OrderLine[] = [];
-  const shortageRawLines: OrderLine[] = [];
+/**
+ * Computes consolidated Net Principal PO requirements grouped by (dispatchPointId, companyId, skuId):
+ *   totalVerifiedDemand = SUM(verified_quantity ?? quantity) across un-punched verified orders
+ *   leftoverAvailable   = unreserved leftover depot stock at dispatchPointId
+ *   netPoQuantity       = Math.max(0, totalVerifiedDemand - leftoverAvailable)
+ *
+ * Ensures single customer orders stay intact without -STK splitting while never over-ordering
+ * stock that already sits leftover in the warehouse.
+ */
+export function computeNetPrincipalPoSkuPlan(params: {
+  orders: Order[];
+  companies: Company[];
+  skus: SKU[];
+  dispatchPoints?: DispatchPoint[];
+  stockLedger: StockLedgerEntry[];
+  companyId?: string;
+  dispatchPointId?: string;
+}): NetPrincipalPoSkuPlanItem[] {
+  const {
+    orders = [],
+    companies = [],
+    skus = [],
+    dispatchPoints = [],
+    stockLedger = [],
+    companyId: filterCompanyId,
+    dispatchPointId: filterDispatchPointId,
+  } = params;
 
-  for (const line of order.lines || []) {
-    const originalQty = line.verified_quantity != null ? Number(line.verified_quantity) : Number(line.quantity) || 0;
-    const rawFulfill = fulfillableQtyByLineId[line.id] ?? fulfillableQtyByLineId[line.sku_id] ?? 0;
-    const fulfillQty = Math.max(0, Math.min(originalQty, Math.floor(rawFulfill)));
-    const shortageQty = Math.max(0, originalQty - fulfillQty);
+  const skuById = new Map<string, SKU>(skus.map((s) => [s.id, s]));
+  const stockMapCache = new Map<string, Record<string, DepotSkuStockInfo>>();
 
-    if (fulfillQty > 0) {
-      confirmedRawLines.push({
-        ...line,
-        id: `${line.id}_stk_${baseSplitSeq}`,
-        order_id: stkOrderId,
-        quantity: fulfillQty,
-        verified_quantity: fulfillQty,
-      });
+  const getStockAvail = (dpId: string, skuId: string): number => {
+    if (!dpId || dpId === UNMAPPED_DISPATCH_POINT_ID) return 0;
+    let dpMap = stockMapCache.get(dpId);
+    if (!dpMap) {
+      dpMap = getDepotAvailableStockMap(dpId, stockLedger, orders);
+      stockMapCache.set(dpId, dpMap);
     }
-    if (shortageQty > 0) {
-      shortageRawLines.push({
-        ...line,
-        order_id: order.id,
-        quantity: shortageQty,
-        verified_quantity: shortageQty,
-      });
+    return Math.max(0, dpMap[skuId]?.availableForConfirmation || 0);
+  };
+
+  interface Accumulator {
+    dispatchPointId: string;
+    companyId: string;
+    skuId: string;
+    skuCode: string;
+    skuName: string;
+    packSize: string;
+    landingPrice: number;
+    totalVerifiedDemand: number;
+    totalOrderValue: number;
+    linkedOrderIds: Set<string>;
+  }
+
+  const accumulators = new Map<string, Accumulator>();
+
+  for (const ord of orders) {
+    if (!ord || ord.status === 'CANCELLED') continue;
+    const isEligibleStatus =
+      ord.status === 'VERIFIED' ||
+      ord.status === 'VERIFIED_BY_BILLING' ||
+      ord.status === 'PO_GENERATED';
+    if (!isEligibleStatus) continue;
+
+    for (const line of ord.lines || []) {
+      const skuObj = skuById.get(line.sku_id);
+      const compId = line.company_id || skuObj?.company_id || (ord.company_id !== 'MULTI' ? ord.company_id : '') || '';
+      if (!compId) continue;
+      if (filterCompanyId && compId !== filterCompanyId) continue;
+      if (!isOrderUnpunchedForCompany(ord, compId)) continue;
+
+      const resolvedCompDpId = resolveDispatchPointIdForCompany(compId, companies, dispatchPoints);
+      const dpId =
+        resolvedCompDpId !== UNMAPPED_DISPATCH_POINT_ID
+          ? resolvedCompDpId
+          : (ord.dispatch_point_id || UNMAPPED_DISPATCH_POINT_ID);
+      if (filterDispatchPointId && dpId !== filterDispatchPointId) continue;
+
+      const qty = Math.max(0, Number(line.verified_quantity ?? line.quantity) || 0);
+      if (qty <= 0) continue;
+
+      const key = `${dpId}::${compId}::${line.sku_id}`;
+      let acc = accumulators.get(key);
+      if (!acc) {
+        const landing =
+          Number(skuObj?.landing_price ?? line.landing_price) ||
+          Math.round((Number(line.unit_price) || 0) * 0.85 * 100) / 100;
+        acc = {
+          dispatchPointId: dpId,
+          companyId: compId,
+          skuId: line.sku_id,
+          skuCode: skuObj?.code || 'SKU-00',
+          skuName: line.sku_name || skuObj?.name || line.sku_id,
+          packSize: skuObj?.pack_size || '1x12',
+          landingPrice: landing,
+          totalVerifiedDemand: 0,
+          totalOrderValue: 0,
+          linkedOrderIds: new Set<string>(),
+        };
+        accumulators.set(key, acc);
+      }
+      acc.totalVerifiedDemand += qty;
+      acc.totalOrderValue += Number(line.total) || qty * (Number(line.unit_price) || 0);
+      acc.linkedOrderIds.add(ord.id);
     }
   }
 
-  const confirmedFin = recalculateOrderFinancials(confirmedRawLines, skus);
-  const shortageFin = recalculateOrderFinancials(shortageRawLines, skus);
+  const results: NetPrincipalPoSkuPlanItem[] = [];
+  for (const acc of accumulators.values()) {
+    const leftoverAvailable = getStockAvail(acc.dispatchPointId, acc.skuId);
+    const netPoQuantity = Math.max(0, acc.totalVerifiedDemand - leftoverAvailable);
+    const coveredByStockQuantity = Math.min(acc.totalVerifiedDemand, leftoverAvailable);
+    const unitPriceAvg =
+      acc.totalVerifiedDemand > 0
+        ? Math.round((acc.totalOrderValue / acc.totalVerifiedDemand) * 100) / 100
+        : 0;
+    results.push({
+      dispatchPointId: acc.dispatchPointId,
+      companyId: acc.companyId,
+      skuId: acc.skuId,
+      skuCode: acc.skuCode,
+      skuName: acc.skuName,
+      packSize: acc.packSize,
+      landingPrice: acc.landingPrice,
+      unitPriceAvg,
+      totalVerifiedDemand: acc.totalVerifiedDemand,
+      leftoverAvailable,
+      netPoQuantity,
+      coveredByStockQuantity,
+      totalOrderValue: Math.round(acc.totalOrderValue * 100) / 100,
+      netPoLandingValue: Math.round(netPoQuantity * acc.landingPrice * 100) / 100,
+      linkedOrderIds: Array.from(acc.linkedOrderIds),
+    });
+  }
 
-  const confirmedOrder: Order = {
-    ...order,
-    id: stkOrderId,
-    firestore_doc_id: stkOrderId,
-    order_number: stkOrderNumber,
-    company_id: confirmedFin.companyIds.length === 1 ? confirmedFin.companyIds[0] : (confirmedFin.companyIds.length > 1 ? 'MULTI' : order.company_id),
-    company_ids: confirmedFin.companyIds.length > 0 ? confirmedFin.companyIds : order.company_ids,
-    status: 'CONFIRMED',
-    fulfillment_source: 'DEPOT_STOCK',
-    parent_order_id: order.id,
-    split_sequence: baseSplitSeq,
-    confirmed_at: dispatchAssignment.confirmed_at,
-    dispatch_date: dispatchAssignment.dispatch_date,
-    dispatch_batch_id: dispatchAssignment.dispatch_batch_id,
-    lines: confirmedFin.lines,
-    total_amount: confirmedFin.totalAmount,
-    original_total_amount: confirmedFin.totalAmount,
-    total_payable: confirmedFin.totalAmount,
-    tax_amount: confirmedFin.taxAmount,
-    gst_amount: confirmedFin.taxAmount,
-    taxable_subtotal: confirmedFin.taxableSubtotal,
-    gross_subtotal: confirmedFin.taxableSubtotal,
-    is_tax_inclusive: true,
-    has_below_cost_lines: confirmedFin.hasBelowCost,
-    is_locked: true,
-    notes: `${order.notes ? `${order.notes} | ` : ''}Split from ${order.order_number} & confirmed from Depot Stock by ${confirmedByUserName} on ${now.split('T')[0]}`,
-  };
-
-  const shortageOrder: Order = {
-    ...order,
-    company_id: shortageFin.companyIds.length === 1 ? shortageFin.companyIds[0] : (shortageFin.companyIds.length > 1 ? 'MULTI' : order.company_id),
-    company_ids: shortageFin.companyIds.length > 0 ? shortageFin.companyIds : order.company_ids,
-    status: 'VERIFIED',
-    fulfillment_source: 'PRINCIPAL_PO',
-    split_sequence: baseSplitSeq,
-    lines: shortageFin.lines,
-    total_amount: shortageFin.totalAmount,
-    original_total_amount: order.original_total_amount || order.total_amount,
-    total_payable: shortageFin.totalAmount,
-    tax_amount: shortageFin.taxAmount,
-    gst_amount: shortageFin.taxAmount,
-    taxable_subtotal: shortageFin.taxableSubtotal,
-    gross_subtotal: shortageFin.taxableSubtotal,
-    is_tax_inclusive: true,
-    has_below_cost_lines: shortageFin.hasBelowCost,
-    is_locked: true,
-    notes: `${order.notes ? `${order.notes} | ` : ''}Shortage remainder queued for Principal PO (${confirmedOrder.order_number} confirmed from Depot Stock)`,
-  };
-
-  return { confirmedOrder, shortageOrder };
+  return results;
 }
 
 export interface InwardCorrectionGuardResult {

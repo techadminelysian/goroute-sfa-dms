@@ -87,7 +87,7 @@ export interface SKU {
   below_cost_flag: boolean;
   expected_claim_per_unit: number;
   pack_size: string;
-  tax_rate: number; // 0, 5, 12, 18
+  tax_rate: number; // 0 | 5 | 12 | 18 | 28
   is_tax_inclusive?: boolean; // PTR / selling_price is GST-inclusive by default (true)
   is_claim_eligible?: boolean;
   claim_scheme_id?: string | null;
@@ -378,6 +378,7 @@ export type OrderStatus =
   | 'VERIFIED_BY_BILLING'
   | 'CONFIRMED'
   | 'PO_GENERATED'
+  | 'READY_FOR_DISPATCH'
   | 'PUNCHED_TO_PRINCIPAL'
   | 'PRINCIPAL_DISPATCHED'
   | 'CLEARED'
@@ -604,6 +605,7 @@ export interface Order {
   retailer_outstanding_snapshot?: number;
   be_approval_reason?: string | null; // e.g. "Post-dated cheque received #88192"
   verified_by_user_id?: string | null;
+  verified_by_name?: string | null;
   verified_at?: string | null;
   cancelled_reason?: string | null;
   is_locked?: boolean; // Locked once verified by BE, preventing CA edits or deletions
@@ -622,6 +624,10 @@ export interface Order {
   fulfillment_source?: 'PRINCIPAL_PO' | 'DEPOT_STOCK' | null;
   parent_order_id?: string | null;
   split_sequence?: number;
+  po_punched_company_ids?: string[];
+  po_ids_by_company?: Record<string, string>;
+  partial_inward_warning?: boolean;
+  inward_short_supply_notes?: string | null;
   dispatched_at?: string | null;
   picked_up_at?: string | null;
   picked_up_by_user_id?: string | null;
@@ -635,6 +641,7 @@ export interface Order {
   delivery_modified_by_role?: string | null;
   delivery_modified_at?: string | null;
   short_delivery_reason?: string | null;
+  excess_delivery_reason?: string | null;
   undelivered_total_qty?: number | null;
   variance_reviewed_by?: string | null;
   variance_reviewed_at?: string | null;

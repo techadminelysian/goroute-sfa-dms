@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAppStore } from '../../data/store';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { Invoice, InvoiceType, Payment, PaymentMode, Order, Retailer } from '../../types';
@@ -39,7 +39,8 @@ import {
   getISTDateString,
   getTodayISTDateString,
   getTomorrowISTDateString,
-  getOrderEffectiveDispatchDate
+  getOrderEffectiveDispatchDate,
+  isOrderAlreadyDispatched
 } from '../../utils/dispatchBatching';
 import {
   formatBestISTDateTime,
@@ -73,6 +74,7 @@ import {
   FileText,
   DollarSign,
   AlertOctagon,
+  AlertTriangle,
   CheckCircle2,
   Plus,
   Search,
@@ -204,11 +206,25 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
   const [readyOrdersPage, setReadyOrdersPage] = useState<number>(1);
   const [readyOrdersPageSize, setReadyOrdersPageSize] = useState<AllowedPageSize>(20);
 
-  // Morning Dispatcher Sheet State (Defaults strictly to Tomorrow IST fresh batch)
+  // Morning Dispatcher Sheet State (Auto-selects Today IST if un-dispatched Today warehouse/confirmed orders exist, else Tomorrow IST)
   const todayIST = getTodayISTDateString();
   const yesterdayIST = addDaysToYYYYMMDD(todayIST, -1);
   const tomorrowIST = getTomorrowISTDateString();
-  const [dispatchDateFilter, setDispatchDateFilter] = useState<string>(tomorrowIST);
+  const manualDispatchDateRef = useRef<boolean>(false);
+  const hasTodayReadyDispatchOrders = orders.some(
+    (o) =>
+      !isOrderAlreadyDispatched(o) &&
+      (o.status === 'READY_FOR_DISPATCH' || o.status === 'CONFIRMED') &&
+      getOrderEffectiveDispatchDate(o) === todayIST
+  );
+  const [dispatchDateFilter, setDispatchDateFilter] = useState<string>(() =>
+    hasTodayReadyDispatchOrders ? todayIST : tomorrowIST
+  );
+  useEffect(() => {
+    if (!manualDispatchDateRef.current) {
+      setDispatchDateFilter(hasTodayReadyDispatchOrders ? todayIST : tomorrowIST);
+    }
+  }, [hasTodayReadyDispatchOrders, todayIST, tomorrowIST]);
   const [dispatchGroupBy, setDispatchGroupBy] = useState<'PARTY' | 'AGENT' | 'BEAT'>('PARTY');
   const [dispatchPointFilter, setDispatchPointFilter] = useState<string>('ALL');
   const [dispatchCompanyFilter, setDispatchCompanyFilter] = useState<string>('ALL');
@@ -243,6 +259,10 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
   const [invRecordPayMode, setInvRecordPayMode] = useState<PaymentMode>('UPI');
   const [invRecordPayAmount, setInvRecordPayAmount] = useState<string>('');
   const [invRecordPayRef, setInvRecordPayRef] = useState<string>('');
+  // Direct Short / Excess Supply Amendment inside Generate Invoice Modal (BE / Admin / Sub-Admin)
+  const [invLineIssuedQty, setInvLineIssuedQty] = useState<Record<string, number>>({});
+  const [invShortSupplyReason, setInvShortSupplyReason] = useState<string>('');
+  const canAmendIssuedQtyInInvoiceModal = ['BILLING', 'ADMIN', 'SUB_ADMIN'].includes(activeRole);
 
   // Modals
   const [isRecordPaymentOpen, setIsRecordPaymentOpen] = useState(false);
@@ -412,7 +432,7 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
 
   // Orders taken by Commission Agents, Sales Reps & Distributors needing Billing Executive Verification
   const pendingVerificationOrders = orders.filter((o) => {
-    const isVerified = ['VERIFIED', 'VERIFIED_BY_BILLING', 'CONFIRMED', 'APPROVED', 'PO_GENERATED', 'PUNCHED_TO_PRINCIPAL', 'PRINCIPAL_DISPATCHED'].includes(o.status) || Boolean(o.verified_at);
+    const isVerified = ['VERIFIED', 'VERIFIED_BY_BILLING', 'CONFIRMED', 'READY_FOR_DISPATCH', 'APPROVED', 'PO_GENERATED', 'PUNCHED_TO_PRINCIPAL', 'PRINCIPAL_DISPATCHED'].includes(o.status) || Boolean(o.verified_at);
     const isTerminated = ['CANCELLED', 'INVOICED', 'DISPATCHED', 'DELIVERED'].includes(o.status);
     if (isVerified || isTerminated) return false;
     if (activeRole === 'BILLING' || currentUser?.role === 'BILLING') {
@@ -426,6 +446,7 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
     (o) =>
       !o.dispatched_at &&
       (o.status === 'CONFIRMED' ||
+        o.status === 'READY_FOR_DISPATCH' ||
         o.status === 'PUNCHED_TO_PRINCIPAL' ||
         o.status === 'APPROVED')
   );
@@ -1039,6 +1060,16 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
     setInvRecordPayMode('UPI');
     setInvRecordPayAmount(String(Math.round((ord.final_billable_amount ?? ord.total_amount ?? 0) * 100) / 100));
     setInvRecordPayRef('');
+    const initialIssued: Record<string, number> = {};
+    (ord.lines || []).forEach((l) => {
+      const key = l.id || l.sku_id;
+      initialIssued[key] = Math.max(
+        0,
+        Number(l.issued_qty ?? l.issued_quantity ?? l.delivered_qty ?? l.verified_quantity ?? l.quantity) || 0
+      );
+    });
+    setInvLineIssuedQty(initialIssued);
+    setInvShortSupplyReason(ord.short_delivery_reason || ord.excess_delivery_reason || '');
   };
 
   // Auto-open Generate Invoice modal when deep-linked from BE Home Ready to Invoice queue
@@ -1070,6 +1101,8 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
       rawDiscountInput?: string;
       creditNoteNumber?: string;
       creditNoteReason?: string;
+      lineIssuedQty?: Record<string, number>;
+      supplyAmendmentReason?: string;
     }
   ) => {
     setInvoiceModalError(null);
@@ -1087,8 +1120,54 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
       distributors
     );
 
-    const billSummary = computeIssuedQtyBillingSummary(ord, skus);
-    const grossTotal = billSummary.finalBillableAmount || Math.round((Number(ord.total_amount) || 0) * 100) / 100;
+    const lineOverrides = discountOpts?.lineIssuedQty;
+    let hasAmendedQty = false;
+    const amendedOrderForBilling: Order = lineOverrides
+      ? {
+          ...ord,
+          lines: (ord.lines || []).map((l) => {
+            const key = l.id || l.sku_id;
+            const overrideVal =
+              lineOverrides[key] ?? lineOverrides[l.id] ?? lineOverrides[l.sku_id];
+            if (overrideVal === undefined || overrideVal === null || Number.isNaN(Number(overrideVal))) {
+              return l;
+            }
+            const nextIssued = Math.max(0, Math.round(Number(overrideVal) * 100) / 100);
+            const currIssued = Math.max(
+              0,
+              Number(l.issued_qty ?? l.issued_quantity ?? l.delivered_qty ?? l.verified_quantity ?? l.quantity) || 0
+            );
+            if (nextIssued !== currIssued) {
+              hasAmendedQty = true;
+            }
+            return {
+              ...l,
+              issued_qty: nextIssued,
+              issued_quantity: nextIssued,
+            };
+          }),
+        }
+      : ord;
+
+    const billSummary = computeIssuedQtyBillingSummary(amendedOrderForBilling, skus);
+    const trimmedSupplyReason = (discountOpts?.supplyAmendmentReason || '').trim();
+    if (
+      hasAmendedQty &&
+      billSummary.hasSupplyVariance &&
+      !trimmedSupplyReason &&
+      !ord.short_delivery_reason &&
+      !ord.excess_delivery_reason
+    ) {
+      const msg = 'Enter a Short / Excess Supply Reason before generating the invoice.';
+      setInvoiceModalError(msg);
+      showBillingBanner('error', msg);
+      return;
+    }
+
+    const grossTotal =
+      hasAmendedQty
+        ? billSummary.finalBillableAmount
+        : billSummary.finalBillableAmount || Math.round((Number(ord.total_amount) || 0) * 100) / 100;
     const tax = type === 'REGISTERED_GST' ? billSummary.gstAmount : 0;
     const subtotal = type === 'REGISTERED_GST' ? billSummary.taxableSubtotal : grossTotal;
 
@@ -1223,6 +1302,8 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
 
     let res: { success: boolean; pendingApproval?: boolean; requestId?: string; invoice?: Invoice; error?: string };
     try {
+      const resolvedSupplyReason =
+        trimmedSupplyReason || ord.short_delivery_reason || ord.excess_delivery_reason || null;
       res = await addInvoice(
         newInv,
         {
@@ -1230,7 +1311,14 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
           userId: currentUser?.id,
           userName: currentUser?.name || activeRole,
         },
-        inlinePayment
+        inlinePayment,
+        hasAmendedQty || billSummary.hasSupplyVariance
+          ? {
+              lineIssuedQty: lineOverrides,
+              shortDeliveryReason: billSummary.shortUnits > 0 ? resolvedSupplyReason : null,
+              excessDeliveryReason: billSummary.excessUnits > 0 ? resolvedSupplyReason : null,
+            }
+          : undefined
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected error while posting invoice.';
@@ -2051,12 +2139,9 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
           </div>
 
           {readyToInvoiceOrders.length === 0 ? (
-            <div className="p-10 text-center bg-surface border border-dashed border-border-strong rounded-xl space-y-2 text-xs text-fg-muted">
-              <CheckCircle2 size={28} className="mx-auto text-fg-subtle" />
+            <div className="p-10 text-center bg-surface border border-dashed border-border-strong rounded-xl text-xs text-fg-muted">
+              <CheckCircle2 size={28} className="mx-auto text-fg-subtle mb-2" />
               <div className="text-sm font-bold text-fg-emphasized">No Delivered Orders Awaiting Invoicing</div>
-              <p className="max-w-lg mx-auto text-fg-muted">
-                Once Confirmed or Dispatched orders are marked <strong className="text-success-fg">DELIVERED</strong> (either offline by BE/Office in <em>Dispatch &amp; Depot</em> or online by Dispatcher), they will immediately appear here ready for final GST/Cash invoicing.
-              </p>
             </div>
           ) : (
             <div className={THEME_CLASSES.tableWrapper}>
@@ -2337,6 +2422,7 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    manualDispatchDateRef.current = true;
                     setDispatchDateFilter(tomorrowIST);
                     setDispatchStatusScope('CONFIRMED_ONLY');
                   }}
@@ -2351,6 +2437,7 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    manualDispatchDateRef.current = true;
                     setDispatchDateFilter(todayIST);
                     setDispatchStatusScope('ALL_POST_PO');
                   }}
@@ -2365,6 +2452,7 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    manualDispatchDateRef.current = true;
                     setDispatchDateFilter(yesterdayIST);
                     setDispatchStatusScope('ALL_POST_PO');
                   }}
@@ -2382,6 +2470,7 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                   onChange={(e) => {
                     const nextDate = e.target.value;
                     if (!nextDate) return;
+                    manualDispatchDateRef.current = true;
                     setDispatchDateFilter(nextDate);
                     if (nextDate <= todayIST) {
                       setDispatchStatusScope('ALL_POST_PO');
@@ -4031,17 +4120,8 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                     />
                     <span>Settle & Verify Immediately in Bank Ledger</span>
                   </label>
-                  <p className="text-[11px] text-fg-muted">
-                    {payAutoVerify
-                      ? 'Fast Track: Immediately updates invoice paid status and reduces party outstanding balance.'
-                      : 'Maker-Checker Queue: Payment will be logged in PENDING state for verification.'}
-                  </p>
                 </div>
-              ) : (
-                <div className="p-3 bg-info-subtle border border-info-border rounded-xl text-[11px] text-info-fg">
-                  Maker-Checker Control: Billing entries enter <strong>PENDING</strong> status until Accountant / Admin / Sub-Admin verifies bank receipt.
-                </div>
-              )}
+              ) : null}
 
               <div className="flex justify-end gap-2 pt-3 border-t border-border">
                 <button
@@ -4641,11 +4721,8 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
             </div>
 
             <div className="space-y-3 text-xs">
-              <div className="p-3 bg-brand-subtle border border-brand-border rounded-xl space-y-1.5">
+              <div className="p-3 bg-brand-subtle border border-brand-border rounded-xl">
                 <div className="font-bold text-brand-fg">Offline Export for Zoho Books / Tally</div>
-                <p className="text-[11px] text-fg">
-                  Downloads a real JSON or CSV export containing invoice records, GSTINs, line items, and payment references for manual import into Zoho Books. Each exported invoice is stamped with <span className="font-mono">zoho_exported_at</span>.
-                </p>
               </div>
 
               {/* Data Summary Stats */}
@@ -4884,8 +4961,34 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
 
       {/* GENERATE INVOICE & DISCOUNT / AUTO CREDIT NOTE MODAL (STRICT DELIVERED ORDERS) */}
       {invoiceModalOrder && (() => {
-        const billSummary = computeIssuedQtyBillingSummary(invoiceModalOrder, skus);
-        const grossTotal = billSummary.finalBillableAmount || Math.round((Number(invoiceModalOrder.total_amount) || 0) * 100) / 100;
+        let hasLiveQtyAmendment = false;
+        const previewOrder: Order = {
+          ...invoiceModalOrder,
+          lines: (invoiceModalOrder.lines || []).map((l) => {
+            const key = l.id || l.sku_id;
+            const overrideVal = invLineIssuedQty[key];
+            if (overrideVal === undefined || overrideVal === null || Number.isNaN(Number(overrideVal))) {
+              return l;
+            }
+            const nextIssued = Math.max(0, Math.round(Number(overrideVal) * 100) / 100);
+            const origIssued = Math.max(
+              0,
+              Number(l.issued_qty ?? l.issued_quantity ?? l.delivered_qty ?? l.verified_quantity ?? l.quantity) || 0
+            );
+            if (nextIssued !== origIssued) {
+              hasLiveQtyAmendment = true;
+            }
+            return {
+              ...l,
+              issued_qty: nextIssued,
+              issued_quantity: nextIssued,
+            };
+          }),
+        };
+        const billSummary = computeIssuedQtyBillingSummary(previewOrder, skus);
+        const grossTotal = hasLiveQtyAmendment
+          ? billSummary.finalBillableAmount
+          : billSummary.finalBillableAmount || Math.round((Number(invoiceModalOrder.total_amount) || 0) * 100) / 100;
         const tax = invModalType === 'REGISTERED_GST' ? billSummary.gstAmount : 0;
         const subtotal = invModalType === 'REGISTERED_GST' ? billSummary.taxableSubtotal : grossTotal;
         const rawDiscountVal = Math.max(0, Number(invDiscountValue) || 0);
@@ -4903,7 +5006,7 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
               <div className="flex items-center justify-between pb-3 border-b border-border">
                 <div>
                   <span className="text-[10px] font-mono text-success-fg uppercase font-bold flex items-center gap-1">
-                    <Lock size={11} /> Locked to Dispatcher Issued Qty × Master PTR
+                    <Lock size={11} /> {canAmendIssuedQtyInInvoiceModal ? 'Master PTR Locked · Short/Excess Issued Qty Editable' : 'Locked to Dispatcher Issued Qty × Master PTR'}
                   </span>
                   <h2 className="text-sm font-bold text-fg-emphasized mt-0.5">
                     {invoiceModalOrder.order_number} — {invoiceModalOrder.retailer_name_raw}
@@ -4921,6 +5024,16 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                 </button>
               </div>
 
+              {invoiceModalOrder.partial_inward_warning && (
+                <div className="p-2.5 rounded-lg bg-warning-subtle border border-warning-border text-warning-fg text-[11px] flex items-start gap-2">
+                  <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                  <div>
+                    <strong className="font-bold">Short Inward Warning:</strong>{' '}
+                    {invoiceModalOrder.inward_short_supply_notes || 'Principal PO arrived with short stock. Amend Issued Qty below before generating the final invoice.'}
+                  </div>
+                </div>
+              )}
+
               <form
                 noValidate
                 onSubmit={(e) => {
@@ -4931,25 +5044,45 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                     rawDiscountInput: invDiscountValue,
                     creditNoteNumber: invCreditNoteNum,
                     creditNoteReason: invCreditNoteReason,
+                    lineIssuedQty: invLineIssuedQty,
+                    supplyAmendmentReason: invShortSupplyReason,
                   });
                 }}
                 className="space-y-4 text-xs"
               >
-                {/* Read-Only Issued Qty vs Ordered Qty Breakdown */}
+                {/* Editable Issued Qty vs Ordered Qty Breakdown (Preserves Ordered & Verified Qty Untouched) */}
                 <div className="border border-border rounded-xl overflow-hidden bg-surface">
                   <div className="px-3 py-2 bg-muted border-b border-border flex items-center justify-between text-[11px]">
                     <span className="font-bold text-fg-emphasized flex items-center gap-1.5">
                       <Lock size={12} className="text-brand-fg" /> Supply-Verified SKU Line Items ({billSummary.lines.length})
                     </span>
-                    {billSummary.hasSupplyVariance ? (
-                      <span className="font-mono tabular-nums text-warning-fg font-semibold">
-                        Ordered ₹{billSummary.orderedTotal.toLocaleString('en-IN')} &rarr; Billable ₹{grossTotal.toLocaleString('en-IN')}
-                      </span>
-                    ) : (
-                      <span className="text-success-fg font-semibold">Exact Fulfilment</span>
-                    )}
+                    <div className="flex items-center gap-2">
+                      {billSummary.hasSupplyVariance ? (
+                        <span className="font-mono tabular-nums text-warning-fg font-semibold">
+                          Ordered ₹{billSummary.orderedTotal.toLocaleString('en-IN')} &rarr; Billable ₹{grossTotal.toLocaleString('en-IN')}
+                        </span>
+                      ) : (
+                        <span className="text-success-fg font-semibold">Exact Fulfilment</span>
+                      )}
+                      {canAmendIssuedQtyInInvoiceModal && hasLiveQtyAmendment && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const resetMap: Record<string, number> = {};
+                            (invoiceModalOrder.lines || []).forEach((l) => {
+                              const key = l.id || l.sku_id;
+                              resetMap[key] = Math.max(0, Number(l.verified_quantity ?? l.quantity) || 0);
+                            });
+                            setInvLineIssuedQty(resetMap);
+                          }}
+                          className="text-[10px] text-brand-fg hover:underline font-semibold cursor-pointer"
+                        >
+                          Reset Ordered
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="max-h-44 overflow-y-auto">
+                  <div className="max-h-52 overflow-y-auto">
                     <table className="w-full text-left text-[11px]">
                       <thead className="sticky top-0 bg-muted/80 border-b border-border text-[10px] uppercase text-fg-subtle font-bold">
                         <tr>
@@ -4962,29 +5095,67 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border font-mono tabular-nums">
-                        {billSummary.lines.map((line) => (
-                          <tr key={line.lineId || line.skuId}>
-                            <td className="py-1.5 px-3 font-sans font-medium text-fg-emphasized">{line.skuName}</td>
-                            <td className="py-1.5 px-2 text-right text-fg-muted">₹{line.masterPtr.toLocaleString('en-IN')}</td>
-                            <td className="py-1.5 px-2 text-center text-fg-muted">{line.orderedQty}</td>
-                            <td className="py-1.5 px-2 text-center font-bold text-fg-emphasized">{line.issuedQty}</td>
-                            <td className="py-1.5 px-2 text-center">
-                              {line.deltaQty > 0 ? (
-                                <span className="text-warning-fg font-semibold">+{line.deltaQty} Excess</span>
-                              ) : line.deltaQty < 0 ? (
-                                <span className="text-info-fg font-semibold">{line.deltaQty} Short</span>
-                              ) : (
-                                <span className="text-fg-subtle">0</span>
-                              )}
-                            </td>
-                            <td className="py-1.5 px-3 text-right font-bold text-fg-emphasized">
-                              ₹{line.lineGrossTotal.toLocaleString('en-IN')}
-                            </td>
-                          </tr>
-                        ))}
+                        {billSummary.lines.map((line) => {
+                          const lineKey = line.lineId || line.skuId;
+                          return (
+                            <tr key={lineKey}>
+                              <td className="py-1.5 px-3 font-sans font-medium text-fg-emphasized">{line.skuName}</td>
+                              <td className="py-1.5 px-2 text-right text-fg-muted">₹{line.masterPtr.toLocaleString('en-IN')}</td>
+                              <td className="py-1.5 px-2 text-center text-fg-muted">{line.orderedQty}</td>
+                              <td className="py-1.5 px-2 text-center font-bold text-fg-emphasized">
+                                {canAmendIssuedQtyInInvoiceModal ? (
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step={1}
+                                    value={invLineIssuedQty[lineKey] ?? line.issuedQty}
+                                    onChange={(e) => {
+                                      const parsed = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0);
+                                      setInvLineIssuedQty((prev) => ({
+                                        ...prev,
+                                        [lineKey]: parsed,
+                                      }));
+                                    }}
+                                    aria-label={`Issued qty for ${line.skuName}`}
+                                    className="w-16 px-1.5 py-0.5 text-center rounded border border-border-strong bg-surface font-mono font-bold text-fg-emphasized focus:outline-none focus:border-brand-solid"
+                                  />
+                                ) : (
+                                  line.issuedQty
+                                )}
+                              </td>
+                              <td className="py-1.5 px-2 text-center">
+                                {line.deltaQty > 0 ? (
+                                  <span className="text-warning-fg font-semibold">+{line.deltaQty} Excess</span>
+                                ) : line.deltaQty < 0 ? (
+                                  <span className="text-info-fg font-semibold">{line.deltaQty} Short</span>
+                                ) : (
+                                  <span className="text-fg-subtle">0</span>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-3 text-right font-bold text-fg-emphasized">
+                                ₹{line.lineGrossTotal.toLocaleString('en-IN')}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
+                  {billSummary.hasSupplyVariance && (
+                    <div className="p-3 bg-muted/60 border-t border-border space-y-1">
+                      <label className="block text-[11px] font-bold text-warning-fg">
+                        Short / Excess Supply Reason * (Required when Issued Qty ≠ Ordered Qty)
+                      </label>
+                      <input
+                        type="text"
+                        value={invShortSupplyReason}
+                        onChange={(e) => setInvShortSupplyReason(e.target.value)}
+                        placeholder="e.g. Principal short inwarded 2 pcs / customer accepted partial crate"
+                        className={`${THEME_CLASSES.input} w-full`}
+                        required
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Invoice Type Switch */}
@@ -5027,14 +5198,9 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                   return (
                     <div className="p-3.5 bg-muted border border-border rounded-xl space-y-3">
                       <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div>
-                          <span className="font-bold text-brand-fg block">
-                            Occasional Invoice Trade Discount / Credit Note
-                          </span>
-                          <span className="text-[10px] text-fg-muted">
-                            Adjusts Customer Goods Invoice Only — Separate from CFS Partner Margin %
-                          </span>
-                        </div>
+                        <span className="font-bold text-brand-fg block">
+                          Occasional Invoice Trade Discount / Credit Note
+                        </span>
                         <div className="flex items-center gap-1 bg-surface p-0.5 rounded-lg border border-border">
                           {(['NONE', 'FLAT', 'PERCENT'] as const).map((mode) => (
                             <button
@@ -5055,18 +5221,11 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                           ))}
                         </div>
                       </div>
-                      {cfsForModal && (
-                        <div className="p-2.5 rounded-lg bg-info-subtle/70 border border-info-border text-[11px] text-info-fg space-y-2">
-                          <div>
-                            <strong>CFS Partner Order ({cfsForModal.name}):</strong> Admin-configured partner margin accrues automatically into <em>CFS Margin Payable</em> on invoice creation. Leave <strong>No Discount</strong> selected unless granting an additional occasional trade discount (requires Admin approval &amp; creates a separate Credit Note).
+                      {cfsForModal && resolveCfsMarginRatePercent(cfsForModal, invoiceModalOrder.company_id) === 0 && (
+                        <div className="p-2 rounded-md bg-amber-50 border border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-200 text-[11px]">
+                          <div className="font-semibold">
+                            0% CFS Margin: This invoice will be billed at standard base rates with ₹0 CFS margin accrual.
                           </div>
-                          {resolveCfsMarginRatePercent(cfsForModal, invoiceModalOrder.company_id) === 0 && (
-                            <div className="p-2 rounded-md bg-amber-50 border border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-200">
-                              <div className="font-semibold">
-                                0% CFS Margin: This invoice will be billed at standard base rates with ₹0 CFS margin accrual.
-                              </div>
-                            </div>
-                          )}
                         </div>
                       )}
 
@@ -5153,14 +5312,9 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                 {/* Optional Inline Payment Recording During Invoice Generation */}
                 <div className="p-3.5 bg-muted border border-border rounded-xl space-y-3">
                   <label className="flex items-center justify-between gap-2 cursor-pointer">
-                    <div>
-                      <span className="font-bold text-fg-emphasized block">
-                        Record Payment Received Now (Optional)
-                      </span>
-                      <span className="text-[10px] text-fg-muted">
-                        Logs a collection entry linked to this invoice in the same step (queued as PENDING verification).
-                      </span>
-                    </div>
+                    <span className="font-bold text-fg-emphasized block">
+                      Record Payment Received Now (Optional)
+                    </span>
                     <input
                       type="checkbox"
                       checked={invRecordPayEnabled}

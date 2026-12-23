@@ -56,6 +56,7 @@ import {
   normalizeDispatchPoint,
   syncDispatchPointsForUsers,
   resolveOrderPrimaryDispatchPointId,
+  resolveDispatchPointIdForCompany,
   UNMAPPED_DISPATCH_POINT_ID,
 } from '../src/utils/dispatchRouting';
 import {
@@ -769,6 +770,7 @@ function normalizeServerOrder(
     'VERIFIED',
     'VERIFIED_BY_BILLING',
     'CONFIRMED',
+    'READY_FOR_DISPATCH',
     'PO_GENERATED',
     'PUNCHED_TO_PRINCIPAL',
     'PRINCIPAL_DISPATCHED',
@@ -884,6 +886,14 @@ function normalizeServerOrder(
     fulfillment_source: raw.fulfillment_source || null,
     parent_order_id: raw.parent_order_id || null,
     split_sequence: raw.split_sequence != null ? Number(raw.split_sequence) : undefined,
+    po_punched_company_ids: Array.isArray(raw.po_punched_company_ids) ? raw.po_punched_company_ids : undefined,
+    po_ids_by_company:
+      raw.po_ids_by_company && typeof raw.po_ids_by_company === 'object'
+        ? raw.po_ids_by_company
+        : undefined,
+    partial_inward_warning: raw.partial_inward_warning !== undefined ? Boolean(raw.partial_inward_warning) : undefined,
+    inward_short_supply_notes: raw.inward_short_supply_notes || null,
+    excess_delivery_reason: raw.excess_delivery_reason || null,
     dispatched_at: raw.dispatched_at || null,
     picked_up_at: raw.picked_up_at || null,
     picked_up_by_user_id: raw.picked_up_by_user_id || null,
@@ -913,10 +923,11 @@ const ORDER_STATUS_PRIORITY: Record<string, number> = {
   CONFIRMED: 8,
   PUNCHED_TO_PRINCIPAL: 8,
   PRINCIPAL_DISPATCHED: 9,
-  DISPATCHED: 10,
-  DELIVERED: 11,
-  INVOICED: 12,
-  VERIFIED_AND_INVOICED: 12,
+  READY_FOR_DISPATCH: 10,
+  DISPATCHED: 11,
+  DELIVERED: 12,
+  INVOICED: 13,
+  VERIFIED_AND_INVOICED: 13,
   CANCELLED: 99,
 };
 
@@ -5259,6 +5270,9 @@ export async function createAtomicInvoiceInDb(params: {
   invoice: Invoice;
   inlinePayment?: Partial<Payment> | null;
   actorUser: User;
+  lineIssuedQty?: Record<string, number>;
+  shortDeliveryReason?: string | null;
+  excessDeliveryReason?: string | null;
 }): Promise<{
   success: boolean;
   statusCode?: number;
@@ -5268,11 +5282,19 @@ export async function createAtomicInvoiceInDb(params: {
   payment?: Payment | null;
   marginEntry?: CfsMarginLedgerEntry | null;
   creditNoteRequest?: CreditNoteRequest | null;
+  stockLedgerEntries?: StockLedgerEntry[];
   pendingApproval?: boolean;
   requestId?: string;
   liveOrder?: Order;
 }> {
-  const { invoice, inlinePayment, actorUser } = params;
+  const {
+    invoice,
+    inlinePayment,
+    actorUser,
+    lineIssuedQty,
+    shortDeliveryReason,
+    excessDeliveryReason,
+  } = params;
   if (!invoice || !invoice.id || !invoice.order_id) {
     return {
       success: false,
@@ -5319,7 +5341,74 @@ export async function createAtomicInvoiceInDb(params: {
 
   const now = new Date().toISOString();
   const orderDocId = existingOrder.firestore_doc_id || existingOrder.id;
-  const lockedBilling = computeIssuedQtyBillingSummary(existingOrder, inMemoryDb.skus || []);
+
+  // Apply optional BE/Admin invoice-time short/excess issued_qty amendment without touching original quantity or verified_quantity
+  let hasAmendedLines = false;
+  let hasSupplyVarianceFromAmendment = false;
+  const effectiveShortReason = shortDeliveryReason?.trim() || null;
+  const effectiveExcessReason = excessDeliveryReason?.trim() || null;
+  const effectiveOrderLines = (existingOrder.lines || []).map((line) => {
+    const rawOverride =
+      lineIssuedQty && Object.prototype.hasOwnProperty.call(lineIssuedQty, line.id)
+        ? lineIssuedQty[line.id]
+        : lineIssuedQty && Object.prototype.hasOwnProperty.call(lineIssuedQty, line.sku_id)
+        ? lineIssuedQty[line.sku_id]
+        : undefined;
+    if (rawOverride === undefined || rawOverride === null || Number.isNaN(Number(rawOverride))) {
+      return line;
+    }
+    const nextIssued = Math.max(0, Math.round(Number(rawOverride) * 100) / 100);
+    const orderedQty = Math.max(
+      0,
+      Number(line.ordered_qty ?? line.verified_quantity ?? line.quantity) || 0
+    );
+    const prevIssued = Math.max(
+      0,
+      Number(line.issued_qty ?? line.issued_quantity ?? line.delivered_qty ?? orderedQty) || 0
+    );
+    if (nextIssued !== prevIssued || nextIssued !== orderedQty) {
+      hasAmendedLines = true;
+    }
+    if (nextIssued !== orderedQty) {
+      hasSupplyVarianceFromAmendment = true;
+    }
+    const undeliveredQty = Math.max(0, orderedQty - nextIssued);
+    const lineReason =
+      nextIssued < orderedQty
+        ? effectiveShortReason || effectiveExcessReason || line.short_delivery_reason || null
+        : nextIssued > orderedQty
+        ? effectiveExcessReason || effectiveShortReason || line.short_delivery_reason || null
+        : null;
+    return stripUndefined({
+      ...line,
+      issued_qty: nextIssued,
+      issued_quantity: nextIssued,
+      delivered_qty: nextIssued,
+      undelivered_qty: undeliveredQty,
+      expected_qty: orderedQty,
+      short_delivery_reason: lineReason,
+    }) as Order['lines'][number];
+  });
+
+  if (hasAmendedLines && hasSupplyVarianceFromAmendment) {
+    const hasReason =
+      Boolean(effectiveShortReason) ||
+      Boolean(effectiveExcessReason) ||
+      Boolean(existingOrder.short_delivery_reason) ||
+      Boolean(existingOrder.excess_delivery_reason);
+    if (!hasReason) {
+      return {
+        success: false,
+        statusCode: 400,
+        error: 'A Short / Excess Supply Reason is required when amended issued quantity differs from ordered quantity.',
+      };
+    }
+  }
+
+  const orderForBilling = hasAmendedLines
+    ? { ...existingOrder, lines: effectiveOrderLines }
+    : existingOrder;
+  const lockedBilling = computeIssuedQtyBillingSummary(orderForBilling, inMemoryDb.skus || []);
 
   const cnDiscountAmt = invoice.is_credit_note_discount
     ? Math.max(0, Number(invoice.credit_note_discount_amount) || 0)
@@ -5331,7 +5420,7 @@ export async function createAtomicInvoiceInDb(params: {
     invoice.gross_amount !== null &&
     !Number.isNaN(safeInvoiceGross);
   const baseGross =
-    lockedBilling && lockedBilling.finalBillableAmount > 0
+    lockedBilling && (lockedBilling.finalBillableAmount > 0 || hasAmendedLines)
       ? lockedBilling.finalBillableAmount
       : cnDiscountAmt > 0
         ? hasValidGross
@@ -5387,12 +5476,13 @@ export async function createAtomicInvoiceInDb(params: {
     inMemoryDb.retailers || []
   );
 
+  const isRegisteredGst = (invoice.invoice_type || 'REGISTERED_GST') === 'REGISTERED_GST';
   const lockedTaxFields =
-    lockedBilling && lockedBilling.finalBillableAmount > 0
+    lockedBilling && (lockedBilling.finalBillableAmount > 0 || hasAmendedLines)
       ? {
-          subtotal: lockedBilling.taxableSubtotal,
-          cgst: lockedBilling.cgst,
-          sgst: lockedBilling.sgst,
+          subtotal: isRegisteredGst ? lockedBilling.taxableSubtotal : lockedBilling.finalBillableAmount,
+          cgst: isRegisteredGst ? lockedBilling.cgst : 0,
+          sgst: isRegisteredGst ? lockedBilling.sgst : 0,
           igst: 0,
         }
       : {};
@@ -5513,7 +5603,17 @@ export async function createAtomicInvoiceInDb(params: {
     invoiced_at: existingOrder.invoiced_at || now,
     invoiced_by_user_id: actorUser.id,
     invoiced_by_name: actorUser.name || actorUser.role,
-    ...(lockedBilling && lockedBilling.finalBillableAmount > 0
+    ...(hasAmendedLines
+      ? {
+          lines: effectiveOrderLines,
+          delivery_modified: Boolean(existingOrder.delivery_modified) || lockedBilling.hasSupplyVariance,
+          delivery_modified_by: actorUser.name || actorUser.role,
+          delivery_modified_at: now,
+          ...(effectiveShortReason ? { short_delivery_reason: effectiveShortReason } : {}),
+          ...(effectiveExcessReason ? { excess_delivery_reason: effectiveExcessReason } : {}),
+        }
+      : {}),
+    ...(lockedBilling && (lockedBilling.finalBillableAmount > 0 || hasAmendedLines)
       ? {
           final_billable_amount: lockedBilling.finalBillableAmount,
           total_amount: lockedBilling.finalBillableAmount,
@@ -5532,6 +5632,106 @@ export async function createAtomicInvoiceInDb(params: {
     ...orderUpdatePatch,
     firestore_doc_id: orderDocId,
   }) as Order;
+
+  // Reconcile warehouse DISPATCH_OUT stock_ledger entries idempotently for ALL invoiced orders
+  // (whether qty was amended or invoiced at original ordered qty) so un-dispatched warehouse-stock
+  // orders also get physical stock deducted upon invoicing without duplicates.
+  const reconciledStockEntries: StockLedgerEntry[] = [];
+  const linesToReconcile =
+    effectiveOrderLines.length > 0
+      ? effectiveOrderLines
+      : updatedOrder.lines || existingOrder.lines || [];
+  const orderExplicitDpId =
+    updatedOrder.dispatch_point_id && updatedOrder.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
+      ? updatedOrder.dispatch_point_id
+      : '';
+
+  linesToReconcile.forEach((line) => {
+    if (!line.sku_id) return;
+    const targetQty = Math.max(
+      0,
+      Number(
+        line.issued_qty ??
+          line.issued_quantity ??
+          line.delivered_qty ??
+          line.verified_quantity ??
+          line.quantity
+      ) || 0
+    );
+    const orderedQty = Math.max(
+      0,
+      Number(line.expected_qty ?? line.ordered_qty ?? line.verified_quantity ?? line.quantity) || 0
+    );
+    const deterministicId = `stk_out_ord_${updatedOrder.id}_${line.sku_id}`;
+    const existingEntries = (inMemoryDb.stockLedger || []).filter(
+      (st) =>
+        st.entry_type === 'DISPATCH_OUT' &&
+        (st.id === deterministicId || (st.linked_order_id === updatedOrder.id && st.sku_id === line.sku_id))
+    );
+
+    const varianceQty = Math.round((targetQty - orderedQty) * 100) / 100;
+    const varianceReason =
+      line.short_delivery_reason || effectiveShortReason || effectiveExcessReason || undefined;
+
+    if (existingEntries.length > 0) {
+      const primary = existingEntries[0];
+      if (Number(primary.quantity) !== targetQty || Number(primary.variance_quantity || 0) !== varianceQty) {
+        reconciledStockEntries.push(
+          stripUndefined({
+            ...primary,
+            quantity: targetQty,
+            expected_quantity: orderedQty,
+            variance_quantity: varianceQty,
+            variance_reason: varianceReason,
+            reference_doc_id: normalizedInvoice.invoice_number,
+            notes: `Invoice-amended dispatch qty (${normalizedInvoice.invoice_number}): ${targetQty} pcs (ordered ${orderedQty} pcs)${varianceReason ? ` · ${varianceReason}` : ''}`,
+          }) as StockLedgerEntry
+        );
+      }
+    } else if (targetQty > 0) {
+      const skuObj = (inMemoryDb.skus || []).find((s) => s.id === line.sku_id);
+      const compId = line.company_id || skuObj?.company_id || updatedOrder.company_id;
+      const dpId =
+        orderExplicitDpId ||
+        resolveDispatchPointIdForCompany(
+          compId,
+          inMemoryDb.companies || [],
+          inMemoryDb.dispatchPoints || []
+        );
+      reconciledStockEntries.push(
+        stripUndefined({
+          id: deterministicId,
+          tenant_id: updatedOrder.tenant_id || actorUser.tenant_id,
+          dispatch_point_id: dpId,
+          company_id: compId,
+          sku_id: line.sku_id,
+          entry_type: 'DISPATCH_OUT',
+          quantity: targetQty,
+          expected_quantity: orderedQty,
+          variance_quantity: varianceQty,
+          variance_reason: varianceReason,
+          reference_doc_type: 'ORDER',
+          reference_doc_id: normalizedInvoice.invoice_number,
+          vehicle_number: 'DEPOT-DISPATCH',
+          recipient_type:
+            updatedOrder.channel === 'DISTRIBUTOR'
+              ? 'SUB_DISTRIBUTOR'
+              : updatedOrder.channel === 'INSTITUTIONAL'
+              ? 'INSTITUTION'
+              : 'COMMISSION_AGENT',
+          recipient_id: updatedOrder.retailer_id || undefined,
+          recipient_name: updatedOrder.retailer_name_raw,
+          linked_order_id: updatedOrder.id,
+          timestamp: now,
+          performed_by_user_id: actorUser.id,
+          dispatcher_name: actorUser.name || actorUser.role,
+          notes: `Invoice-adjusted dispatch stock for #${updatedOrder.order_number} (${normalizedInvoice.invoice_number})`,
+          ack_status: 'PENDING',
+          ack_type: 'DIGITAL_SIGNATURE',
+        }) as StockLedgerEntry
+      );
+    }
+  });
 
   // Build isolated CFS margin accrual entry (0% or configured rate)
   let createdCfsMarginEntry: CfsMarginLedgerEntry | null = null;
@@ -5638,6 +5838,9 @@ export async function createAtomicInvoiceInDb(params: {
         if (createdCnRequest) {
           tx.set(doc(db, 'credit_note_requests', createdCnRequest.id), createdCnRequest);
         }
+        reconciledStockEntries.forEach((stEntry) => {
+          tx.set(doc(db, 'stock_ledger', stEntry.id), stEntry, { merge: true });
+        });
         return { conflict: false as const };
       });
 
@@ -5669,6 +5872,15 @@ export async function createAtomicInvoiceInDb(params: {
     ...(inMemoryDb.invoices || []).filter((i) => i.id !== normalizedInvoice.id),
   ];
   inMemoryDb.orders[orderIdx] = updatedOrder;
+  if (reconciledStockEntries.length > 0) {
+    const reconciledMap = new Map(reconciledStockEntries.map((st) => [st.id, st]));
+    const updatedExisting = (inMemoryDb.stockLedger || []).map((st) =>
+      reconciledMap.has(st.id) ? reconciledMap.get(st.id)! : st
+    );
+    const existingIds = new Set(updatedExisting.map((st) => st.id));
+    const newlyAdded = reconciledStockEntries.filter((st) => !existingIds.has(st.id));
+    inMemoryDb.stockLedger = [...newlyAdded, ...updatedExisting];
+  }
   if (savedPayment) {
     inMemoryDb.payments = [
       savedPayment,
@@ -5708,6 +5920,7 @@ export async function createAtomicInvoiceInDb(params: {
     payment: savedPayment,
     marginEntry: createdCfsMarginEntry,
     creditNoteRequest: createdCnRequest,
+    stockLedgerEntries: reconciledStockEntries,
     pendingApproval: isPendingApproval,
     requestId,
   };

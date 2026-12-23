@@ -696,7 +696,7 @@ export const InventoryTally: React.FC = () => {
       });
 
       const summaryReason = Array.from(combinedReasons).join(', ') || inwardNotes.trim() || undefined;
-      inwardPOStock(
+      const inwardResult = inwardPOStock(
         linkedPo.id,
         selectedDpId,
         inwardChallanRef.trim(),
@@ -709,9 +709,14 @@ export const InventoryTally: React.FC = () => {
         inwardChallanPhoto || undefined
       );
 
+      const unlockSuffix =
+        inwardResult && inwardResult.unlockedCount > 0
+          ? ` Unlocked ${inwardResult.unlockedCount} order(s) for dispatch (${inwardResult.unlockedOrderNumbers.join(', ')})${inwardResult.shortSupplied ? ' with short-supply warning' : ''}.`
+          : '';
+
       setDeliveryBanner({
         type: 'success',
-        text: `PO ${linkedPo.po_number} inwarded (${totalActual.toLocaleString('en-IN')} / ${totalExpected.toLocaleString('en-IN')} units) to ${currentDepot?.name || 'selected depot'}.`,
+        text: `PO ${linkedPo.po_number} inwarded (${totalActual.toLocaleString('en-IN')} / ${totalExpected.toLocaleString('en-IN')} units) to ${currentDepot?.name || 'selected depot'}.${unlockSuffix}`,
       });
       resetFormForCompany(inwardCompanyId);
       setActiveSubTab('SNAPSHOT');
@@ -1419,9 +1424,19 @@ export const InventoryTally: React.FC = () => {
                               {formatINR(ord.total_amount)}
                             </td>
                             <td className="py-2.5 px-3 text-center">
-                              <span className={getStatusBadgeClasses(ord.status)}>
-                                {ord.status}
-                              </span>
+                              <div className="flex flex-col items-center gap-1">
+                                <span className={getStatusBadgeClasses(ord.status)}>
+                                  {formatHumanStatus(ord.status)}
+                                </span>
+                                {ord.partial_inward_warning && (
+                                  <span
+                                    title={ord.inward_short_supply_notes || 'Principal PO arrived with short supply; review issued qty during invoicing'}
+                                    className={`${THEME_CLASSES.badgePending} !text-[10px]`}
+                                  >
+                                    Short Inward Warning
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-2.5 px-3 text-right">
                               {isActionable ? (
@@ -1758,14 +1773,9 @@ export const InventoryTally: React.FC = () => {
                     <div className="p-3 rounded-2xl bg-success-subtle text-success-fg border border-success-border">
                       <ArrowDownRight size={22} />
                     </div>
-                    <div>
-                      <h3 className="text-base font-bold text-fg-emphasized">
-                        Manual Multi-SKU Inward Entry (Direct Challans &amp; Returns)
-                      </h3>
-                      <p className="text-xs text-fg-muted mt-0.5">
-                        Log multi-SKU direct challans, factory receipts, or returns into depot stock.
-                      </p>
-                    </div>
+                    <h3 className="text-base font-bold text-fg-emphasized">
+                      Manual Multi-SKU Inward Entry (Direct Challans &amp; Returns)
+                    </h3>
                   </div>
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-info-subtle border border-info-border text-info-fg text-[11px] font-semibold">
                     <MapPin size={13} className="shrink-0" />
@@ -2222,14 +2232,9 @@ export const InventoryTally: React.FC = () => {
             <div className="p-3 rounded-2xl bg-brand-subtle text-brand-fg border border-brand-border">
               <ArrowUpRight size={22} />
             </div>
-            <div>
-              <h3 className="text-base font-bold text-fg-emphasized">
-                Log Outward Stock Allocation to Recipients
-              </h3>
-              <p className="text-xs text-fg-muted">
-                Allocate stock from {currentDepot.name} depot
-              </p>
-            </div>
+            <h3 className="text-base font-bold text-fg-emphasized">
+              Log Outward Stock Allocation to Recipients
+            </h3>
           </div>
 
           <form onSubmit={handleOutwardSubmit} className="space-y-4 text-xs">
@@ -3337,7 +3342,7 @@ export const InventoryTally: React.FC = () => {
                         return;
                       }
                       const receivedByName = currentUser?.name || 'Depot Staff';
-                      inwardPOStock(
+                      const inwardResult = inwardPOStock(
                         inwardingPO.id,
                         poDockDpId,
                         poDockChallan.trim(),
@@ -3349,9 +3354,13 @@ export const InventoryTally: React.FC = () => {
                         poSkuReasons,
                         poDockChallanPhoto || undefined
                       );
+                      const unlockSuffix =
+                        inwardResult && inwardResult.unlockedCount > 0
+                          ? ` Unlocked ${inwardResult.unlockedCount} order(s) for dispatch (${inwardResult.unlockedOrderNumbers.join(', ')})${inwardResult.shortSupplied ? ' with short-supply warning' : ''}.`
+                          : '';
                       setDeliveryBanner({
                         type: 'success',
-                        text: `PO ${inwardingPO.po_number} inwarded (${totalActual.toLocaleString('en-IN')} / ${totalExpected.toLocaleString('en-IN')} units) to ${receivingDp?.name || 'selected depot'}.`,
+                        text: `PO ${inwardingPO.po_number} inwarded (${totalActual.toLocaleString('en-IN')} / ${totalExpected.toLocaleString('en-IN')} units) to ${receivingDp?.name || 'selected depot'}.${unlockSuffix}`,
                       });
                       setInwardingPO(null);
                       setActiveSubTab('SNAPSHOT');

@@ -161,18 +161,9 @@ export const InterDepotTransferPanel: React.FC<InterDepotTransferPanelProps> = (
             <span className="w-9 h-9 rounded-lg bg-brand-subtle text-brand-fg border border-brand-border flex items-center justify-center shrink-0">
               <ArrowRightLeft size={18} />
             </span>
-            <div>
-              <h3 className="text-sm font-bold text-fg-emphasized">
-                Inter-Depot Stock Transfer (Return to Central Hub)
-              </h3>
-              <p className="text-xs text-fg-muted mt-0.5">
-                Move remaining or undelivered end-of-day stock from a Spoke Depot back to{' '}
-                <strong className="text-fg-emphasized">
-                  {centralHub ? `${centralHub.name} (${centralHub.code})` : 'Central Hub (OFC-01)'}
-                </strong>
-                . Creates linked Outward and Inward ledger entries atomically.
-              </p>
-            </div>
+            <h3 className="text-sm font-bold text-fg-emphasized">
+              Inter-Depot Stock Transfer (Return to Central Hub)
+            </h3>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

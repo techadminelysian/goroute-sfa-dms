@@ -50,11 +50,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const pendingDeliveryCount = (scopedDeliveryOrdersSource || []).filter((o) =>
     activeRole === 'BILLING'
       ? o.status === 'CONFIRMED' ||
+        o.status === 'READY_FOR_DISPATCH' ||
         o.status === 'DISPATCHED' ||
         o.status === 'PUNCHED_TO_PRINCIPAL' ||
         o.status === 'PRINCIPAL_DISPATCHED' ||
         o.status === 'APPROVED'
-      : o.status === 'CONFIRMED' || o.status === 'DISPATCHED'
+      : o.status === 'CONFIRMED' || o.status === 'READY_FOR_DISPATCH' || o.status === 'DISPATCHED'
   ).length;
   const flaggedClaimsCount = (claims || []).filter((c) => c.is_leakage_flagged || c.status === 'RAISED').length;
   const partyCreditRecords = buildPartyCreditRecords({

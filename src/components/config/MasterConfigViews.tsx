@@ -1082,15 +1082,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       {type === 'COMPANIES' && (
         <div className="space-y-4">
           <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 ${THEME_CLASSES.card}`}>
-            <div>
-              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
-                <Building size={16} className="text-brand-fg" />
-                <span>Principal Companies (<span className="tabular-nums">{companies.length}</span> Configured)</span>
-              </h2>
-              <p className={THEME_CLASSES.bodyMuted}>
-                Principal companies associated with tenant "{activeTenant.name}".
-              </p>
-            </div>
+            <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+              <Building size={16} className="text-brand-fg" />
+              <span>Principal Companies (<span className="tabular-nums">{companies.length}</span> Configured)</span>
+            </h2>
 
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -1496,9 +1491,6 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     </option>
                   ))}
                 </select>
-                <p className="text-[11px] text-fg-muted">
-                  Every Principal Company must have an assigned Dispatch Point. Only Admin or Sub-Admin can edit this mapping.
-                </p>
               </div>
 
               <div className="p-3 rounded-xl bg-muted border border-border space-y-2.5">
@@ -1641,10 +1633,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 <div className="p-2.5 rounded-xl bg-destructive-subtle text-destructive-fg border border-destructive-border">
                   <AlertTriangle size={22} />
                 </div>
-                <div>
-                  <h3 className={THEME_CLASSES.heading2}>Delete Principal Company?</h3>
-                  <p className={THEME_CLASSES.bodyMuted}>Confirmation required to prevent accidental removal</p>
-                </div>
+                <h3 className={THEME_CLASSES.heading2}>Delete Principal Company?</h3>
               </div>
               <button
                 type="button"
@@ -1736,12 +1725,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 <div className="w-8 h-8 rounded-lg bg-brand-subtle border border-brand-border flex items-center justify-center text-brand-fg">
                   <Upload size={16} />
                 </div>
-                <div>
-                  <h3 className={THEME_CLASSES.heading3}>Bulk Import Principal Companies</h3>
-                  <p className={THEME_CLASSES.bodyMuted}>
-                    Upload a CSV file or paste raw table data to register or update manufacturing partners.
-                  </p>
-                </div>
+                <h3 className={THEME_CLASSES.heading3}>Bulk Import Principal Companies</h3>
               </div>
               <button
                 type="button"
@@ -1912,15 +1896,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       {type === 'DISPATCH' && (
         <div className="space-y-4">
           <div className={`flex flex-col sm:flex-row sm:items-center justify-between p-4 gap-3 ${THEME_CLASSES.card}`}>
-            <div>
-              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
-                <Warehouse size={16} className="text-success-fg" />
-                <span>Dispatch Points (<span className="tabular-nums">{dispatchPoints.length}</span> Configured)</span>
-              </h2>
-              <p className={THEME_CLASSES.bodyMuted}>
-                Warehouses & depots linked to tenant "{activeTenant.name}".
-              </p>
-            </div>
+            <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+              <Warehouse size={16} className="text-success-fg" />
+              <span>Dispatch Points (<span className="tabular-nums">{dispatchPoints.length}</span> Configured)</span>
+            </h2>
             {!canManageCompany && (
               <span className={THEME_CLASSES.badgePending}>
                 View Only (Admin / Sub-Admin access required to modify)
@@ -2204,10 +2183,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     <div className="p-2.5 rounded-xl bg-destructive-subtle text-destructive-fg border border-destructive-border">
                       <AlertTriangle size={22} />
                     </div>
-                    <div>
-                      <h3 className={THEME_CLASSES.heading2}>Delete Dispatch Point?</h3>
-                      <p className={THEME_CLASSES.bodyMuted}>Confirmation required to prevent accidental removal</p>
-                    </div>
+                    <h3 className={THEME_CLASSES.heading2}>Delete Dispatch Point?</h3>
                   </div>
                   <button
                     type="button"
@@ -2317,15 +2293,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
       {type === 'USERS' && (
         <div className="space-y-4">
           <div className={`flex flex-col sm:flex-row sm:items-center justify-between p-4 gap-3 ${THEME_CLASSES.card}`}>
-            <div>
-              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
-                <Users size={16} className="text-brand-fg" />
-                <span>Tenant Users, Mappings & Role Provisioning (<span className="tabular-nums">{users.length}</span> Users)</span>
-              </h2>
-              <p className={THEME_CLASSES.bodyMuted}>
-                Manage accounts, many-to-one CA-to-BE routing, and absence failover within tenant "{activeTenant.name}".
-              </p>
-            </div>
+            <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+              <Users size={16} className="text-brand-fg" />
+              <span>Tenant Users, Mappings & Role Provisioning (<span className="tabular-nums">{users.length}</span> Users)</span>
+            </h2>
 
             {isPlatformAdmin && (
               <div className="flex items-center gap-2">
@@ -2480,15 +2451,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                       <div className="p-1.5 bg-brand-subtle text-brand-fg rounded-lg border border-brand-border">
                         <UserPlus size={16} />
                       </div>
-                      <div>
-                        <h3 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
-                          <span>Create New User</span>
-                          <span className={THEME_CLASSES.badgeBrand}>Admin Only</span>
-                        </h3>
-                        <p className="text-[11px] text-fg-muted">
-                          Auto-generates a secure password as per security standards and displays credentials upon creation.
-                        </p>
-                      </div>
+                      <h3 className="text-xs font-bold text-fg-emphasized uppercase tracking-wider flex items-center gap-2">
+                        <span>Create New User</span>
+                        <span className={THEME_CLASSES.badgeBrand}>Admin Only</span>
+                      </h3>
                     </div>
                   </div>
 
@@ -2572,16 +2538,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
                     {usrRole === 'DISPATCHER' && (
                       <div className="bg-info-subtle border border-info-border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                        <div>
-                          <label className="text-xs font-semibold text-info-fg mb-1 flex items-center gap-1.5">
-                            <Warehouse size={13} />
-                            <span>Assigned Warehouse / Depot</span>
-                            <span className="text-destructive-fg">*</span>
-                          </label>
-                          <p className="text-[10px] text-fg-muted">
-                            Dispatchers oversee inventory inwarding, gate passes, and outward stock at their designated depot.
-                          </p>
-                        </div>
+                        <label className="text-xs font-semibold text-info-fg flex items-center gap-1.5">
+                          <Warehouse size={13} />
+                          <span>Assigned Warehouse / Depot</span>
+                          <span className="text-destructive-fg">*</span>
+                        </label>
 
                         <div>
                           <select
@@ -2607,16 +2568,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                     {usrRole === 'COMMISSION_AGENT' && (
                       <div className="space-y-3">
                         <div className="bg-warning-subtle border border-warning-border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                          <div>
-                            <label className="text-xs font-semibold text-warning-fg mb-1 flex items-center gap-1.5">
-                              <MapPin size={13} />
-                              <span>Beat Selection &amp; Territory Assignment</span>
-                              <span className="font-normal text-[10px]">(Primary Beat)</span>
-                            </label>
-                            <p className="text-[10px] text-fg-muted">
-                              Assign an FMCG sales beat territory to this Commission Agent for daily retailer visits and field order booking.
-                            </p>
-                          </div>
+                          <label className="text-xs font-semibold text-warning-fg flex items-center gap-1.5">
+                            <MapPin size={13} />
+                            <span>Beat Selection &amp; Territory Assignment</span>
+                            <span className="font-normal text-[10px]">(Primary Beat)</span>
+                          </label>
 
                           <div>
                             <select
@@ -2652,15 +2608,10 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
                         <div className="bg-success-subtle border border-success-border rounded-xl p-3 space-y-3">
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                            <div>
-                              <label className="text-xs font-semibold text-success-fg mb-1 flex items-center gap-1.5">
-                                <Coins size={13} />
-                                <span>CFS Margin Rate (%) &amp; Payout Cycle</span>
-                              </label>
-                              <p className="text-[10px] text-fg-muted">
-                                Accrued strictly in the isolated CFS Margin Ledger upon invoice generation and unlocked only when 100% gross invoice payment is verified.
-                              </p>
-                            </div>
+                            <label className="text-xs font-semibold text-success-fg flex items-center gap-1.5">
+                              <Coins size={13} />
+                              <span>CFS Margin Rate (%) &amp; Payout Cycle</span>
+                            </label>
 
                             <div className="grid grid-cols-2 gap-2">
                               <div>
@@ -2736,16 +2687,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
                     {(usrRole === 'COMMISSION_AGENT' || usrRole === 'SALES_EXECUTIVE' || usrRole === 'DISTRIBUTOR') && (
                       <div className="bg-brand-subtle border border-brand-border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                        <div>
-                          <label className="text-xs font-semibold text-brand-fg mb-1 flex items-center gap-1.5">
-                            <UserCheck size={13} />
-                            <span>Mapped Billing Executive (BE)</span>
-                            <span className="font-normal text-[10px]">(Mandatory for Order Verification)</span>
-                          </label>
-                          <p className="text-[10px] text-fg-muted">
-                            Orders raised by this {usrRole === 'COMMISSION_AGENT' ? 'Commission Agent' : usrRole === 'SALES_EXECUTIVE' ? 'Sales Executive' : 'Distributor'} will route directly to this Billing Executive's desk for verification and approval.
-                          </p>
-                        </div>
+                        <label className="text-xs font-semibold text-brand-fg flex items-center gap-1.5">
+                          <UserCheck size={13} />
+                          <span>Mapped Billing Executive (BE)</span>
+                          <span className="font-normal text-[10px]">(Mandatory for Order Verification)</span>
+                        </label>
 
                         <div>
                           <select
@@ -2766,16 +2712,11 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
 
                     {usrRole === 'SALES_EXECUTIVE' && (
                       <div className="bg-info-subtle border border-info-border rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                        <div>
-                          <label className="text-xs font-semibold text-info-fg mb-1 flex items-center gap-1.5">
-                            <Target size={13} />
-                            <span>Monthly Sales Target (₹)</span>
-                            <span className="font-normal text-[10px]">({getISTMonthStringSafe()})</span>
-                          </label>
-                          <p className="text-[10px] text-fg-muted">
-                            Sales Reps have zero credit limit; MTD Target vs. Sales counts Confirmed, Dispatched &amp; Delivered orders only.
-                          </p>
-                        </div>
+                        <label className="text-xs font-semibold text-info-fg flex items-center gap-1.5">
+                          <Target size={13} />
+                          <span>Monthly Sales Target (₹)</span>
+                          <span className="font-normal text-[10px]">({getISTMonthStringSafe()})</span>
+                        </label>
 
                         <div>
                           <input
@@ -3277,10 +3218,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 <div className="p-2.5 rounded-xl bg-warning-subtle text-warning-fg border border-warning-border">
                   <Key size={22} />
                 </div>
-                <div>
-                  <h3 className={THEME_CLASSES.heading2}>Reset Staff Password</h3>
-                  <p className={THEME_CLASSES.bodyMuted}>Administrator Credential Override</p>
-                </div>
+                <h3 className={THEME_CLASSES.heading2}>Reset Staff Password</h3>
               </div>
 
               <button
@@ -3513,10 +3451,7 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 <div className="p-2.5 rounded-xl bg-success-subtle text-success-fg border border-success-border">
                   <CheckCircle2 size={24} />
                 </div>
-                <div>
-                  <h3 className={THEME_CLASSES.heading2}>User Created Successfully!</h3>
-                  <p className={THEME_CLASSES.bodyMuted}>Auto-generated security credentials for the new account</p>
-                </div>
+                <h3 className={THEME_CLASSES.heading2}>User Created Successfully!</h3>
               </div>
             </div>
 
@@ -3652,15 +3587,6 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
               </button>
             </div>
 
-            <div className="p-3 bg-warning-subtle border border-warning-border rounded-xl text-xs text-warning-fg flex items-start gap-2.5">
-              <Info size={16} className="shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p className="font-semibold">Multiple Beat Assignment & Absence Coverage:</p>
-                <p className="text-[11px] leading-relaxed text-fg">
-                  Admins can assign multiple beats to one commission agent as per business operational needs (such as covering for an absent agent or expanding route territory). Select beats to assign or deselect to remove.
-                </p>
-              </div>
-            </div>
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="relative flex-1">
@@ -3991,9 +3917,6 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                   className={`w-full ${THEME_CLASSES.input} font-mono font-bold text-sm tabular-nums`}
                   required
                 />
-                <p className="text-[10px] text-fg-muted mt-1">
-                  Only orders that have reached CONFIRMED, DISPATCHED, or DELIVERED count towards target achievement.
-                </p>
               </div>
 
               <div className="pt-2 flex justify-end gap-2 border-t border-border">
@@ -4148,9 +4071,6 @@ export const MasterConfigViews: React.FC<{ type: 'COMPANIES' | 'DISPATCH' | 'USE
                 </div>
               )}
 
-              <p className="text-[10px] text-fg-muted leading-relaxed">
-                Changes apply prospectively to newly generated invoices. Customer party ledger receivables remain at 100% gross billed value.
-              </p>
 
               <div className="pt-2 flex justify-end gap-2 border-t border-border">
                 <button type="button" onClick={() => setEditingCfsMarginUser(null)} className={THEME_CLASSES.buttonSecondary}>

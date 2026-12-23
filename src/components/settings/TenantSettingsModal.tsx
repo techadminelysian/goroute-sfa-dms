@@ -307,7 +307,7 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
                     : 'bg-surface border-border text-fg-muted hover:text-fg'
                 }`}
               >
-                <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <div className="w-6 h-6 rounded-lg bg-surface border border-border flex items-center justify-center text-brand-fg">
                       <Moon size={13} />
@@ -318,9 +318,6 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
                     <span className={THEME_CLASSES.badgeBrand}>Active</span>
                   )}
                 </div>
-                <p className="text-[10px] text-fg-muted leading-relaxed">
-                  Deep cool-slate palette (#090B0E / #111419) engineered for low-light operations rooms.
-                </p>
               </button>
 
               <button
@@ -332,7 +329,7 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
                     : 'bg-surface border-border text-fg-muted hover:text-fg'
                 }`}
               >
-                <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <div className="w-6 h-6 rounded-lg bg-surface border border-border flex items-center justify-center text-brand-fg">
                       <Sun size={13} />
@@ -343,9 +340,6 @@ export const TenantSettingsModal: React.FC<TenantSettingsModalProps> = ({ onClos
                     <span className={THEME_CLASSES.badgeBrand}>Active</span>
                   )}
                 </div>
-                <p className="text-[10px] text-fg-muted leading-relaxed">
-                  Crisp off-white canvas (#F8FAFC), elevated white surfaces, and Cobalt Royal Blue accents.
-                </p>
               </button>
             </div>
           </div>

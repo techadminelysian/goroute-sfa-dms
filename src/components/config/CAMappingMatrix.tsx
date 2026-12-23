@@ -236,17 +236,12 @@ export const CAMappingMatrix: React.FC = () => {
           <div className="p-2 bg-brand-subtle text-brand-fg rounded-lg border border-brand-border">
             <Layers size={18} />
           </div>
-          <div>
-            <h2 className="text-sm font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
-              Order Raiser &amp; Billing Executive Mapping Matrix
-              <span className={THEME_CLASSES.badgeInfo}>
-                Many-to-One Architecture
-              </span>
-            </h2>
-            <p className="text-xs text-fg-muted mt-0.5">
-              Map Commission Agents (CFS), Sales Executives, and Distributors to their designated Billing Executive (BE).
-            </p>
-          </div>
+          <h2 className="text-sm font-bold text-fg-emphasized flex items-center gap-2 flex-wrap">
+            Order Raiser &amp; Billing Executive Mapping Matrix
+            <span className={THEME_CLASSES.badgeInfo}>
+              Many-to-One Architecture
+            </span>
+          </h2>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -423,9 +418,6 @@ export const CAMappingMatrix: React.FC = () => {
                   <td colSpan={7} className="p-8 text-center text-fg-muted">
                     <Users size={28} className="mx-auto mb-2 opacity-40" />
                     <p className="font-semibold text-fg-emphasized">No Order Raisers found matching the criteria</p>
-                    <p className="text-[11px] text-fg-subtle mt-1">
-                      Adjust your search or filter options above.
-                    </p>
                   </td>
                 </tr>
               ) : (

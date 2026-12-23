@@ -4,7 +4,6 @@ import { Tenant, TenantSettings, AccountingSystem } from '../../types';
 import { isOnboardingAuthorized } from '../../utils/authClient';
 import { THEME_CLASSES } from '../../theme/tokens';
 import {
-  Sparkles,
   Building2,
   Building,
   Warehouse,
@@ -187,18 +186,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onComplete }
     <div className="max-w-4xl mx-auto my-6 modal-panel rounded-2xl p-6 text-fg">
       {/* Header Banner */}
       <div className="flex items-center justify-between pb-5 border-b border-border">
-        <div>
-          <div className="flex items-center gap-2 text-brand-fg font-semibold text-xs uppercase tracking-wider mb-1">
-            <Sparkles size={16} />
-            Module 0 — Self-Service Tenant Onboarding
-          </div>
-          <h2 className="text-xl font-bold text-fg-emphasized">
-            Configure New FMCG Distributor Tenant
-          </h2>
-          <p className="text-xs text-fg-muted mt-0.5">
-            Zero engineering required. Set up branding, companies, dispatch points, SKUs, and settings.
-          </p>
-        </div>
+        <h2 className="text-xl font-bold text-fg-emphasized">
+          Configure New FMCG Distributor Tenant
+        </h2>
 
         <div className="flex items-center gap-1.5 text-xs font-mono tabular-nums text-fg-muted bg-muted px-3 py-1.5 rounded-lg border border-border">
           Step <span className="text-brand-fg font-bold">{step}</span> of 5

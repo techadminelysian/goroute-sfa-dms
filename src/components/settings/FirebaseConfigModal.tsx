@@ -223,9 +223,6 @@ VITE_FIREBASE_APP_ID="${appId || 'your-app-id'}"`;
                   {configured ? (firebaseStatus === 'CONNECTED' ? 'Connected' : firebaseStatus) : 'Standby / Local Mode'}
                 </span>
               </h2>
-              <p className="text-xs text-fg-muted">
-                Connect your Firestore database for persistent enterprise multi-tenant distribution data.
-              </p>
             </div>
           </div>
           <button

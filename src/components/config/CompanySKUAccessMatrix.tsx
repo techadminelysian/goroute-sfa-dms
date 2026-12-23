@@ -213,18 +213,13 @@ export const CompanySKUAccessMatrix: React.FC<CompanySKUAccessMatrixProps> = ({ 
 
       {/* Header & Strategic Context */}
       <div className="card-surface rounded-xl p-5 space-y-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2.5">
-            <div className="p-2 rounded-lg bg-brand-subtle border border-brand-border text-brand-fg">
-              <Shield className="w-5 h-5" />
-            </div>
-            <h2 className="text-lg font-bold text-fg-emphasized tracking-tight">
-              Field User Principal Company &amp; SKU Access Matrix
-            </h2>
+        <div className="flex items-center gap-2.5">
+          <div className="p-2 rounded-lg bg-brand-subtle border border-brand-border text-brand-fg">
+            <Shield className="w-5 h-5" />
           </div>
-          <p className="text-xs text-fg-muted max-w-3xl">
-            Configure and enforce which Principal Company SKUs field agents (Commission Agents / CFS, Sales Executives, and Distributors) can browse and order. Permissions synchronize directly to field agents’ mobile apps in real time.
-          </p>
+          <h2 className="text-lg font-bold text-fg-emphasized tracking-tight">
+            Field User Principal Company &amp; SKU Access Matrix
+          </h2>
         </div>
 
         {/* Metric Summary Cards */}

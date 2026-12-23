@@ -221,9 +221,6 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({ onNavigate }
                 <p className="text-xs font-medium text-fg-emphasized">
                   All caught up — no unread notifications
                 </p>
-                <p className="text-[11px] text-fg-muted">
-                  Workflow updates for your role will appear here.
-                </p>
               </div>
             ) : (
               visibleNotifications.slice(0, 30).map((notif) => {

@@ -100,7 +100,6 @@ import {
 } from '../utils/caRoutingLogic';
 import {
   getDepotAvailableStockMap,
-  buildSplitOrdersForDepotAndPO,
   validateDispatchCorrectionAgainstInvoice,
   validateDownwardInwardCorrection,
 } from '../utils/stockAvailability';
@@ -163,7 +162,9 @@ import {
 import {
   computeNextDayDispatchAssignment,
   formatAlreadyDeliveredConflictMessage,
+  getISTDateString,
   getOrderForwardStatusRank,
+  getTodayISTDateString,
   getTomorrowISTDateString,
 } from '../utils/dispatchBatching';
 import {
@@ -2946,24 +2947,85 @@ const syncDispatchAllocationForOrder = (ord: Order): DispatchAllocation | null =
 
 const reconcileRemoteInwardReceiptsToPOs = (receipts: InwardReceipt[]) => {
   if (!Array.isArray(receipts) || receipts.length === 0) return;
-  const inwardedByPoId = new Map<string, InwardReceipt>();
-  receipts.forEach((r) => {
-    if (r.status === 'INWARDED' && r.po_id) {
-      inwardedByPoId.set(r.po_id, r);
-    }
+  const existingPOs = Array.isArray(memoryStore.purchaseOrders) ? [...memoryStore.purchaseOrders] : [];
+  const poIndexById = new Map<string, number>();
+  existingPOs.forEach((po, idx) => {
+    if (po?.id) poIndexById.set(po.id, idx);
   });
-  if (inwardedByPoId.size === 0 || !Array.isArray(memoryStore.purchaseOrders)) return;
-  memoryStore.purchaseOrders = memoryStore.purchaseOrders.map((po) => {
-    const matched = inwardedByPoId.get(po.id);
-    if (matched && po.status !== 'INWARDED_AT_DEPOT') {
-      return {
-        ...po,
-        status: 'INWARDED_AT_DEPOT',
-        inwarded_at: matched.updated_at || po.inwarded_at || new Date().toISOString(),
+
+  const mapReceiptStatusToPoStatus = (st?: InwardReceipt['status'] | string | null): PrinciplePurchaseOrder['status'] => {
+    if (st === 'INWARDED') return 'INWARDED_AT_DEPOT';
+    if (st === 'IN_TRANSIT') return 'DISPATCHED_BY_PRINCIPLE';
+    if (st === 'CANCELLED') return 'CANCELLED';
+    return 'SUBMITTED_TO_PRINCIPLE';
+  };
+
+  receipts.forEach((receipt) => {
+    if (!receipt || !receipt.po_id || !receipt.po_number) return;
+    const mappedStatus = mapReceiptStatusToPoStatus(receipt.status);
+    const existingIdx = poIndexById.get(receipt.po_id);
+    if (existingIdx !== undefined) {
+      const existingPo = existingPOs[existingIdx];
+      const mergedLinkedIds = Array.from(
+        new Set([...(existingPo.linked_order_ids || []), ...(receipt.linked_order_ids || [])])
+      );
+      existingPOs[existingIdx] = {
+        ...existingPo,
+        status:
+          mappedStatus === 'INWARDED_AT_DEPOT' || existingPo.status !== 'INWARDED_AT_DEPOT'
+            ? mappedStatus
+            : existingPo.status,
+        linked_order_ids: mergedLinkedIds,
+        inwarded_at:
+          mappedStatus === 'INWARDED_AT_DEPOT'
+            ? receipt.updated_at || existingPo.inwarded_at || new Date().toISOString()
+            : existingPo.inwarded_at,
+        depot_id: existingPo.depot_id || receipt.dispatch_point_id,
       };
+    } else {
+      const reconstructedItems = (receipt.items || []).map((it) => {
+        const expected = Number(it.expected_quantity) || 0;
+        const unitPrice = Number(it.purchase_price) || 0;
+        return {
+          sku_id: it.sku_id,
+          sku_code: it.sku_code || '',
+          sku_name: it.sku_name,
+          pack_size: it.pack_size || '',
+          total_quantity: expected,
+          demanded_quantity: expected,
+          purchase_price: unitPrice,
+          master_landing_price: unitPrice,
+          total_amount: Number(it.total_amount) || expected * unitPrice,
+          verified_rate: true,
+          is_rate_verified: true,
+        };
+      });
+      const reconstructed: PrinciplePurchaseOrder = {
+        id: receipt.po_id,
+        po_number: receipt.po_number,
+        tenant_id: receipt.tenant_id || memoryStore.activeTenantId || 'tenant_ms_enterprises',
+        company_id: receipt.company_id,
+        company_name: receipt.company_name,
+        company_code: receipt.company_code || '',
+        status: mappedStatus,
+        created_at: receipt.created_at || new Date().toISOString(),
+        submitted_at: receipt.created_at || new Date().toISOString(),
+        inwarded_at: mappedStatus === 'INWARDED_AT_DEPOT' ? receipt.updated_at || new Date().toISOString() : null,
+        items: reconstructedItems,
+        total_quantity: Number(receipt.total_quantity) || reconstructedItems.reduce((s, i) => s + i.total_quantity, 0),
+        total_amount: Number(receipt.total_amount) || reconstructedItems.reduce((s, i) => s + i.total_amount, 0),
+        linked_order_ids: Array.isArray(receipt.linked_order_ids) ? [...receipt.linked_order_ids] : [],
+        depot_id: receipt.dispatch_point_id,
+        transporter_lr_no: receipt.transporter_lr_no || null,
+        vehicle_no: receipt.vehicle_no || null,
+        challan_photo_url: receipt.challan_photo_url || receipt.proof_image_url || null,
+      };
+      poIndexById.set(reconstructed.id, existingPOs.length);
+      existingPOs.push(reconstructed);
     }
-    return po;
   });
+
+  memoryStore.purchaseOrders = existingPOs;
 };
 
 // Module-level Fast-Track Confirmation from Existing Depot Stock (safe to invoke from hook & split fallback)
@@ -2972,7 +3034,10 @@ const confirmOrdersFromDepotStockAction = (
   confirmedByName: string = 'Order Puncher'
 ): { success: boolean; confirmedCount: number; message: string } => {
   const targetOrders = memoryStore.orders.filter(
-    (o) => orderIds.includes(o.id) && (o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING')
+    (o) =>
+      orderIds.includes(o.id) &&
+      (o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING') &&
+      !(o.po_punched_company_ids && o.po_punched_company_ids.length > 0)
   );
   if (targetOrders.length === 0) {
     return { success: false, confirmedCount: 0, message: 'No eligible VERIFIED orders selected.' };
@@ -2984,35 +3049,52 @@ const confirmOrdersFromDepotStockAction = (
   const rejectedReasons: string[] = [];
 
   for (const ord of targetOrders) {
-    const dpId = resolveOrderPrimaryDispatchPointId(
+    const primaryDpId = resolveOrderPrimaryDispatchPointId(
       ord,
       memoryStore.companies,
       memoryStore.skus,
       memoryStore.dispatchPoints
     );
-    if (!remainingByDepot[dpId]) {
-      const stockMap = getDepotAvailableStockMap(dpId, memoryStore.stockLedger, memoryStore.orders);
-      const rem: Record<string, number> = {};
-      for (const [skuId, info] of Object.entries(stockMap)) {
-        rem[skuId] = info.availableForConfirmation;
+    const getRemForDp = (targetDpId: string) => {
+      const effectiveDp = targetDpId && targetDpId !== UNMAPPED_DISPATCH_POINT_ID ? targetDpId : primaryDpId;
+      if (!remainingByDepot[effectiveDp]) {
+        const stockMap = getDepotAvailableStockMap(effectiveDp, memoryStore.stockLedger, memoryStore.orders);
+        const rem: Record<string, number> = {};
+        for (const [skuId, info] of Object.entries(stockMap)) {
+          rem[skuId] = info.availableForConfirmation;
+        }
+        remainingByDepot[effectiveDp] = rem;
       }
-      remainingByDepot[dpId] = rem;
-    }
-    const rem = remainingByDepot[dpId];
+      return remainingByDepot[effectiveDp];
+    };
+
     let canFulfillAll = true;
+    const tentativeDeductions: Array<{ dpId: string; skuId: string; qty: number }> = [];
     for (const line of ord.lines || []) {
       const reqQty = line.verified_quantity != null ? Number(line.verified_quantity) : Number(line.quantity) || 0;
+      const lineCompId =
+        line.company_id ||
+        memoryStore.skus.find((s) => s.id === line.sku_id)?.company_id ||
+        (ord.company_id !== 'MULTI' ? ord.company_id : '');
+      const lineDpId = resolveDispatchPointIdForCompany(
+        lineCompId || '',
+        memoryStore.companies,
+        memoryStore.dispatchPoints
+      );
+      const effectiveLineDpId = lineDpId !== UNMAPPED_DISPATCH_POINT_ID ? lineDpId : primaryDpId;
+      const rem = getRemForDp(effectiveLineDpId);
       const avail = rem[line.sku_id] || 0;
       if (reqQty > avail) {
         canFulfillAll = false;
         rejectedReasons.push(`${ord.order_number} (${line.sku_name}: need ${reqQty}, avail ${avail})`);
         break;
       }
+      tentativeDeductions.push({ dpId: effectiveLineDpId, skuId: line.sku_id, qty: reqQty });
     }
     if (canFulfillAll) {
-      for (const line of ord.lines || []) {
-        const reqQty = line.verified_quantity != null ? Number(line.verified_quantity) : Number(line.quantity) || 0;
-        rem[line.sku_id] = Math.max(0, (rem[line.sku_id] || 0) - reqQty);
+      for (const ded of tentativeDeductions) {
+        const rem = getRemForDp(ded.dpId);
+        rem[ded.skuId] = Math.max(0, (rem[ded.skuId] || 0) - ded.qty);
       }
       validOrders.push(ord);
     }
@@ -3027,8 +3109,10 @@ const confirmOrdersFromDepotStockAction = (
   }
 
   const now = new Date().toISOString();
-  const dispatchAssignment = computeNextDayDispatchAssignment(now);
+  const todayIST = getTodayISTDateString();
+  const dispatchBatchId = `BATCH-${todayIST}`;
   const validSet = new Set(validOrders.map((o) => o.id));
+  const prevOrdersSnapshot = new Map(validOrders.map((o) => [o.id, o]));
   const updatedOrders: Order[] = [];
 
   memoryStore.orders = memoryStore.orders.map((o) => {
@@ -3040,15 +3124,15 @@ const confirmOrdersFromDepotStockAction = (
       );
       const next: Order = {
         ...o,
-        status: 'CONFIRMED',
+        status: 'READY_FOR_DISPATCH',
         fulfillment_source: 'DEPOT_STOCK',
         is_locked: true,
-        confirmed_at: dispatchAssignment.confirmed_at,
-        dispatch_date: dispatchAssignment.dispatch_date,
-        dispatch_batch_id: dispatchAssignment.dispatch_batch_id,
+        confirmed_at: now,
+        dispatch_date: todayIST,
+        dispatch_batch_id: dispatchBatchId,
         dispatch_point_id: dpInfo.id || o.dispatch_point_id,
         dispatch_point_name: dpInfo.name || o.dispatch_point_name || null,
-        notes: `${o.notes ? `${o.notes} | ` : ''}Confirmed from Depot Stock by ${confirmedByName} · ${formatISTDateTime(now)}`,
+        notes: `${o.notes ? `${o.notes} | ` : ''}Confirmed from Leftover Warehouse Stock by ${confirmedByName} · ${formatISTDateTime(now)}`,
       };
       updatedOrders.push(next);
       return next;
@@ -3067,8 +3151,8 @@ const confirmOrdersFromDepotStockAction = (
       timestamp: now,
       created_at: now,
       tenant_id: ord.tenant_id,
-      title: `Order #${ord.order_number} Confirmed from Depot Stock`,
-      message: `Order #${ord.order_number} (${ord.retailer_name_raw}) fast-track confirmed from existing Depot Stock (${dpInfo.name}). Scheduled for dispatch batch ${dispatchAssignment.dispatch_date}.`,
+      title: `Order #${ord.order_number} Confirmed from Warehouse Stock`,
+      message: `Order #${ord.order_number} (${ord.retailer_name_raw}) ready for immediate dispatch from existing Warehouse Stock (${dpInfo.name}). Scheduled for dispatch batch ${todayIST}.`,
       type: 'ORDER_CONFIRMED_DEPOT_STOCK',
       target_roles: ['BILLING', 'DISPATCHER', 'COMMISSION_AGENT', 'SALES_EXECUTIVE', 'DISTRIBUTOR', 'ADMIN'],
       target_user_id: ord.created_by_user_id || ord.commission_agent_id || undefined,
@@ -3093,12 +3177,30 @@ const confirmOrdersFromDepotStockAction = (
   persist();
 
   if (typeof window !== 'undefined') {
+    const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
     updatedOrders.forEach((ord) => {
+      const rollbackOrder = (liveOrder?: Partial<Order> | null) => {
+        const prevOrder = prevOrdersSnapshot.get(ord.id);
+        if (liveOrder) {
+          memoryStore.orders = memoryStore.orders.map((o) =>
+            o.id === ord.id ? { ...o, ...liveOrder, id: o.id } : o
+          );
+        } else if (prevOrder) {
+          memoryStore.orders = memoryStore.orders.map((o) => (o.id === ord.id ? prevOrder : o));
+        }
+        const reconciled = memoryStore.orders.find((o) => o.id === ord.id);
+        if (reconciled) syncDispatchAllocationForOrder(reconciled);
+        persist();
+      };
+
       fetch(`/api/orders/${ord.id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
         body: JSON.stringify({
-          status: 'CONFIRMED',
+          status: 'READY_FOR_DISPATCH',
           fulfillment_source: 'DEPOT_STOCK',
           is_locked: true,
           confirmed_at: ord.confirmed_at,
@@ -3108,11 +3210,28 @@ const confirmOrdersFromDepotStockAction = (
           dispatch_point_name: ord.dispatch_point_name,
           notes: ord.notes,
         }),
-      }).catch((err) => console.warn('[DB SYNC] Failed to confirm depot stock order on server:', err));
+      })
+        .then(async (res) => {
+          if (!res.ok) {
+            const body = await res.json().catch(() => null);
+            console.warn('[DB SYNC] Depot stock confirm rejected by server:', body?.error || res.status);
+            rollbackOrder(res.status === 409 ? body?.liveOrder : null);
+            return;
+          }
+          const body = await res.json().catch(() => null);
+          const synced = body?.order ? { ...ord, ...body.order, id: ord.id } : ord;
+          memoryStore.orders = memoryStore.orders.map((o) => (o.id === ord.id ? synced : o));
+          if (isFirebaseConfigured()) {
+            saveRecordToFirestore(COLLECTIONS.ORDERS, synced.firestore_doc_id || synced.id, synced);
+          }
+          syncDispatchAllocationForOrder(synced);
+          persist();
+        })
+        .catch((err) => {
+          console.warn('[DB SYNC] Failed to confirm depot stock order on server:', err);
+          rollbackOrder(null);
+        });
 
-      if (isFirebaseConfigured()) {
-        saveRecordToFirestore(COLLECTIONS.ORDERS, ord.id, ord);
-      }
       syncDispatchAllocationForOrder(ord);
     });
   }
@@ -3121,8 +3240,8 @@ const confirmOrdersFromDepotStockAction = (
     success: true,
     confirmedCount: updatedOrders.length,
     message: rejectedReasons.length > 0
-      ? `Confirmed ${updatedOrders.length} order(s) from Depot Stock for ${dispatchAssignment.dispatch_date}. Skipped shortage order(s): ${rejectedReasons.join('; ')}`
-      : `Confirmed ${updatedOrders.length} order(s) directly from Depot Stock (Dispatch Date: ${dispatchAssignment.dispatch_date}).`,
+      ? `Confirmed ${updatedOrders.length} order(s) from Warehouse Stock for today (${todayIST}). Skipped shortage order(s): ${rejectedReasons.join('; ')}`
+      : `Confirmed ${updatedOrders.length} order(s) directly from Warehouse Stock for today's dispatch (${todayIST}).`,
   };
 };
 
@@ -4085,6 +4204,19 @@ export const useAppStore = () => {
     },
 
     bulkUpsertSKUs: (incomingSkus: SKU[]) => {
+      const OPTIONAL_PRESERVED_KEYS: Array<keyof SKU> = [
+        'claim_scheme_id',
+        'backend_margin_rate',
+        'backend_margin_per_unit',
+        'claim_formula_mode',
+        'effective_from',
+        'effective_to',
+        'sku_type',
+        'is_returnable_asset',
+        'asset_deposit_value',
+        'is_tax_inclusive',
+        'is_claim_eligible',
+      ];
       const existingMap = new Map<string, SKU>();
       memoryStore.skus.forEach((s) => {
         existingMap.set(s.code.toUpperCase(), s);
@@ -4094,7 +4226,20 @@ export const useAppStore = () => {
         const key = inc.code.toUpperCase();
         if (existingMap.has(key)) {
           const old = existingMap.get(key)!;
-          const merged = { ...old, ...inc, id: old.id };
+          const merged: SKU = { ...old, id: old.id };
+          const mergedRecord = merged as unknown as Record<string, unknown>;
+          const incRecord = inc as unknown as Record<string, unknown>;
+          (Object.keys(inc) as Array<keyof SKU>).forEach((field) => {
+            if (field === 'id') return;
+            const value = incRecord[field];
+            if (OPTIONAL_PRESERVED_KEYS.includes(field)) {
+              if (value !== undefined) {
+                mergedRecord[field] = value;
+              }
+            } else if (value !== undefined) {
+              mergedRecord[field] = value;
+            }
+          });
           existingMap.set(key, merged);
           if (isFirebaseConfigured()) saveRecordToFirestore(COLLECTIONS.SKUS, old.id, merged);
         } else {
@@ -4517,11 +4662,22 @@ export const useAppStore = () => {
           actorName: splitOrd.order_raiser_name || splitOrd.commission_agent_name,
         });
 
+        const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
         fetch('/api/orders', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+          },
           body: JSON.stringify(splitOrd),
-        }).catch((err) => console.warn('[DB SYNC] Failed to save order to server database:', err));
+        })
+          .then(async (res) => {
+            if (!res.ok) {
+              const errBody = await res.json().catch(() => null);
+              console.warn('[DB SYNC] Server rejected POST /api/orders:', errBody?.error || res.status);
+            }
+          })
+          .catch((err) => console.warn('[DB SYNC] Failed to save order to server database:', err));
 
         if (isFirebaseConfigured()) {
           saveRecordToFirestore(COLLECTIONS.ORDERS, splitOrd.id, splitOrd);
@@ -5066,6 +5222,7 @@ export const useAppStore = () => {
       const deliveredRank = getOrderForwardStatusRank('DELIVERED');
       const eligibleStatuses: Order['status'][] = [
         'CONFIRMED',
+        'READY_FOR_DISPATCH',
         'DISPATCHED',
         'PUNCHED_TO_PRINCIPAL',
         'PRINCIPAL_DISPATCHED',
@@ -5515,34 +5672,40 @@ export const useAppStore = () => {
       memoryStore.purchaseOrders = [normalizedPo, ...(memoryStore.purchaseOrders || [])];
       upsertInwardReceiptFromPO(normalizedPo);
       const now = new Date().toISOString();
-      const dispatchAssignment = computeNextDayDispatchAssignment(normalizedPo.submitted_at || now);
       const linkedIds = normalizedPo.linked_order_ids || [];
       const updatedOrders: Order[] = [];
 
-      // Transition linked orders from VERIFIED -> CONFIRMED (fulfillment_source: 'PRINCIPAL_PO')
-      // and stamp next-day dispatch_date (D + 1 IST) based strictly on confirmation timestamp
-      const preConfirmationStatuses: Order['status'][] = [
+      // Keep single original order intact in PO_GENERATED and record this company in po_punched_company_ids
+      // so MULTI-company orders remain visible to un-punched brands and unlock in-place upon next-day inward.
+      const eligiblePoTransitionStatuses: Order['status'][] = [
         'VERIFIED',
         'VERIFIED_BY_BILLING',
+        'PO_GENERATED',
         'APPROVED',
         'CLEARED',
       ];
       if (linkedIds.length > 0) {
         memoryStore.orders = memoryStore.orders.map((o) => {
-          if (linkedIds.includes(o.id) && preConfirmationStatuses.includes(o.status)) {
+          if (linkedIds.includes(o.id) && eligiblePoTransitionStatuses.includes(o.status)) {
             const dpInfo = resolveDispatchPointDetailsForOrder(
               o,
               memoryStore.companies,
               memoryStore.dispatchPoints
             );
+            const nextPunchedCompanyIds = Array.from(
+              new Set([...(o.po_punched_company_ids || []), normalizedPo.company_id].filter(Boolean))
+            );
+            const nextPoIdsByCompany: Record<string, string> = {
+              ...(o.po_ids_by_company || {}),
+              [normalizedPo.company_id]: normalizedPo.id,
+            };
             const nextOrder: Order = {
               ...o,
-              status: 'CONFIRMED',
+              status: 'PO_GENERATED',
               fulfillment_source: 'PRINCIPAL_PO',
               is_locked: true,
-              confirmed_at: dispatchAssignment.confirmed_at,
-              dispatch_date: dispatchAssignment.dispatch_date,
-              dispatch_batch_id: dispatchAssignment.dispatch_batch_id,
+              po_punched_company_ids: nextPunchedCompanyIds,
+              po_ids_by_company: nextPoIdsByCompany,
               dispatch_point_id: dpInfo.id || o.dispatch_point_id,
               dispatch_point_name: dpInfo.name || o.dispatch_point_name || null,
             };
@@ -5553,25 +5716,23 @@ export const useAppStore = () => {
         });
       }
 
-      // Emit ORDER_CONFIRMED_PO_SUBMITTED notification for BE, Dispatcher, Order Puncher & Order Raisers
       const confirmNotifs: WorkflowNotification[] = [
         {
           id: `notif_po_${Date.now()}`,
           timestamp: now,
           created_at: now,
-          tenant_id: po.tenant_id,
-          title: `Principal PO ${po.po_number} Confirmed (${po.company_name})`,
-          message: `PO #${po.po_number} (${po.total_quantity} units, ₹${po.total_amount.toLocaleString('en-IN')}) submitted. ${updatedOrders.length} store order(s) transitioned to CONFIRMED for dispatch batch ${dispatchAssignment.dispatch_date}.`,
+          tenant_id: normalizedPo.tenant_id,
+          title: `Principal PO ${normalizedPo.po_number} Punched (${normalizedPo.company_name})`,
+          message: `Net PO #${normalizedPo.po_number} (${normalizedPo.total_quantity} units, ₹${normalizedPo.total_amount.toLocaleString('en-IN')}) submitted. ${updatedOrders.length} store order(s) moved to PO_GENERATED (awaiting next-day depot inward).`,
           type: 'ORDER_CONFIRMED_PO_SUBMITTED',
           target_roles: ['BILLING', 'DISPATCHER', 'ORDER_PUNCHER', 'ADMIN'],
-          related_entity_id: po.po_number,
+          related_entity_id: normalizedPo.po_number,
           related_entity_type: 'PURCHASE_ORDER',
-          company_name: po.company_name,
+          company_name: normalizedPo.company_name,
           is_read: false,
         },
       ];
 
-      // Notify mapped BE and individual Order Raiser for each confirmed order
       updatedOrders.forEach((ord, idx) => {
         const raiserUserId = ord.created_by_user_id || ord.commission_agent_id || undefined;
         const dpInfo = resolveDispatchPointDetailsForOrder(
@@ -5585,8 +5746,8 @@ export const useAppStore = () => {
             timestamp: now,
             created_at: now,
             tenant_id: ord.tenant_id,
-            title: `Order #${ord.order_number} Confirmed (Principal PO)`,
-            message: `Your order #${ord.order_number} for ${ord.retailer_name_raw} is CONFIRMED under PO #${po.po_number} (${po.company_name}) at ${dpInfo.name} and queued for ${dispatchAssignment.dispatch_date} dispatch.`,
+            title: `Order #${ord.order_number} — Principal PO Generated`,
+            message: `Principal PO #${normalizedPo.po_number} (${normalizedPo.company_name}) submitted for order #${ord.order_number} (${ord.retailer_name_raw}) at ${dpInfo.name}. Order will unlock for dispatch upon next-day depot inward.`,
             type: 'ORDER_CONFIRMED_PO_SUBMITTED',
             target_roles: ['COMMISSION_AGENT', 'SALES_EXECUTIVE', 'DISTRIBUTOR'],
             target_user_id: raiserUserId,
@@ -5595,7 +5756,7 @@ export const useAppStore = () => {
             order_id: ord.id,
             order_number: ord.order_number,
             retailer_name: ord.retailer_name_raw,
-            company_name: po.company_name,
+            company_name: normalizedPo.company_name,
             dispatch_point_id: dpInfo.id,
             dispatch_point_name: dpInfo.name,
             dispatch_point_address: dpInfo.address,
@@ -5609,8 +5770,8 @@ export const useAppStore = () => {
             timestamp: now,
             created_at: now,
             tenant_id: ord.tenant_id,
-            title: `Order #${ord.order_number} Confirmed — Dispatch Batch ${dispatchAssignment.dispatch_date}`,
-            message: `Principal PO #${po.po_number} submitted for #${ord.order_number} (${ord.retailer_name_raw}). Added to Dispatch Sheet (${dispatchAssignment.dispatch_date}). Final Invoicing unlocks after Delivery entry.`,
+            title: `Order #${ord.order_number} — Principal PO Submitted`,
+            message: `Principal PO #${normalizedPo.po_number} (${normalizedPo.company_name}) submitted for #${ord.order_number} (${ord.retailer_name_raw}). Will unlock for dispatch when inward arrives at ${dpInfo.name}.`,
             type: 'ORDER_CONFIRMED_PO_SUBMITTED',
             target_roles: ['BILLING'],
             target_user_id: ord.billing_executive_id,
@@ -5619,7 +5780,7 @@ export const useAppStore = () => {
             order_id: ord.id,
             order_number: ord.order_number,
             retailer_name: ord.retailer_name_raw,
-            company_name: po.company_name,
+            company_name: normalizedPo.company_name,
             dispatch_point_id: dpInfo.id,
             dispatch_point_name: dpInfo.name,
             is_read: false,
@@ -5627,161 +5788,96 @@ export const useAppStore = () => {
         }
       });
 
-      const pickupNotifs = buildSalesRepPickupNotifications(updatedOrders, 'Principal PO', now);
-      const allPoNotifs = [...pickupNotifs, ...confirmNotifs];
-
-      memoryStore.workflowNotifications = [...allPoNotifs, ...(memoryStore.workflowNotifications || [])];
-      saveWorkflowNotificationsToFirestore(allPoNotifs);
+      memoryStore.workflowNotifications = [...confirmNotifs, ...(memoryStore.workflowNotifications || [])];
+      saveWorkflowNotificationsToFirestore(confirmNotifs);
       persist();
 
-      // Sync updated orders to server DB and Cloud Firestore
-      updatedOrders.forEach((ord) => {
-        fetch(`/api/orders/${ord.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            status: 'CONFIRMED',
-            fulfillment_source: 'PRINCIPAL_PO',
-            is_locked: true,
-            confirmed_at: ord.confirmed_at,
-            dispatch_date: ord.dispatch_date,
-            dispatch_batch_id: ord.dispatch_batch_id,
-            dispatch_point_id: ord.dispatch_point_id,
-            dispatch_point_name: ord.dispatch_point_name,
-          }),
-        }).catch((err) => console.warn('[DB SYNC] Failed to confirm order on server:', err));
+      if (typeof window !== 'undefined') {
+        const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
+        updatedOrders.forEach((ord) => {
+          fetch(`/api/orders/${ord.id}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+            },
+            body: JSON.stringify({
+              status: 'PO_GENERATED',
+              fulfillment_source: 'PRINCIPAL_PO',
+              is_locked: true,
+              po_punched_company_ids: ord.po_punched_company_ids,
+              po_ids_by_company: ord.po_ids_by_company,
+              dispatch_point_id: ord.dispatch_point_id,
+              dispatch_point_name: ord.dispatch_point_name,
+            }),
+          }).catch((err) => console.warn('[DB SYNC] Failed to update PO_GENERATED order on server:', err));
 
-        if (isFirebaseConfigured()) {
-          saveRecordToFirestore(COLLECTIONS.ORDERS, ord.id, ord);
-        }
-        syncDispatchAllocationForOrder(ord);
+          if (isFirebaseConfigured()) {
+            saveRecordToFirestore(COLLECTIONS.ORDERS, ord.id, ord);
+          }
+          syncDispatchAllocationForOrder(ord);
+        });
+      }
+    },
+
+    // Mark a brand portion on MULTI-company orders as already covered by leftover warehouse stock (netPoQuantity = 0)
+    markOrdersCompanyPoCovered: (companyId: string, orderIds: string[]) => {
+      if (!companyId || !Array.isArray(orderIds) || orderIds.length === 0) return;
+      const targetSet = new Set(orderIds);
+      const updatedOrders: Order[] = [];
+      const eligibleStatuses: Order['status'][] = ['VERIFIED', 'VERIFIED_BY_BILLING', 'PO_GENERATED', 'APPROVED', 'CLEARED'];
+
+      memoryStore.orders = memoryStore.orders.map((o) => {
+        if (!targetSet.has(o.id) || !eligibleStatuses.includes(o.status)) return o;
+        const nextPunchedCompanyIds = Array.from(
+          new Set([...(o.po_punched_company_ids || []), companyId])
+        );
+        const nextPoIdsByCompany: Record<string, string> = {
+          ...(o.po_ids_by_company || {}),
+          [companyId]: o.po_ids_by_company?.[companyId] || 'DEPOT_STOCK_COVERED',
+        };
+        const nextOrder: Order = {
+          ...o,
+          status: 'PO_GENERATED',
+          fulfillment_source: o.fulfillment_source || 'PRINCIPAL_PO',
+          is_locked: true,
+          po_punched_company_ids: nextPunchedCompanyIds,
+          po_ids_by_company: nextPoIdsByCompany,
+        };
+        updatedOrders.push(nextOrder);
+        return nextOrder;
       });
-    },
 
-    // Fast-Track Confirmation from Existing Depot Stock (Full Order)
-    confirmOrdersFromDepotStock: confirmOrdersFromDepotStockAction,
-
-    // Partial Depot Stock Split: Confirms fulfillable SKUs -> CONFIRMED (DEPOT_STOCK) & leaves shortage -> VERIFIED (PRINCIPAL_PO)
-    splitAndConfirmOrderFromDepotStock: (
-      orderId: string,
-      fulfillableQtyByLineId: Record<string, number>,
-      confirmedByName: string = 'Order Puncher'
-    ): { success: boolean; confirmedOrder?: Order; shortageOrder?: Order; message: string } => {
-      const targetOrder = memoryStore.orders.find(
-        (o) => o.id === orderId && (o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING')
-      );
-      if (!targetOrder) {
-        return { success: false, message: 'Order not found or not in VERIFIED status.' };
-      }
-
-      const dpId = resolveOrderPrimaryDispatchPointId(
-        targetOrder,
-        memoryStore.companies,
-        memoryStore.skus,
-        memoryStore.dispatchPoints
-      );
-      const stockMap = getDepotAvailableStockMap(dpId, memoryStore.stockLedger, memoryStore.orders);
-
-      // Cap fulfillable quantities strictly by live available depot stock
-      const cappedAlloc: Record<string, number> = {};
-      let totalFulfill = 0;
-      let totalShortage = 0;
-
-      for (const line of targetOrder.lines || []) {
-        const ordered = line.verified_quantity != null ? Number(line.verified_quantity) : Number(line.quantity) || 0;
-        const requested = fulfillableQtyByLineId[line.id] ?? fulfillableQtyByLineId[line.sku_id] ?? 0;
-        const avail = stockMap[line.sku_id]?.availableForConfirmation || 0;
-        const safeFulfill = Math.max(0, Math.min(ordered, avail, Math.floor(requested)));
-        cappedAlloc[line.id] = safeFulfill;
-        totalFulfill += safeFulfill;
-        totalShortage += Math.max(0, ordered - safeFulfill);
-      }
-
-      if (totalFulfill <= 0) {
-        return { success: false, message: 'No available depot stock to fulfill any line on this order.' };
-      }
-      if (totalShortage === 0) {
-        const res = confirmOrdersFromDepotStockAction([orderId], confirmedByName);
-        const fullOrd = memoryStore.orders.find((o) => o.id === orderId);
-        return { success: res.success, confirmedOrder: fullOrd, message: res.message };
-      }
-
-      const { confirmedOrder: rawConfirmedOrder, shortageOrder } = buildSplitOrdersForDepotAndPO(
-        targetOrder,
-        cappedAlloc,
-        memoryStore.skus,
-        confirmedByName
-      );
-      const dpInfo = resolveDispatchPointDetailsForOrder(
-        rawConfirmedOrder,
-        memoryStore.companies,
-        memoryStore.dispatchPoints
-      );
-      const confirmedOrder: Order = {
-        ...rawConfirmedOrder,
-        dispatch_point_id: dpInfo.id || rawConfirmedOrder.dispatch_point_id,
-        dispatch_point_name: dpInfo.name || rawConfirmedOrder.dispatch_point_name || null,
-      };
-
-      // Update shortage remainder in-place & insert new confirmed depot-stock child order
-      memoryStore.orders = [
-        confirmedOrder,
-        ...memoryStore.orders.map((o) => (o.id === targetOrder.id ? shortageOrder : o)),
-      ];
-
-      const now = new Date().toISOString();
-      const splitNotif: WorkflowNotification = {
-        id: `notif_split_${Date.now()}`,
-        timestamp: now,
-        created_at: now,
-        tenant_id: targetOrder.tenant_id,
-        title: `Order #${targetOrder.order_number} Split (Depot Stock + PO)`,
-        message: `${confirmedOrder.order_number} (${totalFulfill} units) CONFIRMED from Depot Stock (${dpInfo.name}) for immediate Dispatch/Invoicing. Remaining ${totalShortage} units kept in VERIFIED (#${shortageOrder.order_number}) for Principal PO.`,
-        type: 'ORDER_CONFIRMED_DEPOT_STOCK',
-        target_roles: ['BILLING', 'DISPATCHER', 'COMMISSION_AGENT', 'SALES_EXECUTIVE', 'DISTRIBUTOR', 'ORDER_PUNCHER', 'ADMIN'],
-        target_user_id: targetOrder.created_by_user_id || targetOrder.commission_agent_id || undefined,
-        related_entity_id: confirmedOrder.id,
-        related_entity_type: 'ORDER',
-        order_id: confirmedOrder.id,
-        order_number: confirmedOrder.order_number,
-        retailer_name: targetOrder.retailer_name_raw,
-        dispatch_point_id: dpInfo.id,
-        dispatch_point_name: dpInfo.name,
-        dispatch_point_address: dpInfo.address,
-        dispatch_point_phone: dpInfo.phone,
-        is_read: false,
-      };
-      const pickupNotifs = buildSalesRepPickupNotifications([confirmedOrder], 'Depot Stock', now);
-      const splitAllNotifs = [...pickupNotifs, splitNotif];
-      memoryStore.workflowNotifications = [...splitAllNotifs, ...(memoryStore.workflowNotifications || [])];
-      saveWorkflowNotificationsToFirestore(splitAllNotifs);
+      if (updatedOrders.length === 0) return;
       persist();
+      if (typeof window !== 'undefined') {
+        const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
+        updatedOrders.forEach((ord) => {
+          fetch(`/api/orders/${ord.id}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+            },
+            body: JSON.stringify({
+              status: 'PO_GENERATED',
+              fulfillment_source: ord.fulfillment_source,
+              is_locked: true,
+              po_punched_company_ids: ord.po_punched_company_ids,
+              po_ids_by_company: ord.po_ids_by_company,
+            }),
+          }).catch((err) => console.warn('[DB SYNC] Failed to update stock-covered company PO marker:', err));
 
-      fetch('/api/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(confirmedOrder),
-      }).catch((err) => console.warn('[DB SYNC] Failed to create split depot order:', err));
-
-      fetch(`/api/orders/${shortageOrder.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(shortageOrder),
-      }).catch((err) => console.warn('[DB SYNC] Failed to update shortage PO order:', err));
-
-      if (isFirebaseConfigured()) {
-        saveRecordToFirestore(COLLECTIONS.ORDERS, confirmedOrder.id, confirmedOrder);
-        saveRecordToFirestore(COLLECTIONS.ORDERS, shortageOrder.id, shortageOrder);
+          if (isFirebaseConfigured()) {
+            saveRecordToFirestore(COLLECTIONS.ORDERS, ord.id, ord);
+          }
+          syncDispatchAllocationForOrder(ord);
+        });
       }
-      syncDispatchAllocationForOrder(confirmedOrder);
-
-      return {
-        success: true,
-        confirmedOrder,
-        shortageOrder,
-        message: `Split complete: ${confirmedOrder.order_number} (${totalFulfill} units) CONFIRMED from Depot Stock; ${totalShortage} shortage units queued for Principal PO.`,
-      };
     },
+
+    // Fast-Track Confirmation from Existing Depot Stock (Full Order Only — no partial -STK splitting)
+    confirmOrdersFromDepotStock: confirmOrdersFromDepotStockAction,
 
     updatePurchaseOrderStatus: (poId: string, status: PrinciplePurchaseOrder['status']) => {
       const now = new Date().toISOString();
@@ -5805,7 +5901,7 @@ export const useAppStore = () => {
       if (status === 'DISPATCHED_BY_PRINCIPLE' && updatedPo?.linked_order_ids) {
         const linkedUpdated: Order[] = [];
         memoryStore.orders = memoryStore.orders.map((o) => {
-          if (updatedPo!.linked_order_ids.includes(o.id)) {
+          if (updatedPo!.linked_order_ids.includes(o.id) && (o.status === 'PO_GENERATED' || o.status === 'PUNCHED_TO_PRINCIPAL')) {
             const nextOrd: Order = { ...o, status: 'PRINCIPAL_DISPATCHED' as const };
             linkedUpdated.push(nextOrd);
             return nextOrd;
@@ -5864,7 +5960,7 @@ export const useAppStore = () => {
       persist();
     },
 
-    // Pillar 4: Inward PO Stock into Warehouse Ledger & Update Status
+    // Pillar 4: Inward PO Stock into Warehouse Ledger & Auto-Unlock Waiting Orders to READY_FOR_DISPATCH
     inwardPOStock: (
       poId: string,
       dpId: string,
@@ -5876,15 +5972,18 @@ export const useAppStore = () => {
       skuActualQtyMap?: Record<string, number>,
       skuVarianceReasonMap?: Record<string, string>,
       challanPhotoUrl?: string
-    ) => {
+    ): { unlockedCount: number; unlockedOrderNumbers: string[]; shortSupplied: boolean } => {
       const targetPO = (memoryStore.purchaseOrders || []).find((p) => p.id === poId);
-      if (!targetPO) return;
+      if (!targetPO) return { unlockedCount: 0, unlockedOrderNumbers: [], shortSupplied: false };
 
       const now = new Date().toISOString();
+      const todayIST = getISTDateString(now);
       let computedTotalReceived = 0;
       let inwardVarianceUnits = 0;
       let inwardVarianceSkuCount = 0;
       const inwardVarianceReasons = new Set<string>();
+      const shortSuppliedSkuIds = new Set<string>();
+      const shortSuppliedDetails: string[] = [];
       const effectiveChallanRef =
         challanRef || `CH-${targetPO.company_code}-${Date.now().toString().slice(-4)}`;
 
@@ -5905,6 +6004,10 @@ export const useAppStore = () => {
           inwardVarianceUnits += variance;
           inwardVarianceSkuCount += 1;
           if (lineReason) inwardVarianceReasons.add(lineReason);
+          if (variance < 0) {
+            shortSuppliedSkuIds.add(item.sku_id);
+            shortSuppliedDetails.push(`${item.sku_name}: rec ${itemActual}/${itemExpected}`);
+          }
         }
 
         const inwardEntry: StockLedgerEntry = {
@@ -5968,6 +6071,147 @@ export const useAppStore = () => {
       });
       upsertInwardReceiptFromPO(inwardedPo, computedTotalReceived);
 
+      // Auto-unlock waiting single orders in PO_GENERATED / PUNCHED_TO_PRINCIPAL / PRINCIPAL_DISPATCHED at dpId -> READY_FOR_DISPATCH
+      const poById = new Map((memoryStore.purchaseOrders || []).map((p) => [p.id, p]));
+      const waitingStatuses: Order['status'][] = [
+        'PO_GENERATED',
+        'PUNCHED_TO_PRINCIPAL',
+        'PRINCIPAL_DISPATCHED',
+      ];
+      const dpObj = (memoryStore.dispatchPoints || []).find((d) => d.id === dpId);
+      const linkedSet = new Set(targetPO.linked_order_ids || []);
+      const stockMapAfterInward = getDepotAvailableStockMap(dpId, memoryStore.stockLedger, memoryStore.orders);
+
+      // Sort waiting orders FIFO (linked orders first, then oldest first)
+      const candidateOrders = (memoryStore.orders || [])
+        .filter((o) => waitingStatuses.includes(o.status))
+        .filter((o) => {
+          const isExplicitlyLinked =
+            linkedSet.has(o.id) ||
+            Object.values(o.po_ids_by_company || {}).includes(targetPO.id);
+          if (isExplicitlyLinked) return true;
+          const ordPrimaryDp = resolveOrderPrimaryDispatchPointId(
+            o,
+            memoryStore.companies,
+            memoryStore.skus,
+            memoryStore.dispatchPoints
+          );
+          const effectiveOrdDp =
+            o.dispatch_point_id && o.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
+              ? o.dispatch_point_id
+              : ordPrimaryDp;
+          if (effectiveOrdDp !== dpId) return false;
+          return (o.lines || []).some((l) => {
+            const lc = l.company_id || memoryStore.skus.find((s) => s.id === l.sku_id)?.company_id || o.company_id;
+            return lc === targetPO.company_id;
+          });
+        })
+        .sort((a, b) => {
+          const aLinked = linkedSet.has(a.id) ? 0 : 1;
+          const bLinked = linkedSet.has(b.id) ? 0 : 1;
+          if (aLinked !== bLinked) return aLinked - bLinked;
+          return new Date(a.created_at || a.order_date).getTime() - new Date(b.created_at || b.order_date).getTime();
+        });
+
+      const unlockOrderIds = new Set<string>();
+      const partialWarningOrderIds = new Set<string>();
+
+      for (const ord of candidateOrders) {
+        const linesByComp = new Map<string, OrderLine[]>();
+        for (const l of ord.lines || []) {
+          const compId =
+            l.company_id ||
+            memoryStore.skus.find((s) => s.id === l.sku_id)?.company_id ||
+            (ord.company_id !== 'MULTI' ? ord.company_id : '') ||
+            targetPO.company_id;
+          if (!linesByComp.has(compId)) linesByComp.set(compId, []);
+          linesByComp.get(compId)!.push(l);
+        }
+
+        let allCompaniesReady = linesByComp.size > 0;
+        for (const [compId, compLines] of linesByComp.entries()) {
+          const mappedPoId = ord.po_ids_by_company?.[compId];
+          if (mappedPoId === 'DEPOT_STOCK_COVERED') {
+            continue;
+          }
+          if (mappedPoId) {
+            const linkedPo = poById.get(mappedPoId);
+            if (linkedPo?.status === 'INWARDED_AT_DEPOT') {
+              continue;
+            }
+            allCompaniesReady = false;
+            break;
+          }
+
+          // Fallback when po_ids_by_company wasn't recorded for this company (e.g. FIFO or unpunched stock-covered brand)
+          const anyInwardedPoForComp = (memoryStore.purchaseOrders || []).some(
+            (p) =>
+              p.company_id === compId &&
+              p.status === 'INWARDED_AT_DEPOT' &&
+              (p.linked_order_ids?.includes(ord.id) || (p.id === targetPO.id && compId === targetPO.company_id))
+          );
+          if (anyInwardedPoForComp) {
+            continue;
+          }
+          if (compId === targetPO.company_id && linkedSet.has(ord.id)) {
+            continue;
+          }
+          const compCoveredByDepot = compLines.every((cl) => {
+            const reqQty = cl.verified_quantity != null ? Number(cl.verified_quantity) : Number(cl.quantity) || 0;
+            const avail = (stockMapAfterInward[cl.sku_id]?.physicalOnHand || 0);
+            return avail >= reqQty;
+          });
+          if (!compCoveredByDepot) {
+            allCompaniesReady = false;
+            break;
+          }
+        }
+
+        if (allCompaniesReady) {
+          unlockOrderIds.add(ord.id);
+          const hasShortSku = (ord.lines || []).some((l) => shortSuppliedSkuIds.has(l.sku_id));
+          if (hasShortSku) {
+            partialWarningOrderIds.add(ord.id);
+          }
+        }
+      }
+
+      const unlockedOrders: Order[] = [];
+      if (unlockOrderIds.size > 0) {
+        memoryStore.orders = memoryStore.orders.map((o) => {
+          if (!unlockOrderIds.has(o.id)) return o;
+          const isPartialShort = partialWarningOrderIds.has(o.id);
+          const nextPoIds = o.po_ids_by_company || (linkedSet.has(o.id) ? { [targetPO.company_id]: targetPO.id } : undefined);
+          const nextPunchedIds = Array.from(
+            new Set([...(o.po_punched_company_ids || []), targetPO.company_id])
+          );
+          const nextOrder: Order = {
+            ...o,
+            status: 'READY_FOR_DISPATCH',
+            confirmed_at: o.confirmed_at || now,
+            dispatch_date: o.dispatch_date || todayIST,
+            dispatch_batch_id: o.dispatch_batch_id || `BATCH-${o.dispatch_date || todayIST}`,
+            dispatch_point_id:
+              o.dispatch_point_id && o.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
+                ? o.dispatch_point_id
+                : dpId,
+            dispatch_point_name: o.dispatch_point_name || dpObj?.name || null,
+            is_locked: true,
+            po_punched_company_ids: nextPunchedIds,
+            po_ids_by_company: nextPoIds,
+            partial_inward_warning: isPartialShort ? true : o.partial_inward_warning,
+            inward_short_supply_notes: isPartialShort
+              ? `Factory short supply on PO #${targetPO.po_number}: ${shortSuppliedDetails.join(', ')}`
+              : o.inward_short_supply_notes || null,
+            notes: `${o.notes ? `${o.notes} | ` : ''}Unlocked READY_FOR_DISPATCH on inward of PO #${targetPO.po_number} (${todayIST})${
+              isPartialShort ? ' [Partial Inward Warning]' : ''
+            }`,
+          };
+          unlockedOrders.push(nextOrder);
+          return nextOrder;
+        });
+      }
+
       // Create notifications
       const inwardNotifs: WorkflowNotification[] = [
         {
@@ -5976,7 +6220,9 @@ export const useAppStore = () => {
           created_at: now,
           tenant_id: targetPO.tenant_id,
           title: `Stock Inward Completed (${targetPO.company_name})`,
-          message: `PO #${targetPO.po_number} stock received (${computedTotalReceived} / ${targetPO.total_quantity} units) & inwarded into depot inventory by ${dispatcherName || currentUser?.name || 'Depot Staff'}.`,
+          message: `PO #${targetPO.po_number} stock received (${computedTotalReceived} / ${targetPO.total_quantity} units) & inwarded into depot inventory by ${dispatcherName || currentUser?.name || 'Depot Staff'}.${
+            unlockedOrders.length > 0 ? ` ${unlockedOrders.length} order(s) unlocked to READY FOR DISPATCH.` : ''
+          }`,
           type: 'INWARD_COMPLETED',
           target_roles: ['DISPATCHER', 'ORDER_PUNCHER', 'BILLING', 'ADMIN'],
           related_entity_id: targetPO.po_number,
@@ -6005,10 +6251,50 @@ export const useAppStore = () => {
           is_read: false,
         });
       }
-      memoryStore.workflowNotifications = [...inwardNotifs, ...(memoryStore.workflowNotifications || [])];
-      saveWorkflowNotificationsToFirestore(inwardNotifs);
+      const pickupNotifs = buildSalesRepPickupNotifications(unlockedOrders, 'Principal PO', now);
+      const allInwardNotifs = [...pickupNotifs, ...inwardNotifs];
+      memoryStore.workflowNotifications = [...allInwardNotifs, ...(memoryStore.workflowNotifications || [])];
+      saveWorkflowNotificationsToFirestore(allInwardNotifs);
 
       persist();
+
+      if (typeof window !== 'undefined' && unlockedOrders.length > 0) {
+        const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
+        unlockedOrders.forEach((ord) => {
+          fetch(`/api/orders/${ord.id}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+            },
+            body: JSON.stringify({
+              status: 'READY_FOR_DISPATCH',
+              confirmed_at: ord.confirmed_at,
+              dispatch_date: ord.dispatch_date,
+              dispatch_batch_id: ord.dispatch_batch_id,
+              dispatch_point_id: ord.dispatch_point_id,
+              dispatch_point_name: ord.dispatch_point_name,
+              is_locked: true,
+              po_punched_company_ids: ord.po_punched_company_ids,
+              po_ids_by_company: ord.po_ids_by_company,
+              partial_inward_warning: ord.partial_inward_warning,
+              inward_short_supply_notes: ord.inward_short_supply_notes,
+              notes: ord.notes,
+            }),
+          }).catch((err) => console.warn('[DB SYNC] Failed to unlock READY_FOR_DISPATCH order on server:', err));
+
+          if (isFirebaseConfigured()) {
+            saveRecordToFirestore(COLLECTIONS.ORDERS, ord.id, ord);
+          }
+          syncDispatchAllocationForOrder(ord);
+        });
+      }
+
+      return {
+        unlockedCount: unlockedOrders.length,
+        unlockedOrderNumbers: unlockedOrders.map((o) => o.order_number),
+        shortSupplied: shortSuppliedSkuIds.size > 0,
+      };
     },
 
     // Pillar 4 (Manual Multi-SKU): Log Unlinked Direct Challan / Return Inward Batch
@@ -6875,7 +7161,12 @@ export const useAppStore = () => {
     addInvoice: async (
       invoice: Invoice,
       actorOpts?: { role?: UserRole; userId?: string; userName?: string },
-      inlinePayment?: Payment | null
+      inlinePayment?: Payment | null,
+      amendmentOpts?: {
+        lineIssuedQty?: Record<string, number>;
+        shortDeliveryReason?: string | null;
+        excessDeliveryReason?: string | null;
+      }
     ): Promise<{
       success: boolean;
       pendingApproval?: boolean;
@@ -6909,6 +7200,9 @@ export const useAppStore = () => {
           body: JSON.stringify({
             invoice,
             inlinePayment: inlinePayment || null,
+            ...(amendmentOpts?.lineIssuedQty ? { line_issued_qty: amendmentOpts.lineIssuedQty } : {}),
+            ...(amendmentOpts?.shortDeliveryReason ? { short_delivery_reason: amendmentOpts.shortDeliveryReason } : {}),
+            ...(amendmentOpts?.excessDeliveryReason ? { excess_delivery_reason: amendmentOpts.excessDeliveryReason } : {}),
           }),
         });
 
@@ -6931,6 +7225,9 @@ export const useAppStore = () => {
         const committedPayment: Payment | null = data.payment || null;
         const committedMarginEntry: CfsMarginLedgerEntry | null = data.marginEntry || null;
         const committedCnRequest: CreditNoteRequest | null = data.creditNoteRequest || null;
+        const committedStockEntries: StockLedgerEntry[] = Array.isArray(data.stockLedgerEntries)
+          ? data.stockLedgerEntries
+          : [];
         const isPendingApproval = Boolean(data.pendingApproval);
         const requestId: string | undefined = data.requestId || committedCnRequest?.id;
         const now = committedInvoice.verified_at || committedInvoice.created_at || new Date().toISOString();
@@ -6947,6 +7244,16 @@ export const useAppStore = () => {
           memoryStore.orders = memoryStore.orders.map((o) =>
             o.id === committedOrder.id ? committedOrder : o
           );
+        }
+
+        if (committedStockEntries.length > 0) {
+          const reconciledMap = new Map(committedStockEntries.map((st) => [st.id, st]));
+          const updatedExisting = (memoryStore.stockLedger || []).map((st) =>
+            reconciledMap.has(st.id) ? reconciledMap.get(st.id)! : st
+          );
+          const existingIds = new Set(updatedExisting.map((st) => st.id));
+          const newlyAdded = committedStockEntries.filter((st) => !existingIds.has(st.id));
+          memoryStore.stockLedger = [...newlyAdded, ...updatedExisting];
         }
 
         if (committedPayment) {
@@ -7001,8 +7308,9 @@ export const useAppStore = () => {
         }
 
         // Local depot stock dispatch ledger & Sales Rep pickup ledger guards
-        if (targetOrder) {
-          recordDepotStockDispatchOutIfMissing(targetOrder, {
+        const effectiveOrderForStock = committedOrder || targetOrder;
+        if (effectiveOrderForStock) {
+          recordDepotStockDispatchOutIfMissing(effectiveOrderForStock, {
             refDocId: committedInvoice.invoice_number,
             refDocType: 'ORDER',
             actorName,
@@ -11925,6 +12233,7 @@ export const useAppStore = () => {
         order.status === 'VERIFIED' ||
         order.status === 'VERIFIED_BY_BILLING' ||
         order.status === 'CONFIRMED' ||
+        order.status === 'READY_FOR_DISPATCH' ||
         order.status === 'INVOICED' ||
         order.status === 'DISPATCHED' ||
         order.status === 'DELIVERED' ||

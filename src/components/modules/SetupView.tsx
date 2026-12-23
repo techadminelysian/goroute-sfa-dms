@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useAppStore } from '../../data/store';
 import { MasterConfigViews } from '../config/MasterConfigViews';
 import { BeatManagement } from './BeatManagement';
-import { SKU, Retailer, ClaimFormulaMode } from '../../types';
+import { SKU, SKUType, Retailer, ClaimFormulaMode } from '../../types';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
 import { PageHeader } from '../common/PageHeader';
 import { CompanyLogo } from '../common/CompanyLogo';
@@ -56,6 +56,252 @@ import {
   Sparkles,
   Coins
 } from 'lucide-react';
+
+const CANONICAL_SKU_CSV_HEADERS = [
+  'company_code',
+  'sku_code',
+  'product_name',
+  'category',
+  'hsn_code',
+  'pack_size',
+  'mrp',
+  'ptr_selling_price',
+  'landing_cost',
+  'gst_rate_percent',
+  'is_tax_inclusive',
+  'is_claim_eligible',
+  'claim_formula_mode',
+  'backend_margin_rate',
+  'backend_margin_per_unit',
+  'claim_scheme_id',
+  'effective_from',
+  'effective_to',
+  'sku_type',
+  'asset_deposit_value',
+] as const;
+
+const SKU_EXPORT_READONLY_HEADERS = [
+  'company_name',
+  'margin_ptr_minus_landing',
+  'below_cost_flag',
+  'expected_claim_per_unit',
+] as const;
+
+type CanonicalSkuHeader = (typeof CANONICAL_SKU_CSV_HEADERS)[number];
+
+const REQUIRED_SKU_CSV_HEADERS: CanonicalSkuHeader[] = [
+  'company_code',
+  'sku_code',
+  'product_name',
+  'mrp',
+  'ptr_selling_price',
+  'landing_cost',
+];
+
+const SKU_CSV_HEADER_ALIASES: Record<string, CanonicalSkuHeader> = {
+  company_code: 'company_code',
+  company: 'company_code',
+  sku_code: 'sku_code',
+  code: 'sku_code',
+  sku: 'sku_code',
+  product_name: 'product_name',
+  name: 'product_name',
+  sku_name: 'product_name',
+  product: 'product_name',
+  category: 'category',
+  hsn_code: 'hsn_code',
+  hsn: 'hsn_code',
+  pack_size: 'pack_size',
+  pack: 'pack_size',
+  case_pack: 'pack_size',
+  mrp: 'mrp',
+  mrp_rs: 'mrp',
+  ptr_selling_price: 'ptr_selling_price',
+  ptr_selling_price_rs: 'ptr_selling_price',
+  ptr: 'ptr_selling_price',
+  ptr_rs: 'ptr_selling_price',
+  selling_price: 'ptr_selling_price',
+  landing_cost: 'landing_cost',
+  landing_cost_rs: 'landing_cost',
+  landing_price: 'landing_cost',
+  pts: 'landing_cost',
+  pts_rs: 'landing_cost',
+  gst_rate_percent: 'gst_rate_percent',
+  gst_rate: 'gst_rate_percent',
+  gst: 'gst_rate_percent',
+  tax_rate: 'gst_rate_percent',
+  tax_rate_percent: 'gst_rate_percent',
+  is_tax_inclusive: 'is_tax_inclusive',
+  tax_inclusive: 'is_tax_inclusive',
+  is_claim_eligible: 'is_claim_eligible',
+  claim_eligible: 'is_claim_eligible',
+  claim_formula_mode: 'claim_formula_mode',
+  formula_mode: 'claim_formula_mode',
+  backend_margin_rate: 'backend_margin_rate',
+  backend_rate: 'backend_margin_rate',
+  backend_margin_per_unit: 'backend_margin_per_unit',
+  fixed_margin_per_unit: 'backend_margin_per_unit',
+  claim_scheme_id: 'claim_scheme_id',
+  scheme_id: 'claim_scheme_id',
+  effective_from: 'effective_from',
+  effective_to: 'effective_to',
+  sku_type: 'sku_type',
+  type: 'sku_type',
+  asset_deposit_value: 'asset_deposit_value',
+  deposit_value: 'asset_deposit_value',
+};
+
+const IGNORED_EXPORT_READONLY_HEADERS = new Set<string>([
+  'company_name',
+  'margin_ptr_minus_landing',
+  'below_cost_flag',
+  'below_cost_subsidized_flag',
+  'expected_claim_per_unit',
+]);
+
+const ALLOWED_GST_SLABS = new Set<number>([0, 5, 12, 18, 28]);
+const ALLOWED_CLAIM_FORMULA_MODES = new Set<ClaimFormulaMode>([
+  'SELLING_MINUS_BACKEND_RATE',
+  'BELOW_LANDING',
+  'FIXED_BACKEND_MARGIN',
+  'SCHEME_ONLY',
+]);
+const ALLOWED_SKU_TYPES = new Set<SKUType>(['SELLABLE', 'RETURNABLE_ASSET']);
+
+const normalizeCsvHeaderKey = (raw: string): string =>
+  raw
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\-()/%]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+const escapeCsvCell = (value: unknown): string => {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+};
+
+const downloadCsvBlob = (filename: string, csvContent: string) => {
+  const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+/**
+ * RFC-4180 compliant CSV parser:
+ * - Strips UTF-8 BOM
+ * - Preserves empty cells (,,) without column shifting
+ * - Handles quoted fields, embedded commas/newlines, and escaped quotes ("")
+ */
+const parseRfc4180Csv = (rawContent: string): string[][] => {
+  const text = rawContent.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i++;
+      row.push(cell);
+      if (row.some((c) => c.trim().length > 0)) rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell);
+      if (row.some((c) => c.trim().length > 0)) rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+
+  row.push(cell);
+  if (row.some((c) => c.trim().length > 0)) rows.push(row);
+  return rows;
+};
+
+const parseStrictOptionalNumber = (raw: string | undefined): number | undefined => {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === '') return undefined;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : NaN;
+};
+
+const parseStrictOptionalBoolean = (raw: string | undefined): boolean | undefined | 'INVALID' => {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '') return undefined;
+  if (trimmed === 'true' || trimmed === 'yes' || trimmed === '1') return true;
+  if (trimmed === 'false' || trimmed === 'no' || trimmed === '0') return false;
+  return 'INVALID';
+};
+
+const isValidIsoDateString = (val: string): boolean => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) return false;
+  const d = new Date(`${val}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === val;
+};
+
+interface ParsedPreviewSkuRow {
+  rowNumber: number;
+  company_id: string;
+  company_code: string;
+  company_name: string;
+  code: string;
+  name: string;
+  category: string;
+  hsn_code: string;
+  pack_size: string;
+  mrp: number;
+  selling_price: number;
+  landing_price: number;
+  tax_rate: number;
+  is_tax_inclusive?: boolean;
+  is_claim_eligible?: boolean;
+  claim_formula_mode?: ClaimFormulaMode;
+  backend_margin_rate?: number;
+  backend_margin_per_unit?: number;
+  claim_scheme_id?: string | null;
+  effective_from?: string;
+  effective_to?: string | null;
+  sku_type?: SKUType;
+  asset_deposit_value?: number;
+  below_cost_flag: boolean;
+  expected_claim_per_unit: number;
+  isUpdate: boolean;
+  isValid: boolean;
+  validationMsg: string;
+}
 
 interface SetupViewProps {
   onOpenOnboarding: () => void;
@@ -152,25 +398,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
   // Bulk Upload Modal State
   const [isBulkImportOpen, setIsBulkImportOpen] = useState(false);
   const [csvText, setCsvText] = useState('');
-  const [parsedPreviewSkus, setParsedPreviewSkus] = useState<
-    Array<{
-      company_id: string;
-      company_code: string;
-      company_name: string;
-      code: string;
-      name: string;
-      category: string;
-      hsn_code: string;
-      pack_size: string;
-      mrp: number;
-      selling_price: number;
-      landing_price: number;
-      tax_rate: number;
-      below_cost_flag: boolean;
-      isValid: boolean;
-      validationMsg: string;
-    }>
-  >([]);
+  const [parsedPreviewSkus, setParsedPreviewSkus] = useState<ParsedPreviewSkuRow[]>([]);
 
   // Form State for new Retailer
   const [onboardedStoreSuccess, setOnboardedStoreSuccess] = useState<Retailer | null>(null);
@@ -304,159 +532,435 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
     setTimeout(() => setSkuFeedback(null), 5000);
   };
 
-  // Download Standard CSV Template
+  // Download Standard 20-Column Canonical CSV Template
   const handleDownloadSkuTemplate = () => {
-    const headers = [
-      'Company Code',
-      'SKU Code',
-      'Product Name',
-      'Category',
-      'HSN Code',
-      'Pack Size',
-      'MRP',
-      'PTR Selling Price',
-      'Landing Cost',
-      'GST Rate %'
-    ];
-
     const sampleRows = [
-      ['BRIT', 'BRIT-GOODDAY-100', 'Britannia Good Day Butter 100g', 'Biscuits & Cookies', '1905', '24 Packs/Case', '30', '24.50', '21.00', '18'],
-      ['BRIT', 'BRIT-MARIE-200', 'Britannia Marie Gold 200g', 'Biscuits & Cookies', '1905', '12 Packs/Case', '45', '37.00', '32.50', '18'],
-      ['AMUL', 'AMUL-MILK-500', 'Amul Taaza Toned Milk 500ml Pouch', 'Dairy Fresh', '0401', '30 Pouches/Crate', '27', '24.50', '22.00', '5'],
-      ['PARAS', 'PARAS-GHEE-1L', 'Paras Pure Desi Cow Ghee 1L Jar', 'Ghee & Cooking Oils', '0405', '12 Jars/Case', '650', '560.00', '510.00', '12'],
+      [
+        'BRIT',
+        'BRIT-GOODDAY-100',
+        'Britannia Good Day Butter 100g',
+        'Biscuits & Cookies',
+        '1905',
+        '24 Packs/Case',
+        '30',
+        '24.50',
+        '21.00',
+        '18',
+        'true',
+        'false',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        'SELLABLE',
+        '0',
+      ],
+      [
+        'AMUL',
+        'AMUL-MILK-500',
+        'Amul Taaza Toned Milk 500ml Pouch',
+        'Dairy Fresh',
+        '0401',
+        '30 Pouches/Crate',
+        '27',
+        '24.50',
+        '22.00',
+        '5',
+        'true',
+        'true',
+        'SELLING_MINUS_BACKEND_RATE',
+        '23.00',
+        '',
+        '',
+        '2026-04-01',
+        '2027-03-31',
+        'SELLABLE',
+        '0',
+      ],
+      [
+        'AMUL',
+        'AMUL-CRATE-20L',
+        'Amul Returnable Milk Crate',
+        'Returnable Assets',
+        '3923',
+        '1 Crate',
+        '250',
+        '250.00',
+        '200.00',
+        '18',
+        'true',
+        'false',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        'RETURNABLE_ASSET',
+        '250',
+      ],
     ];
 
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      [headers.join(','), ...sampleRows.map((e) => e.map(x => `"${x}"`).join(','))].join('\n');
+    const csvContent = [
+      CANONICAL_SKU_CSV_HEADERS.join(','),
+      ...sampleRows.map((row) => row.map(escapeCsvCell).join(',')),
+    ].join('\n');
 
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', 'FMCG_Company_SKU_MRP_Master_Template.csv');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsvBlob('FMCG_Company_SKU_MRP_Master_Template.csv', csvContent);
   };
 
-  // Export Current SKU Catalog to CSV
+  // Export Current SKU Catalog to Round-Trip Compatible CSV (20 canonical + 4 trailing read-only columns)
   const handleExportSkuMasterCsv = () => {
-    const targetSkus = skuCompanyFilter === 'ALL'
-      ? skus
-      : skus.filter((s) => s.company_id === skuCompanyFilter);
+    const targetSkus =
+      skuCompanyFilter === 'ALL'
+        ? skus
+        : skus.filter((s) => s.company_id === skuCompanyFilter);
 
     if (targetSkus.length === 0) {
       setSkuError('No SKUs available to export.');
       return;
     }
 
-    const headers = [
-      'Company Code',
-      'Company Name',
-      'SKU Code',
-      'Product Name',
-      'Category',
-      'HSN Code',
-      'Pack Size',
-      'MRP (Rs)',
-      'PTR Selling Price (Rs)',
-      'Landing Cost (Rs)',
-      'Margin (PTR - Landing)',
-      'Below Cost Subsidized Flag',
-      'GST Rate %'
-    ];
+    const headers = [...CANONICAL_SKU_CSV_HEADERS, ...SKU_EXPORT_READONLY_HEADERS];
 
     const rows = targetSkus.map((s) => {
       const comp = companies.find((c) => c.id === s.company_id);
       const margin = (s.selling_price - s.landing_price).toFixed(2);
+      const resolvedSkuType: SKUType =
+        s.sku_type || (s.is_returnable_asset ? 'RETURNABLE_ASSET' : 'SELLABLE');
+
       return [
-        comp?.code || 'GENERIC',
-        comp?.name || 'General',
+        comp?.code || '',
         s.code,
         s.name,
-        s.category || 'General FMCG',
+        s.category || 'General Grocery & FMCG',
         s.hsn_code || '1905',
         s.pack_size || '12 Packs/Case',
         s.mrp,
         s.selling_price,
         s.landing_price,
+        s.tax_rate !== undefined && s.tax_rate !== null ? s.tax_rate : 18,
+        s.is_tax_inclusive !== false ? 'true' : 'false',
+        s.is_claim_eligible ? 'true' : 'false',
+        s.claim_formula_mode || '',
+        s.backend_margin_rate !== undefined && s.backend_margin_rate !== null ? s.backend_margin_rate : '',
+        s.backend_margin_per_unit !== undefined && s.backend_margin_per_unit !== null ? s.backend_margin_per_unit : '',
+        s.claim_scheme_id || '',
+        s.effective_from || '',
+        s.effective_to || '',
+        resolvedSkuType,
+        s.asset_deposit_value !== undefined && s.asset_deposit_value !== null ? s.asset_deposit_value : 0,
+        // Read-only trailing reference columns (ignored on re-import)
+        comp?.name || '',
         margin,
-        s.below_cost_flag ? 'YES (Subsidized Scheme)' : 'NO',
-        s.tax_rate !== undefined && s.tax_rate !== null ? s.tax_rate : 18
+        s.below_cost_flag ? 'true' : 'false',
+        s.expected_claim_per_unit !== undefined && s.expected_claim_per_unit !== null
+          ? s.expected_claim_per_unit
+          : 0,
       ];
     });
 
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      [headers.join(','), ...rows.map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))].join('\n');
+    const csvContent = [
+      headers.join(','),
+      ...rows.map((r) => r.map(escapeCsvCell).join(',')),
+    ].join('\n');
 
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `SKU_Price_Master_Export_${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsvBlob(
+      `SKU_Price_Master_Export_${new Date().toISOString().split('T')[0]}.csv`,
+      csvContent
+    );
   };
 
   const handleParseCsvContent = (content: string) => {
     setSkuError(null);
-    const lines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    if (lines.length < 2) {
+    const matrix = parseRfc4180Csv(content);
+    if (matrix.length < 2) {
+      setParsedPreviewSkus([]);
       setSkuError('CSV file must contain a header row and at least one data row.');
       return;
     }
 
-    const parsedRows: typeof parsedPreviewSkus = [];
+    const rawHeaders = matrix[0];
+    const headerIndexMap = new Map<CanonicalSkuHeader, number>();
 
-    // Skip header line
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i];
-      // Simple regex parser handling quoted fields
-      const cells = line.match(/(".*?"|[^",\t]+)(?=\s*,\s*|\s*$)/g) || line.split(',');
-      const cleanCells = cells.map((c) => c.replace(/^"|"$/g, '').trim());
+    rawHeaders.forEach((header, idx) => {
+      const normalized = normalizeCsvHeaderKey(header);
+      if (!normalized || IGNORED_EXPORT_READONLY_HEADERS.has(normalized)) return;
+      const canonical = SKU_CSV_HEADER_ALIASES[normalized];
+      if (canonical && !headerIndexMap.has(canonical)) {
+        headerIndexMap.set(canonical, idx);
+      }
+    });
 
-      if (cleanCells.length < 3) continue;
+    const missingHeaders = REQUIRED_SKU_CSV_HEADERS.filter((h) => !headerIndexMap.has(h));
+    if (missingHeaders.length > 0) {
+      setParsedPreviewSkus([]);
+      setSkuError(
+        `Missing required CSV header column(s): ${missingHeaders.join(', ')}. Download the latest template and try again.`
+      );
+      return;
+    }
 
-      const compCode = (cleanCells[0] || 'BRIT').toUpperCase();
-      const code = (cleanCells[1] || `SKU-${Date.now()}-${i}`).toUpperCase();
-      const name = cleanCells[2] || 'Unassigned SKU Name';
-      const category = cleanCells[3] || 'General Grocery & FMCG';
-      const hsn_code = cleanCells[4] || '1905';
-      const pack_size = cleanCells[5] || '12 Packs/Case';
-      const mrp = parseFloat(cleanCells[6]) || 100;
-      const selling_price = parseFloat(cleanCells[7]) || 80;
-      const landing_price = parseFloat(cleanCells[8]) || 65;
-      const parsedTax = parseFloat(cleanCells[9]);
-      const tax_rate = !isNaN(parsedTax) ? parsedTax : 18;
+    const getCell = (row: string[], field: CanonicalSkuHeader): string | undefined => {
+      const idx = headerIndexMap.get(field);
+      if (idx === undefined) return undefined;
+      return row[idx] !== undefined ? row[idx].trim() : '';
+    };
 
-      // Match company code against system companies
-      const comp = companies.find(
-        (c) => c.code.toUpperCase() === compCode || c.name.toUpperCase().includes(compCode)
-      ) || companies[0];
+    const existingSkuByCode = new Map<string, SKU>();
+    skus.forEach((s) => existingSkuByCode.set(s.code.toUpperCase(), s));
 
-      const below_cost_flag = selling_price < landing_price;
-      const isValid = Boolean(code && name && mrp > 0 && selling_price > 0);
+    // Count duplicate SKU codes inside the uploaded file
+    const codeCounts = new Map<string, number>();
+    for (let i = 1; i < matrix.length; i++) {
+      const codeVal = (getCell(matrix[i], 'sku_code') || '').toUpperCase();
+      if (codeVal) {
+        codeCounts.set(codeVal, (codeCounts.get(codeVal) || 0) + 1);
+      }
+    }
+
+    const parsedRows: ParsedPreviewSkuRow[] = [];
+
+    for (let i = 1; i < matrix.length; i++) {
+      const row = matrix[i];
+      const errors: string[] = [];
+
+      const compCode = (getCell(row, 'company_code') || '').toUpperCase();
+      const matchedComp = compCode
+        ? companies.find((c) => c.code.toUpperCase() === compCode)
+        : undefined;
+      if (!compCode) {
+        errors.push('Missing company_code');
+      } else if (!matchedComp) {
+        errors.push(`Unknown company_code "${compCode}"`);
+      }
+
+      const code = (getCell(row, 'sku_code') || '').toUpperCase();
+      if (!code) {
+        errors.push('Missing sku_code');
+      } else if ((codeCounts.get(code) || 0) > 1) {
+        errors.push(`Duplicate sku_code "${code}" in CSV`);
+      }
+
+      const name = getCell(row, 'product_name') || '';
+      if (!name) {
+        errors.push('Missing product_name');
+      }
+
+      const existing = code ? existingSkuByCode.get(code) : undefined;
+      const category =
+        getCell(row, 'category') || existing?.category || 'General Grocery & FMCG';
+      const hsn_code = getCell(row, 'hsn_code') || existing?.hsn_code || '1905';
+      const pack_size = getCell(row, 'pack_size') || existing?.pack_size || '12 Packs/Case';
+
+      const parsedMrp = parseStrictOptionalNumber(getCell(row, 'mrp'));
+      const parsedPtr = parseStrictOptionalNumber(getCell(row, 'ptr_selling_price'));
+      const parsedLanding = parseStrictOptionalNumber(getCell(row, 'landing_cost'));
+
+      const mrp = parsedMrp === undefined ? NaN : parsedMrp;
+      const selling_price = parsedPtr === undefined ? NaN : parsedPtr;
+      const landing_price = parsedLanding === undefined ? NaN : parsedLanding;
+
+      if (parsedMrp === undefined || Number.isNaN(mrp)) {
+        errors.push('Invalid/missing mrp');
+      }
+      if (parsedPtr === undefined || Number.isNaN(selling_price)) {
+        errors.push('Invalid/missing ptr_selling_price');
+      }
+      if (parsedLanding === undefined || Number.isNaN(landing_price)) {
+        errors.push('Invalid/missing landing_cost');
+      }
+      if (!Number.isNaN(mrp) && !Number.isNaN(selling_price) && !Number.isNaN(landing_price)) {
+        const pricingVal = validateSKUPricing(mrp, selling_price, landing_price);
+        if (!pricingVal.isValid) {
+          errors.push(pricingVal.error || 'Invalid pricing');
+        }
+      }
+
+      const parsedTax = parseStrictOptionalNumber(getCell(row, 'gst_rate_percent'));
+      const tax_rate =
+        parsedTax === undefined ? (existing?.tax_rate ?? 18) : parsedTax;
+      if (Number.isNaN(tax_rate) || !ALLOWED_GST_SLABS.has(tax_rate)) {
+        errors.push(`Invalid gst_rate_percent "${getCell(row, 'gst_rate_percent')}" (use 0, 5, 12, 18, or 28)`);
+      }
+
+      const rawTaxInclusive = parseStrictOptionalBoolean(getCell(row, 'is_tax_inclusive'));
+      let is_tax_inclusive: boolean | undefined;
+      if (rawTaxInclusive === 'INVALID') {
+        errors.push(`Invalid is_tax_inclusive "${getCell(row, 'is_tax_inclusive')}" (use true/false)`);
+      } else {
+        is_tax_inclusive = rawTaxInclusive;
+      }
+
+      const rawClaimEligible = parseStrictOptionalBoolean(getCell(row, 'is_claim_eligible'));
+      let is_claim_eligible: boolean | undefined;
+      if (rawClaimEligible === 'INVALID') {
+        errors.push(`Invalid is_claim_eligible "${getCell(row, 'is_claim_eligible')}" (use true/false)`);
+      } else {
+        is_claim_eligible = rawClaimEligible;
+      }
+
+      const rawFormulaMode = (getCell(row, 'claim_formula_mode') || '').toUpperCase();
+      let claim_formula_mode: ClaimFormulaMode | undefined;
+      if (rawFormulaMode) {
+        if (ALLOWED_CLAIM_FORMULA_MODES.has(rawFormulaMode as ClaimFormulaMode)) {
+          claim_formula_mode = rawFormulaMode as ClaimFormulaMode;
+        } else {
+          errors.push(`Invalid claim_formula_mode "${rawFormulaMode}"`);
+        }
+      }
+
+      const parsedBackendRate = parseStrictOptionalNumber(getCell(row, 'backend_margin_rate'));
+      let backend_margin_rate: number | undefined;
+      if (parsedBackendRate !== undefined) {
+        if (Number.isNaN(parsedBackendRate) || parsedBackendRate < 0) {
+          errors.push('Invalid backend_margin_rate (must be >= 0)');
+        } else {
+          backend_margin_rate = parsedBackendRate;
+        }
+      }
+
+      const parsedBackendPerUnit = parseStrictOptionalNumber(getCell(row, 'backend_margin_per_unit'));
+      let backend_margin_per_unit: number | undefined;
+      if (parsedBackendPerUnit !== undefined) {
+        if (Number.isNaN(parsedBackendPerUnit) || parsedBackendPerUnit < 0) {
+          errors.push('Invalid backend_margin_per_unit (must be >= 0)');
+        } else {
+          backend_margin_per_unit = parsedBackendPerUnit;
+        }
+      }
+
+      const rawSchemeId = getCell(row, 'claim_scheme_id');
+      const claim_scheme_id: string | undefined = rawSchemeId ? rawSchemeId : undefined;
+
+      const rawEffectiveFrom = getCell(row, 'effective_from');
+      let effective_from: string | undefined;
+      if (rawEffectiveFrom) {
+        if (!isValidIsoDateString(rawEffectiveFrom)) {
+          errors.push(`Invalid effective_from "${rawEffectiveFrom}" (use YYYY-MM-DD)`);
+        } else {
+          effective_from = rawEffectiveFrom;
+        }
+      }
+
+      const rawEffectiveTo = getCell(row, 'effective_to');
+      let effective_to: string | undefined;
+      if (rawEffectiveTo) {
+        if (!isValidIsoDateString(rawEffectiveTo)) {
+          errors.push(`Invalid effective_to "${rawEffectiveTo}" (use YYYY-MM-DD)`);
+        } else {
+          effective_to = rawEffectiveTo;
+        }
+      }
+
+      const mergedFrom = effective_from ?? existing?.effective_from;
+      const mergedTo = effective_to ?? existing?.effective_to ?? undefined;
+      if (mergedFrom && mergedTo && isValidIsoDateString(mergedFrom) && isValidIsoDateString(mergedTo) && mergedFrom > mergedTo) {
+        errors.push(`effective_from (${mergedFrom}) cannot be after effective_to (${mergedTo})`);
+      }
+
+      const rawSkuType = (getCell(row, 'sku_type') || '').toUpperCase();
+      let sku_type: SKUType | undefined;
+      if (rawSkuType) {
+        if (ALLOWED_SKU_TYPES.has(rawSkuType as SKUType)) {
+          sku_type = rawSkuType as SKUType;
+        } else {
+          errors.push(`Invalid sku_type "${rawSkuType}" (use SELLABLE or RETURNABLE_ASSET)`);
+        }
+      }
+
+      const parsedDeposit = parseStrictOptionalNumber(getCell(row, 'asset_deposit_value'));
+      let asset_deposit_value: number | undefined;
+      if (parsedDeposit !== undefined) {
+        if (Number.isNaN(parsedDeposit) || parsedDeposit < 0) {
+          errors.push('Invalid asset_deposit_value (must be >= 0)');
+        } else {
+          asset_deposit_value = parsedDeposit;
+        }
+      }
+
+      const safeMrp = Number.isFinite(mrp) ? mrp : 0;
+      const safePtr = Number.isFinite(selling_price) ? selling_price : 0;
+      const safeLanding = Number.isFinite(landing_price) ? landing_price : 0;
+      const below_cost_flag = safePtr > 0 && safeLanding >= 0 && safePtr < safeLanding;
+
+      // Compute expected claim preview using the same claim engine as Single Add/Edit
+      const effectiveBackendRate =
+        backend_margin_rate !== undefined ? backend_margin_rate : existing?.backend_margin_rate;
+      const effectiveBackendPerUnit =
+        backend_margin_per_unit !== undefined
+          ? backend_margin_per_unit
+          : existing?.backend_margin_per_unit;
+      const effectiveFormulaMode =
+        claim_formula_mode !== undefined ? claim_formula_mode : existing?.claim_formula_mode;
+      const effectiveSchemeId =
+        claim_scheme_id !== undefined ? claim_scheme_id : existing?.claim_scheme_id ?? null;
+      const effectiveClaimEligible = Boolean(
+        (is_claim_eligible !== undefined ? is_claim_eligible : existing?.is_claim_eligible) ||
+          (effectiveBackendRate !== undefined && effectiveBackendRate >= 0) ||
+          (effectiveBackendPerUnit !== undefined && effectiveBackendPerUnit > 0)
+      );
+
+      let expected_claim_per_unit = 0;
+      if (safePtr > 0 && (effectiveClaimEligible || below_cost_flag)) {
+        const selectedScheme = effectiveSchemeId
+          ? INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === effectiveSchemeId)
+          : undefined;
+        const claimInput = {
+          landing_price: safeLanding,
+          selling_price: safePtr,
+          backend_margin_rate: effectiveBackendRate,
+          backend_margin_per_unit: effectiveBackendPerUnit,
+          claim_formula_mode: effectiveFormulaMode,
+        };
+        try {
+          expected_claim_per_unit = calculateExpectedClaimPerUnit(claimInput, selectedScheme);
+        } catch {
+          expected_claim_per_unit = calculateExpectedClaimPerUnit(claimInput, null);
+        }
+      }
+
+      const isValid = errors.length === 0;
       let validationMsg = 'Valid';
-      if (!isValid) validationMsg = 'Invalid code or non-positive price values';
-      else if (below_cost_flag) validationMsg = 'Subsidized Scheme (PTR < Landing Cost)';
+      if (!isValid) {
+        validationMsg = errors.join('; ');
+      } else if (below_cost_flag) {
+        validationMsg = 'Subsidized Scheme (PTR < Landing Cost)';
+      } else if (expected_claim_per_unit > 0) {
+        validationMsg = `Claim Active (₹${expected_claim_per_unit.toFixed(2)}/unit)`;
+      }
 
       parsedRows.push({
-        company_id: comp ? comp.id : companies[0]?.id || 'comp_brit',
-        company_code: comp ? comp.code : compCode,
-        company_name: comp ? comp.name : 'Britannia',
+        rowNumber: i + 1,
+        company_id: matchedComp ? matchedComp.id : '',
+        company_code: matchedComp ? matchedComp.code : compCode,
+        company_name: matchedComp ? matchedComp.name : '',
         code,
         name,
         category,
         hsn_code,
         pack_size,
-        mrp,
-        selling_price,
-        landing_price,
-        tax_rate,
+        mrp: safeMrp,
+        selling_price: safePtr,
+        landing_price: safeLanding,
+        tax_rate: Number.isFinite(tax_rate) ? tax_rate : 18,
+        is_tax_inclusive,
+        is_claim_eligible,
+        claim_formula_mode,
+        backend_margin_rate,
+        backend_margin_per_unit,
+        claim_scheme_id,
+        effective_from,
+        effective_to,
+        sku_type,
+        asset_deposit_value,
         below_cost_flag,
+        expected_claim_per_unit,
+        isUpdate: Boolean(existing),
         isValid,
-        validationMsg
+        validationMsg,
       });
     }
 
@@ -479,35 +983,148 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
     reader.readAsText(file);
   };
 
-  // Commit Bulk Import
+  // Commit Bulk Import (blocked until all invalid rows are fixed or explicitly removed)
   const handleCommitBulkImport = () => {
-    const validRows = parsedPreviewSkus.filter((r) => r.isValid);
-
-    if (validRows.length === 0) {
-      setSkuError('No valid SKU rows found to import.');
+    if (!activeTenant?.id) {
+      setSkuError('Cannot import SKUs: no active tenant context.');
       return;
     }
 
-    const newSkus: SKU[] = validRows.map((r, idx) => ({
-      id: `sku_bulk_${Date.now()}_${idx}`,
-      tenant_id: activeTenant.id,
-      company_id: r.company_id,
-      code: r.code,
-      name: r.name,
-      category: r.category,
-      hsn_code: r.hsn_code,
-      mrp: r.mrp,
-      selling_price: r.selling_price,
-      landing_price: r.landing_price,
-      below_cost_flag: r.below_cost_flag,
-      expected_claim_per_unit: r.below_cost_flag ? r.landing_price - r.selling_price : 0,
-      pack_size: r.pack_size,
-      tax_rate: r.tax_rate
-    }));
+    if (parsedPreviewSkus.length === 0) {
+      setSkuError('No SKU rows loaded to import.');
+      return;
+    }
+
+    const invalidRows = parsedPreviewSkus.filter((r) => !r.isValid);
+    if (invalidRows.length > 0) {
+      setSkuError(
+        `Import blocked: ${invalidRows.length} invalid row(s) detected. Fix the CSV or remove invalid rows before committing.`
+      );
+      return;
+    }
+
+    const existingSkuByCode = new Map<string, SKU>();
+    skus.forEach((s) => existingSkuByCode.set(s.code.toUpperCase(), s));
+
+    const newSkus: SKU[] = parsedPreviewSkus.map((r, idx) => {
+      const existing = existingSkuByCode.get(r.code.toUpperCase());
+
+      // Compute final claim values combining explicit incoming fields with existing fields on update
+      const effectiveBackendRate =
+        r.backend_margin_rate !== undefined ? r.backend_margin_rate : existing?.backend_margin_rate;
+      const effectiveBackendPerUnit =
+        r.backend_margin_per_unit !== undefined
+          ? r.backend_margin_per_unit
+          : existing?.backend_margin_per_unit;
+      const effectiveFormulaMode =
+        r.claim_formula_mode !== undefined ? r.claim_formula_mode : existing?.claim_formula_mode;
+      const effectiveSchemeId =
+        r.claim_scheme_id !== undefined ? r.claim_scheme_id : existing?.claim_scheme_id ?? null;
+      const resolvedEligible = Boolean(
+        (r.is_claim_eligible !== undefined ? r.is_claim_eligible : existing?.is_claim_eligible) ||
+          (effectiveBackendRate !== undefined && effectiveBackendRate >= 0) ||
+          (effectiveBackendPerUnit !== undefined && effectiveBackendPerUnit > 0)
+      );
+
+      const selectedScheme =
+        resolvedEligible && effectiveSchemeId
+          ? INITIAL_TRADE_SCHEMES.find((s) => s.schemeId === effectiveSchemeId)
+          : undefined;
+      const claimInput = {
+        landing_price: r.landing_price,
+        selling_price: r.selling_price,
+        backend_margin_rate: effectiveBackendRate,
+        backend_margin_per_unit: effectiveBackendPerUnit,
+        claim_formula_mode: effectiveFormulaMode,
+      };
+      let breakdown;
+      try {
+        breakdown = getClaimCalculationBreakdown(claimInput, selectedScheme);
+      } catch {
+        breakdown = getClaimCalculationBreakdown(claimInput, null);
+      }
+      const expected_claim_per_unit =
+        resolvedEligible || r.below_cost_flag ? breakdown.expectedClaimPerUnit : 0;
+
+      const baseSku: SKU = {
+        id: existing ? existing.id : `sku_bulk_${Date.now()}_${idx}`,
+        tenant_id: activeTenant.id,
+        company_id: r.company_id,
+        code: r.code,
+        name: r.name,
+        category: r.category,
+        hsn_code: r.hsn_code,
+        mrp: r.mrp,
+        selling_price: r.selling_price,
+        landing_price: r.landing_price,
+        pts: r.landing_price,
+        ptr: r.selling_price,
+        below_cost_flag: r.below_cost_flag,
+        expected_claim_per_unit,
+        pack_size: r.pack_size,
+        tax_rate: r.tax_rate,
+      };
+
+      // For NEW SKUs, populate safe defaults; for EXISTING SKUs, only set optional fields explicitly present in CSV
+      if (!existing) {
+        const resolvedType: SKUType = r.sku_type || 'SELLABLE';
+        baseSku.is_tax_inclusive = r.is_tax_inclusive !== undefined ? r.is_tax_inclusive : true;
+        baseSku.is_claim_eligible = resolvedEligible;
+        baseSku.sku_type = resolvedType;
+        baseSku.is_returnable_asset = resolvedType === 'RETURNABLE_ASSET';
+        baseSku.asset_deposit_value = r.asset_deposit_value !== undefined ? r.asset_deposit_value : 0;
+        if (r.claim_formula_mode !== undefined) baseSku.claim_formula_mode = r.claim_formula_mode;
+        if (r.backend_margin_rate !== undefined) baseSku.backend_margin_rate = r.backend_margin_rate;
+        if (r.backend_margin_per_unit !== undefined) {
+          baseSku.backend_margin_per_unit = r.backend_margin_per_unit;
+        }
+        if (r.claim_scheme_id !== undefined) baseSku.claim_scheme_id = r.claim_scheme_id;
+        if (r.effective_from !== undefined) baseSku.effective_from = r.effective_from;
+        if (r.effective_to !== undefined) baseSku.effective_to = r.effective_to;
+      } else {
+        if (r.is_tax_inclusive !== undefined) baseSku.is_tax_inclusive = r.is_tax_inclusive;
+        if (
+          r.is_claim_eligible !== undefined ||
+          r.backend_margin_rate !== undefined ||
+          r.backend_margin_per_unit !== undefined
+        ) {
+          baseSku.is_claim_eligible = resolvedEligible;
+        }
+        if (r.claim_formula_mode !== undefined) baseSku.claim_formula_mode = r.claim_formula_mode;
+        if (r.backend_margin_rate !== undefined) baseSku.backend_margin_rate = r.backend_margin_rate;
+        if (r.backend_margin_per_unit !== undefined) {
+          baseSku.backend_margin_per_unit = r.backend_margin_per_unit;
+        }
+        if (r.claim_scheme_id !== undefined) baseSku.claim_scheme_id = r.claim_scheme_id;
+        if (r.effective_from !== undefined) baseSku.effective_from = r.effective_from;
+        if (r.effective_to !== undefined) baseSku.effective_to = r.effective_to;
+        if (r.sku_type !== undefined) {
+          baseSku.sku_type = r.sku_type;
+          baseSku.is_returnable_asset = r.sku_type === 'RETURNABLE_ASSET';
+        }
+        if (r.asset_deposit_value !== undefined) {
+          baseSku.asset_deposit_value = r.asset_deposit_value;
+        }
+      }
+
+      return baseSku;
+    });
 
     bulkUpsertSKUs(newSkus);
 
-    setSkuFeedback(`Bulk-imported / updated ${validRows.length} SKU(s) across Company Masters. All pricing is now active.`);
+    // Sync claim accrual SKU Master registry with the merged catalog
+    const mergedRegistryMap = new Map<string, SKU>();
+    skus.forEach((s) => mergedRegistryMap.set(s.code.toUpperCase(), s));
+    newSkus.forEach((inc) => {
+      const key = inc.code.toUpperCase();
+      const prev = mergedRegistryMap.get(key);
+      mergedRegistryMap.set(key, prev ? { ...prev, ...inc, id: prev.id } : inc);
+    });
+    registerSKUMaster(Array.from(mergedRegistryMap.values()));
+
+    setSkuFeedback(
+      `Bulk-imported / updated ${newSkus.length} SKU(s) across Company Masters. All pricing & claim rules are now active.`
+    );
     setTimeout(() => setSkuFeedback(null), 5000);
     setIsBulkImportOpen(false);
     setCsvText('');
@@ -665,7 +1282,6 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       <PageHeader
         icon={Settings}
         title={`${activeTenant.name} Setup Console`}
-        subtitle="Configure tenant masters (Companies, SKUs, Dispatch Points, Retailers, Users) and threshold settings."
         actions={
           isOnboardingAdmin ? (
             <button
@@ -738,14 +1354,9 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
         <div className="space-y-4">
           {/* Header Action Banner */}
           <div className={`${THEME_CLASSES.card} p-4 flex flex-wrap items-center justify-between gap-4`}>
-            <div>
-              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
-                <Boxes size={18} className="text-brand-fg" /> Company-Wise SKU & Price Master ({skus.length} SKUs)
-              </h2>
-              <p className={`${THEME_CLASSES.bodyMuted} mt-0.5`}>
-                Bulk upload MRPs, PTR (Price to Retailer), and Landing Costs across Principal Companies.
-              </p>
-            </div>
+            <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+              <Boxes size={18} className="text-brand-fg" /> Company-Wise SKU & Price Master ({skus.length} SKUs)
+            </h2>
 
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -1320,10 +1931,6 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
               </button>
             </div>
 
-            <p className="text-xs text-fg-muted leading-relaxed">
-              Upload or paste a CSV file containing company codes, SKU codes, product names, categories, MRPs, PTRs, and Landing Costs. System automatically maps company codes and flags subsidized scheme items.
-            </p>
-
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Drag Drop File Input */}
               <div className="p-4 bg-muted border border-dashed border-border-strong rounded-xl flex flex-col items-center justify-center text-center space-y-2">
@@ -1340,9 +1947,9 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
 
               {/* Quick CSV Template Helper */}
               <div className="p-4 bg-muted border border-border rounded-xl space-y-2 text-xs">
-                <span className="font-bold text-fg-emphasized block">Expected CSV Format:</span>
-                <code className="block bg-surface border border-border p-2 rounded text-[10px] text-brand-fg font-mono overflow-x-auto">
-                  Company Code, SKU Code, Product Name, Category, HSN, Pack Size, MRP, PTR, Landing Cost, GST Rate %
+                <span className="font-bold text-fg-emphasized block">Expected Canonical CSV Headers (20 Columns):</span>
+                <code className="block bg-surface border border-border p-2 rounded text-[10px] text-brand-fg font-mono overflow-x-auto whitespace-nowrap">
+                  {CANONICAL_SKU_CSV_HEADERS.join(', ')}
                 </code>
                 <div className="pt-2 flex items-center gap-2">
                   <button
@@ -1361,7 +1968,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
               <label className="block text-xs font-bold text-fg">Or Paste CSV Raw Data:</label>
               <textarea
                 rows={4}
-                placeholder={`Company Code,SKU Code,Product Name,Category,HSN Code,Pack Size,MRP,PTR Selling Price,Landing Cost,GST Rate %\nBRIT,BRIT-GOODDAY-100,Britannia Good Day Butter 100g,Biscuits & Cookies,1905,24 Packs/Case,30,24.50,21.00,18\nAMUL,AMUL-MILK-500,Amul Taaza Toned Milk 500ml Pouch,Dairy Fresh,0401,30 Pouches/Crate,27,24.50,22.00,5`}
+                placeholder={`${CANONICAL_SKU_CSV_HEADERS.join(',')}\nBRIT,BRIT-GOODDAY-100,"Britannia Good Day Butter 100g","Biscuits & Cookies",1905,"24 Packs/Case",30,24.50,21.00,18,true,false,,,,,,,SELLABLE,0\nAMUL,AMUL-MILK-500,"Amul Taaza Toned Milk 500ml Pouch","Dairy Fresh",0401,"30 Pouches/Crate",27,24.50,22.00,5,true,true,SELLING_MINUS_BACKEND_RATE,23.00,,,2026-04-01,2027-03-31,SELLABLE,0`}
                 value={csvText}
                 onChange={(e) => {
                   setCsvText(e.target.value);
@@ -1372,61 +1979,90 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
             </div>
 
             {/* Parsed CSV Preview Table */}
-            {parsedPreviewSkus.length > 0 && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-fg-emphasized flex items-center gap-1.5">
-                    <CheckSquare size={14} className="text-success-fg" /> Validation Preview ({parsedPreviewSkus.filter((r) => r.isValid).length} Valid SKU Rows)
-                  </span>
-                  <span className="text-[11px] text-warning-fg font-semibold">
-                    {parsedPreviewSkus.filter((r) => r.below_cost_flag).length} Subsidized Scheme Items Detected
-                  </span>
-                </div>
+            {parsedPreviewSkus.length > 0 && (() => {
+              const validCount = parsedPreviewSkus.filter((r) => r.isValid).length;
+              const invalidCount = parsedPreviewSkus.length - validCount;
+              const claimCount = parsedPreviewSkus.filter((r) => r.isValid && (r.below_cost_flag || r.expected_claim_per_unit > 0)).length;
 
-                <div className="max-h-48 overflow-y-auto border border-border rounded-xl bg-surface text-[11px]">
-                  <table className="w-full text-left">
-                    <thead className={`${THEME_CLASSES.tableHeadRow} sticky top-0`}>
-                      <tr>
-                        <th className="p-2">Company</th>
-                        <th className="p-2">SKU Code</th>
-                        <th className="p-2">Name</th>
-                        <th className="p-2 text-right">MRP ₹</th>
-                        <th className="p-2 text-right">PTR ₹</th>
-                        <th className="p-2 text-right">Landing ₹</th>
-                        <th className="p-2 text-center">Validation</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border text-fg font-mono">
-                      {parsedPreviewSkus.map((r, idx) => (
-                        <tr key={idx} className={r.isValid ? 'hover:bg-muted/60' : 'bg-destructive-subtle'}>
-                          <td className="p-2 font-bold text-brand-fg">{r.company_code}</td>
-                          <td className="p-2 font-bold text-fg-emphasized">{r.code}</td>
-                          <td className="p-2 font-sans font-medium text-fg">{r.name}</td>
-                          <td className="p-2 text-right tabular-nums text-fg-muted">₹{r.mrp}</td>
-                          <td className="p-2 text-right tabular-nums text-success-fg font-bold">₹{r.selling_price}</td>
-                          <td className="p-2 text-right tabular-nums text-fg-muted">₹{r.landing_price}</td>
-                          <td className="p-2 text-center font-sans">
-                            {r.below_cost_flag ? (
-                              <span className={THEME_CLASSES.badgePending}>
-                                Subsidized Scheme
-                              </span>
-                            ) : r.isValid ? (
-                              <span className={THEME_CLASSES.badgeSuccess}>
-                                Ready
-                              </span>
-                            ) : (
-                              <span className={THEME_CLASSES.badgeAlert}>
-                                {r.validationMsg}
-                              </span>
-                            )}
-                          </td>
+              return (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-fg-emphasized flex items-center gap-1.5">
+                      <CheckSquare size={14} className={invalidCount > 0 ? 'text-destructive-fg' : 'text-success-fg'} />
+                      Validation Preview ({validCount} Valid{invalidCount > 0 ? `, ${invalidCount} Invalid` : ''})
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-warning-fg font-semibold">
+                        {claimCount} Claim / Subsidized Item(s)
+                      </span>
+                      {invalidCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setParsedPreviewSkus((prev) => prev.filter((r) => r.isValid));
+                            setSkuError(null);
+                          }}
+                          className="px-2.5 py-1 rounded-md border border-destructive-border bg-destructive-subtle text-destructive-fg text-[11px] font-bold hover:opacity-90 cursor-pointer"
+                        >
+                          Remove {invalidCount} Invalid Row(s)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="max-h-56 overflow-y-auto border border-border rounded-xl bg-surface text-[11px]">
+                    <table className="w-full text-left">
+                      <thead className={`${THEME_CLASSES.tableHeadRow} sticky top-0`}>
+                        <tr>
+                          <th className="p-2">#</th>
+                          <th className="p-2">Company</th>
+                          <th className="p-2">SKU Code</th>
+                          <th className="p-2">Name</th>
+                          <th className="p-2 text-right">MRP ₹</th>
+                          <th className="p-2 text-right">PTR ₹</th>
+                          <th className="p-2 text-right">Landing ₹</th>
+                          <th className="p-2 text-right">GST %</th>
+                          <th className="p-2">Validation</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-border text-fg font-mono">
+                        {parsedPreviewSkus.map((r, idx) => (
+                          <tr key={`${r.rowNumber}-${idx}`} className={r.isValid ? 'hover:bg-muted/60' : 'bg-destructive-subtle'}>
+                            <td className="p-2 text-fg-muted">{r.rowNumber}</td>
+                            <td className="p-2 font-bold text-brand-fg">{r.company_code || '—'}</td>
+                            <td className="p-2 font-bold text-fg-emphasized">{r.code || '—'}</td>
+                            <td className="p-2 font-sans font-medium text-fg">{r.name || '—'}</td>
+                            <td className="p-2 text-right tabular-nums text-fg-muted">₹{r.mrp}</td>
+                            <td className="p-2 text-right tabular-nums text-success-fg font-bold">₹{r.selling_price}</td>
+                            <td className="p-2 text-right tabular-nums text-fg-muted">₹{r.landing_price}</td>
+                            <td className="p-2 text-right tabular-nums text-fg-muted">{r.tax_rate}%</td>
+                            <td className="p-2 font-sans">
+                              {!r.isValid ? (
+                                <span className={THEME_CLASSES.badgeAlert}>
+                                  {r.validationMsg}
+                                </span>
+                              ) : r.below_cost_flag ? (
+                                <span className={THEME_CLASSES.badgePending}>
+                                  Subsidized (₹{r.expected_claim_per_unit.toFixed(2)}/u)
+                                </span>
+                              ) : r.expected_claim_per_unit > 0 ? (
+                                <span className={THEME_CLASSES.badgePending}>
+                                  {r.isUpdate ? 'Update' : 'New'} · Claim ₹{r.expected_claim_per_unit.toFixed(2)}/u
+                                </span>
+                              ) : (
+                                <span className={THEME_CLASSES.badgeSuccess}>
+                                  {r.isUpdate ? 'Update Ready' : 'New Ready'}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Modal Actions */}
             <div className="flex items-center justify-end gap-3 border-t border-border pt-3">
@@ -1440,7 +2076,10 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
               <button
                 type="button"
                 onClick={handleCommitBulkImport}
-                disabled={parsedPreviewSkus.filter((r) => r.isValid).length === 0}
+                disabled={
+                  parsedPreviewSkus.length === 0 ||
+                  parsedPreviewSkus.some((r) => !r.isValid)
+                }
                 className={THEME_CLASSES.buttonPrimary}
               >
                 <CheckCircle2 size={15} /> Commit Bulk SKU Master Data
@@ -1890,14 +2529,9 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       {(activeTab === 'RETAILERS' || activeTab === 'MY_RETAILERS') && (
         <div className="space-y-4">
           <div className={`${THEME_CLASSES.card} p-4 flex items-center justify-between`}>
-            <div>
-              <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
-                <Store size={16} className="text-warning-fg" /> GT Beat Retailers Master ({retailers.length} Stores)
-              </h2>
-              <p className={THEME_CLASSES.bodyMuted}>
-                General Trade beat stores, tagged agents, and credit limits.
-              </p>
-            </div>
+            <h2 className={`${THEME_CLASSES.heading3} flex items-center gap-2`}>
+              <Store size={16} className="text-warning-fg" /> GT Beat Retailers Master ({retailers.length} Stores)
+            </h2>
           </div>
 
           {retailerError && (
@@ -2196,10 +2830,7 @@ export const SetupView: React.FC<SetupViewProps> = ({ onOpenOnboarding, onOpenSe
       {activeTab === 'SETTINGS' && isTenantSettingsUser && (
         <div className={`${THEME_CLASSES.card} p-5 space-y-4 text-xs`}>
           <div className="flex items-center justify-between border-b border-border pb-3">
-            <div>
-              <h2 className={THEME_CLASSES.heading3}>Tenant Parameters</h2>
-              <p className={THEME_CLASSES.bodyMuted}>Configured thresholds and integrations for tenant "{activeTenant.name}"</p>
-            </div>
+            <h2 className={THEME_CLASSES.heading3}>Tenant Parameters</h2>
             <button
               type="button"
               onClick={onOpenSettings}

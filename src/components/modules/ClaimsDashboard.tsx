@@ -550,7 +550,6 @@ export const ClaimsDashboard: React.FC = () => {
       <PageHeader
         icon={FileCheck2}
         title="Principal Company Claims & Scheme Margin Recovery"
-        subtitle={`Auto-leakage flag active: open claims older than ${recoverableDays} days and invoiced backend-margin SKUs without a matching claim are flagged automatically.`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <span className={THEME_CLASSES.badgePending}>
@@ -1073,12 +1072,7 @@ export const ClaimsDashboard: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-surface border border-border rounded-2xl shadow-xl w-full max-w-4xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between px-5 py-4 border-b border-border sticky top-0 bg-surface z-10">
-              <div>
-                <h3 className="text-sm font-bold text-fg-emphasized">Raise Multi-SKU Principal Claim</h3>
-                <p className="text-[11px] text-fg-muted">
-                  Group damaged, expired, transit-shortage, or scheme SKUs into a single claim dossier.
-                </p>
-              </div>
+              <h3 className="text-sm font-bold text-fg-emphasized">Raise Multi-SKU Principal Claim</h3>
               <button
                 type="button"
                 onClick={() => setIsCreateModalOpen(false)}
