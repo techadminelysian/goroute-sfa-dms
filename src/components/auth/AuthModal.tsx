@@ -187,7 +187,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   if (errorMessage) setErrorMessage(null);
                   setMobileNumber(e.target.value.replace(/\D/g, ''));
                 }}
-                placeholder="e.g. 9810012345"
+                placeholder="Your 10 digits mobile number"
                 className={`${THEME_CLASSES.input} w-full pl-20 pr-4 py-2.5 text-sm font-mono tracking-wide`}
                 autoFocus
                 required
@@ -267,7 +267,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {isLoading ? (
               <>
                 <RefreshCw size={16} className="animate-spin" />
-                <span>Verifying Credentials with DB...</span>
+                <span>Verifying Credentials</span>
               </>
             ) : (
               <>

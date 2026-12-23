@@ -94,7 +94,13 @@ const STATUS_DISPLAY_MAP: Record<string, string> = {
  * Returns the current instant as a full ISO-8601 timestamp string.
  */
 export function nowISO(): string {
-  return new Date().toISOString();
+  const now = new Date();
+  const nowFormatted: string = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(now);
+  return nowFormatted;
 }
 
 /**

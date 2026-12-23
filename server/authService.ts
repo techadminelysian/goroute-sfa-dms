@@ -133,7 +133,7 @@ export function verifyPassword(password: string, hash: string, salt: string): bo
   }
 
   // 2. Legacy client hash fallback so accounts created offline/pre-fix still verify without crashing timingSafeEqual
-  const legacyCandidate = hashClientPassword(password, salt || 'fmcg_salt_2025');
+  const legacyCandidate = hashClientPassword(password, salt);
   return legacyCandidate === hash;
 }
 

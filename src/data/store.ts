@@ -253,9 +253,6 @@ const loadStore = (): StoreData => {
       const parsed = JSON.parse(saved);
       const savedUsers: User[] = Array.isArray(parsed.users) ? parsed.users : [];
       let mergedUsers = savedUsers.map((u) => {
-        if (u.id === 'usr_admin_prashant_alt' && u.mobile_number === '8668829674') {
-          return { ...u, mobile_number: '7830260199' };
-        }
         return u;
       });
 

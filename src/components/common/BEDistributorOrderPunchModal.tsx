@@ -609,7 +609,12 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
     const isSalesRep = selectedUser.role === 'SALES_EXECUTIVE';
     const isCFS = selectedUser.role === 'COMMISSION_AGENT';
     const isDist = selectedUser.role === 'DISTRIBUTOR';
-    const nowIso = new Date().toISOString();
+    const now = new Date();
+    const nowFormatted: string = new Intl.DateTimeFormat('en-IN', {
+                                    timeZone: 'Asia/Kolkata',
+                                    dateStyle: 'medium',
+                                    timeStyle: 'short',
+                                    }).format(now);
     const partyGstin =
       selectedUser.distributor?.gstin ||
       retailers.find((r) => r.id === selectedUser.id)?.gstin ||
@@ -664,7 +669,7 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
       verified_by_name: isDirectBeAutoVerified
         ? currentUser?.name || String(effectiveRole || 'Billing Executive')
         : null,
-      verified_at: isDirectBeAutoVerified ? nowIso : null,
+      verified_at: isDirectBeAutoVerified ? nowFormatted : null,
       order_invoicing_type: isDirectBeAutoVerified
         ? partyGstin
           ? 'REGISTERED_GST'
