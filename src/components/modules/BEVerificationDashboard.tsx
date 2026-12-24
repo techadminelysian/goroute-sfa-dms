@@ -615,18 +615,26 @@ export const BEVerificationDashboard: React.FC<BEVerificationDashboardProps> = (
   };
 
   // Bulk Re-assignment Submit
-  const handleBulkReassignSubmit = (e: React.FormEvent) => {
+  const handleBulkReassignSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (selectedAgentsForReassign.length === 0) {
       setReassignmentFeedback({ type: 'error', message: 'Please select at least one Commission Agent to reassign.' });
       return;
     }
 
-    updateCAAssignments(
+    const res = await updateCAAssignments(
       selectedAgentsForReassign,
       targetBEForReassign || undefined,
       targetDPForReassign || undefined
     );
+
+    if (!res.success) {
+      setReassignmentFeedback({
+        type: 'error',
+        message: res.error || 'Failed to update Commission Agent routing assignments.',
+      });
+      return;
+    }
 
     setIsReassignmentModalOpen(false);
     setSelectedAgentsForReassign([]);

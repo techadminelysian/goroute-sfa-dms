@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import { useAppStore } from '../../data/store';
 import { Order, OrderChannel, OrderLine, Retailer } from '../../types';
 import { KPICard } from '../common/KPICard';
@@ -86,15 +86,32 @@ export const OrderCapture: React.FC = () => {
 
   const isOrderPuncher = activeRole === 'ORDER_PUNCHER';
   const isBillingScoped = activeRole === 'BILLING';
-  const orders = isBillingScoped
-    ? getMappedOrdersForBE(currentUser?.id, rawOrders, users, distributors)
-    : rawOrders;
-  const mappedPartyIdsForBE = isBillingScoped
-    ? getMappedPartyIdsForBE(currentUser?.id, orders, users, distributors)
-    : null;
-  const retailers = isBillingScoped
-    ? rawRetailers.filter((r) => Boolean(mappedPartyIdsForBE?.has(r.id)))
-    : rawRetailers;
+  const orders = useMemo(
+    () =>
+      isBillingScoped
+        ? getMappedOrdersForBE(currentUser?.id, rawOrders, users, distributors)
+        : rawOrders,
+    [isBillingScoped, currentUser?.id, rawOrders, users, distributors]
+  );
+  const mappedPartyIdsForBE = useMemo(
+    () =>
+      isBillingScoped
+        ? getMappedPartyIdsForBE(currentUser?.id, orders, users, distributors)
+        : null,
+    [isBillingScoped, currentUser?.id, orders, users, distributors]
+  );
+  const retailers = useMemo(
+    () =>
+      isBillingScoped
+        ? rawRetailers.filter((r) => Boolean(mappedPartyIdsForBE?.has(r.id)))
+        : rawRetailers,
+    [isBillingScoped, rawRetailers, mappedPartyIdsForBE]
+  );
+
+  // Pre-indexed O(1) lookup maps
+  const skuById = useMemo(() => new Map(skus.map((s) => [s.id, s])), [skus]);
+  const companyById = useMemo(() => new Map(companies.map((c) => [c.id, c])), [companies]);
+  const dispatchPointById = useMemo(() => new Map(dispatchPoints.map((d) => [d.id, d])), [dispatchPoints]);
 
   // Active Sub-Tab
   const [activeTab, setActiveTab] = useState<'COMPANY_COMPILATION' | 'PRINCIPLE_POS' | 'DISTRIBUTORS_INSTITUTIONS'>(
@@ -135,12 +152,15 @@ export const OrderCapture: React.FC = () => {
   const [newRetOwner, setNewRetOwner] = useState('');
   const [newRetChannel, setNewRetChannel] = useState<OrderChannel>('GT');
 
-  // Helper to find company for an SKU
-  const getCompanyForSku = (skuId: string) => {
-    const targetSku = skus.find((s) => s.id === skuId);
-    if (!targetSku) return null;
-    return companies.find((c) => c.id === targetSku.company_id);
-  };
+  // Helper to find company for an SKU (O(1) Map lookup)
+  const getCompanyForSku = useCallback(
+    (skuId: string) => {
+      const targetSku = skuById.get(skuId);
+      if (!targetSku) return null;
+      return companyById.get(targetSku.company_id) || null;
+    },
+    [skuById, companyById]
+  );
 
   const handleOpenOrderDetail = (ord: Order) => {
     setSelectedOrderForDetail(ord);
@@ -155,31 +175,44 @@ export const OrderCapture: React.FC = () => {
   };
 
   // Section 1: VERIFIED / VERIFIED_BY_BILLING orders with 100% unreserved warehouse stock ready
-  const warehouseCandidateOrders = sortNewestFirst(
-    orders.filter(
-      (o) =>
-        (o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING') &&
-        !(o.po_punched_company_ids && o.po_punched_company_ids.length > 0)
-    )
+  const warehouseCandidateOrders = useMemo(
+    () =>
+      sortNewestFirst(
+        orders.filter(
+          (o) =>
+            (o.status === 'VERIFIED' || o.status === 'VERIFIED_BY_BILLING') &&
+            !(o.po_punched_company_ids && o.po_punched_company_ids.length > 0)
+        )
+      ),
+    [orders]
   );
-  const depotEvals = evaluateOrdersAgainstDepotStock(
-    warehouseCandidateOrders,
-    'ALL',
-    stockLedger,
-    rawOrders,
-    skus,
-    companies
+  const depotEvals = useMemo(
+    () =>
+      evaluateOrdersAgainstDepotStock(
+        warehouseCandidateOrders,
+        'ALL',
+        stockLedger,
+        rawOrders,
+        skus,
+        companies
+      ),
+    [warehouseCandidateOrders, stockLedger, rawOrders, skus, companies]
   );
-  const warehouseReadyOrders = warehouseCandidateOrders.filter(
-    (o) => depotEvals[o.id]?.status === 'FULL_STOCK'
+  const warehouseReadyOrders = useMemo(
+    () => warehouseCandidateOrders.filter((o) => depotEvals[o.id]?.status === 'FULL_STOCK'),
+    [warehouseCandidateOrders, depotEvals]
   );
 
   // Section 2: Unconfirmed VERIFIED / VERIFIED_BY_BILLING / unpunched PO_GENERATED orders ONLY
-  const unconfirmedPoEligibleOrders = orders.filter(
-    (o) =>
-      o.status === 'VERIFIED' ||
-      o.status === 'VERIFIED_BY_BILLING' ||
-      o.status === 'PO_GENERATED'
+  const unconfirmedPoEligibleOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          o.status === 'VERIFIED' ||
+          o.status === 'VERIFIED_BY_BILLING' ||
+          o.status === 'PO_GENERATED'
+      ),
+    [orders]
   );
 
   const getOrderBrandLabel = (ord: Order): string => {
@@ -188,13 +221,13 @@ export const OrderCapture: React.FC = () => {
         (ord.lines || [])
           .map((l) => {
             const cId = l.company_id || getCompanyForSku(l.sku_id)?.id;
-            return companies.find((c) => c.id === cId)?.code || '';
+            return (cId ? companyById.get(cId)?.code : '') || '';
           })
           .filter(Boolean)
       )
     );
     if (compCodes.length === 0) {
-      return companies.find((c) => c.id === ord.company_id)?.code || ord.company_id || 'MULTI';
+      return companyById.get(ord.company_id)?.code || ord.company_id || 'MULTI';
     }
     return compCodes.join(', ');
   };
@@ -211,76 +244,91 @@ export const OrderCapture: React.FC = () => {
     totalNetPoValue: number;
   }
 
-  const companyDpGroups: CompanyDispatchGroup[] = [];
-  const visibleOrderIds = new Set(unconfirmedPoEligibleOrders.map((o) => o.id));
+  const companyDpGroups = useMemo<CompanyDispatchGroup[]>(() => {
+    const groups: CompanyDispatchGroup[] = [];
+    const visibleOrderIds = new Set(unconfirmedPoEligibleOrders.map((o) => o.id));
 
-  companies.forEach((comp) => {
-    const compEligibleOrders = unconfirmedPoEligibleOrders.filter((o) => {
-      const matchesComp =
-        o.company_id === comp.id ||
-        (o.company_ids && o.company_ids.includes(comp.id)) ||
-        (o.lines && o.lines.some((l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id));
-      return matchesComp && isOrderUnpunchedForCompany(o, comp.id);
-    });
-    if (compEligibleOrders.length === 0) return;
+    companies.forEach((comp) => {
+      const compEligibleOrders = unconfirmedPoEligibleOrders.filter((o) => {
+        const matchesComp =
+          o.company_id === comp.id ||
+          (o.company_ids && o.company_ids.includes(comp.id)) ||
+          (o.lines && o.lines.some((l) => l.company_id === comp.id || getCompanyForSku(l.sku_id)?.id === comp.id));
+        return matchesComp && isOrderUnpunchedForCompany(o, comp.id);
+      });
+      if (compEligibleOrders.length === 0) return;
 
-    const compDpId = resolveDispatchPointIdForCompany(comp.id, companies, dispatchPoints);
-    const ordersByDp = new Map<string, Order[]>();
-    compEligibleOrders.forEach((ord) => {
-      const dpId =
-        compDpId !== UNMAPPED_DISPATCH_POINT_ID
-          ? compDpId
-          : ord.dispatch_point_id || resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints);
-      const list = ordersByDp.get(dpId) || [];
-      list.push(ord);
-      ordersByDp.set(dpId, list);
-    });
+      const compDpId = resolveDispatchPointIdForCompany(comp.id, companies, dispatchPoints);
+      const ordersByDp = new Map<string, Order[]>();
+      compEligibleOrders.forEach((ord) => {
+        const dpId =
+          compDpId !== UNMAPPED_DISPATCH_POINT_ID
+            ? compDpId
+            : ord.dispatch_point_id || resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints);
+        const list = ordersByDp.get(dpId) || [];
+        list.push(ord);
+        ordersByDp.set(dpId, list);
+      });
 
-    ordersByDp.forEach((grpOrders, dpId) => {
-      const grpOrderSet = new Set(grpOrders.map((o) => o.id));
-      const planItems = computeNetPrincipalPoSkuPlan({
-        orders: rawOrders,
-        companies,
-        skus,
-        dispatchPoints,
-        stockLedger,
-        companyId: comp.id,
-        dispatchPointId: dpId,
-      }).filter((p) => p.linkedOrderIds.some((id) => visibleOrderIds.has(id) && grpOrderSet.has(id)));
+      ordersByDp.forEach((grpOrders, dpId) => {
+        const grpOrderSet = new Set(grpOrders.map((o) => o.id));
+        const planItems = computeNetPrincipalPoSkuPlan({
+          orders: rawOrders,
+          companies,
+          skus,
+          dispatchPoints,
+          stockLedger,
+          companyId: comp.id,
+          dispatchPointId: dpId,
+        }).filter((p) => p.linkedOrderIds.some((id) => visibleOrderIds.has(id) && grpOrderSet.has(id)));
 
-      if (planItems.length === 0) return;
-      const dpObj = dispatchPoints.find((d) => d.id === dpId);
-      const dpName =
-        dpObj?.name ||
-        (dpId === UNMAPPED_DISPATCH_POINT_ID ? 'Unmapped Dispatch Point' : dpId);
+        if (planItems.length === 0) return;
+        const dpObj = dispatchPointById.get(dpId);
+        const dpName =
+          dpObj?.name ||
+          (dpId === UNMAPPED_DISPATCH_POINT_ID ? 'Unmapped Dispatch Point' : dpId);
 
-      companyDpGroups.push({
-        groupKey: `${comp.id}::${dpId}`,
-        company: comp,
-        dispatchPointId: dpId,
-        dispatchPointName: dpName,
-        orders: grpOrders,
-        planItems,
-        totalDemandQty: planItems.reduce((s, p) => s + p.totalVerifiedDemand, 0),
-        totalNetPoQty: planItems.reduce((s, p) => s + p.netPoQuantity, 0),
-        totalNetPoValue: planItems.reduce((s, p) => s + p.netPoLandingValue, 0),
+        groups.push({
+          groupKey: `${comp.id}::${dpId}`,
+          company: comp,
+          dispatchPointId: dpId,
+          dispatchPointName: dpName,
+          orders: grpOrders,
+          planItems,
+          totalDemandQty: planItems.reduce((s, p) => s + p.totalVerifiedDemand, 0),
+          totalNetPoQty: planItems.reduce((s, p) => s + p.netPoQuantity, 0),
+          totalNetPoValue: planItems.reduce((s, p) => s + p.netPoLandingValue, 0),
+        });
       });
     });
-  });
+
+    return groups;
+  }, [unconfirmedPoEligibleOrders, companies, dispatchPoints, dispatchPointById, rawOrders, skus, stockLedger, getCompanyForSku]);
 
   // KPI Calculations (accurate post-warehouse-split counts)
   const warehouseReadyCount = warehouseReadyOrders.length;
-  const verifiedPendingPoCount = unconfirmedPoEligibleOrders.filter((o) =>
-    companies.some((c) => isOrderUnpunchedForCompany(o, c.id))
-  ).length;
-  const totalNetPoUnitsAll = companyDpGroups.reduce((s, g) => s + g.totalNetPoQty, 0);
-  const distributorOrdersCount = orders.filter(
-    (o) =>
-      o.is_direct_be_order ||
-      o.channel === 'DISTRIBUTOR' ||
-      o.channel === 'INSTITUTIONAL' ||
-      !o.commission_agent_id
-  ).length;
+  const verifiedPendingPoCount = useMemo(
+    () =>
+      unconfirmedPoEligibleOrders.filter((o) =>
+        companies.some((c) => isOrderUnpunchedForCompany(o, c.id))
+      ).length,
+    [unconfirmedPoEligibleOrders, companies]
+  );
+  const totalNetPoUnitsAll = useMemo(
+    () => companyDpGroups.reduce((s, g) => s + g.totalNetPoQty, 0),
+    [companyDpGroups]
+  );
+  const distributorOrdersCount = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          o.is_direct_be_order ||
+          o.channel === 'DISTRIBUTOR' ||
+          o.channel === 'INSTITUTIONAL' ||
+          !o.commission_agent_id
+      ).length,
+    [orders]
+  );
 
   // 1. DOWNLOAD NET PO CSV FOR A (COMPANY x DISPATCH POINT) GROUP
   const handleExportCompanyGroupCsv = (grp: CompanyDispatchGroup) => {

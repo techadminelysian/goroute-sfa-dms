@@ -171,6 +171,7 @@ export const BEAbsenceRemappingTool: React.FC = () => {
 
   const handleEndLeave = async (beId: string, beName: string) => {
     setErrorMessage(null);
+    setSuccessMessage(null);
     const res = await clearBEDelegation(beId);
     if (!res.success) {
       setErrorMessage(res.error || 'Failed to restore BE desk.');
@@ -185,6 +186,7 @@ export const BEAbsenceRemappingTool: React.FC = () => {
   const handleExecuteReroute = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+    setSuccessMessage(null);
     if (!activeAbsentBEId) {
       setErrorMessage('Please select the absent Billing Executive.');
       return;
@@ -222,7 +224,7 @@ export const BEAbsenceRemappingTool: React.FC = () => {
         setIsExecuting(false);
         return;
       }
-      const res = updateCAAssignments(currentSelectedRaiserIds, activeTargetBEId, null);
+      const res = await updateCAAssignments(currentSelectedRaiserIds, activeTargetBEId, null);
       if (!res.success) {
         setErrorMessage(res.error || 'Failed to permanently reassign order raisers.');
         setIsExecuting(false);

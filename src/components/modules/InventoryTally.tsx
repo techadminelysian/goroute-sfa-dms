@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useAppStore } from '../../data/store';
 import {
   StockLedgerEntry,
@@ -266,114 +266,176 @@ export const InventoryTally: React.FC = () => {
     skus[0]?.id ||
     '';
 
+  // Pre-indexed O(1) lookup maps
+  const skuById = useMemo(() => new Map(skus.map((s) => [s.id, s])), [skus]);
+  const companyById = useMemo(() => new Map(companies.map((c) => [c.id, c])), [companies]);
+  const dispatchPointById = useMemo(() => new Map(dispatchPoints.map((d) => [d.id, d])), [dispatchPoints]);
+  const orderById = useMemo(() => new Map(orders.map((o) => [o.id, o])), [orders]);
+
   // Current Active Depot Object
-  const currentDepot = dispatchPoints.find((d) => d.id === selectedDpId) || dispatchPoints[0];
+  const currentDepot = dispatchPointById.get(selectedDpId) || dispatchPoints[0];
 
   // Current Stock Ledger for this Depot
-  const depotLedger = stockLedger.filter((s) => s.dispatch_point_id === selectedDpId);
+  const depotLedger = useMemo(
+    () => stockLedger.filter((s) => s.dispatch_point_id === selectedDpId),
+    [stockLedger, selectedDpId]
+  );
 
   // Today's Date String (YYYY-MM-DD in IST)
   const todayStr = getTodayISTDateString();
 
   // Stock Balance Calculations per SKU at Selected Depot
   // Sum all signed deltas first and clamp once at the end so unsorted Firestore snapshots never erase DISPATCH_OUT / CLOSING_TRANSFER_OUT
-  const stockBalanceMap: Record<string, number> = {};
-  const inwardTodayMap: Record<string, number> = {};
-  const outwardTodayMap: Record<string, number> = {};
+  const {
+    stockBalanceMap,
+    inwardTodayMap,
+    outwardTodayMap,
+    totalInwardTodayQty,
+    totalOutwardTodayQty,
+    totalClosingStockUnits,
+    totalStockValuation,
+  } = useMemo(() => {
+    const balance: Record<string, number> = {};
+    const inwardToday: Record<string, number> = {};
+    const outwardToday: Record<string, number> = {};
 
-  depotLedger.forEach((st) => {
-    const isToday = getISTDateString(st.timestamp) === todayStr;
-    const signedDelta = getStockLedgerEntrySignedDelta(st);
+    depotLedger.forEach((st) => {
+      const isToday = getISTDateString(st.timestamp) === todayStr;
+      const signedDelta = getStockLedgerEntrySignedDelta(st);
 
-    stockBalanceMap[st.sku_id] = (stockBalanceMap[st.sku_id] || 0) + signedDelta;
-    if (isToday) {
-      if (signedDelta > 0) {
-        inwardTodayMap[st.sku_id] = (inwardTodayMap[st.sku_id] || 0) + signedDelta;
-      } else if (signedDelta < 0) {
-        outwardTodayMap[st.sku_id] = (outwardTodayMap[st.sku_id] || 0) + Math.abs(signedDelta);
+      balance[st.sku_id] = (balance[st.sku_id] || 0) + signedDelta;
+      if (isToday) {
+        if (signedDelta > 0) {
+          inwardToday[st.sku_id] = (inwardToday[st.sku_id] || 0) + signedDelta;
+        } else if (signedDelta < 0) {
+          outwardToday[st.sku_id] = (outwardToday[st.sku_id] || 0) + Math.abs(signedDelta);
+        }
       }
-    }
-  });
+    });
 
-  Object.keys(stockBalanceMap).forEach((skuId) => {
-    stockBalanceMap[skuId] = Math.max(0, stockBalanceMap[skuId]);
-  });
+    Object.keys(balance).forEach((skuId) => {
+      balance[skuId] = Math.max(0, balance[skuId]);
+    });
 
-  const resolveEffectiveOrderDpId = (ord: Order): string =>
-    ord.dispatch_point_id && ord.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
-      ? ord.dispatch_point_id
-      : resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints);
+    const inwardSum = Object.values(inwardToday).reduce((a, b) => a + b, 0);
+    const outwardSum = Object.values(outwardToday).reduce((a, b) => a + b, 0);
+    const closingSum = Object.values(balance).reduce((a, b) => a + b, 0);
+    const valuation = skus.reduce((sum, s) => sum + (balance[s.id] || 0) * s.landing_price, 0);
 
-  // KPI Summaries
-  const totalInwardTodayQty = Object.values(inwardTodayMap).reduce((a, b) => a + b, 0);
-  const totalOutwardTodayQty = Object.values(outwardTodayMap).reduce((a, b) => a + b, 0);
-  const totalClosingStockUnits = Object.values(stockBalanceMap).reduce((a, b) => a + b, 0);
+    return {
+      stockBalanceMap: balance,
+      inwardTodayMap: inwardToday,
+      outwardTodayMap: outwardToday,
+      totalInwardTodayQty: inwardSum,
+      totalOutwardTodayQty: outwardSum,
+      totalClosingStockUnits: closingSum,
+      totalStockValuation: valuation,
+    };
+  }, [depotLedger, todayStr, skus]);
 
-  const totalStockValuation = skus.reduce((sum, s) => {
-    const qty = stockBalanceMap[s.id] || 0;
-    return sum + qty * s.landing_price;
-  }, 0);
+  const resolveEffectiveOrderDpId = useCallback(
+    (ord: Order): string =>
+      ord.dispatch_point_id && ord.dispatch_point_id !== UNMAPPED_DISPATCH_POINT_ID
+        ? ord.dispatch_point_id
+        : resolveOrderPrimaryDispatchPointId(ord, companies, skus, dispatchPoints),
+    [companies, skus, dispatchPoints]
+  );
 
   const isBillingScoped = activeRole === 'BILLING';
-  const deliveryBaseOrders = isBillingScoped
-    ? getMappedOrdersForBE(currentUser?.id, orders, users, distributors)
-    : orders;
-  const mappedOrderIdsForBE = new Set(deliveryBaseOrders.map((o) => o.id).filter(Boolean));
-  const mappedOrderNumbersForBE = new Set(deliveryBaseOrders.map((o) => o.order_number).filter(Boolean));
-  const mappedPartyIdsForBE = isBillingScoped
-    ? getMappedPartyIdsForBE(currentUser?.id, deliveryBaseOrders, users, distributors)
-    : new Set<string>();
-  const retailers = isBillingScoped
-    ? rawRetailers.filter(
-        (r) =>
-          mappedPartyIdsForBE.has(r.id) ||
-          Boolean(r.onboarded_by_user_id && mappedPartyIdsForBE.has(r.onboarded_by_user_id))
-      )
-    : rawRetailers;
+  const deliveryBaseOrders = useMemo(
+    () =>
+      isBillingScoped
+        ? getMappedOrdersForBE(currentUser?.id, orders, users, distributors)
+        : orders,
+    [isBillingScoped, currentUser?.id, orders, users, distributors]
+  );
+  const mappedOrderIdsForBE = useMemo(
+    () => new Set(deliveryBaseOrders.map((o) => o.id).filter(Boolean)),
+    [deliveryBaseOrders]
+  );
+  const mappedOrderNumbersForBE = useMemo(
+    () => new Set(deliveryBaseOrders.map((o) => o.order_number).filter(Boolean)),
+    [deliveryBaseOrders]
+  );
+  const mappedPartyIdsForBE = useMemo(
+    () =>
+      isBillingScoped
+        ? getMappedPartyIdsForBE(currentUser?.id, deliveryBaseOrders, users, distributors)
+        : new Set<string>(),
+    [isBillingScoped, currentUser?.id, deliveryBaseOrders, users, distributors]
+  );
+  const retailers = useMemo(
+    () =>
+      isBillingScoped
+        ? rawRetailers.filter(
+            (r) =>
+              mappedPartyIdsForBE.has(r.id) ||
+              Boolean(r.onboarded_by_user_id && mappedPartyIdsForBE.has(r.onboarded_by_user_id))
+          )
+        : rawRetailers,
+    [isBillingScoped, rawRetailers, mappedPartyIdsForBE]
+  );
 
-  const doesLedgerEntryBelongToBE = (st: StockLedgerEntry): boolean => {
-    if (!isBillingScoped) return true;
-    if (st.linked_order_id && mappedOrderIdsForBE.has(st.linked_order_id)) return true;
-    if (
-      st.reference_doc_type === 'ORDER' &&
-      st.reference_doc_id &&
-      mappedOrderNumbersForBE.has(st.reference_doc_id)
-    ) {
-      return true;
-    }
-    if (st.recipient_id && mappedPartyIdsForBE.has(st.recipient_id)) return true;
-    return false;
-  };
+  const doesLedgerEntryBelongToBE = useCallback(
+    (st: StockLedgerEntry): boolean => {
+      if (!isBillingScoped) return true;
+      if (st.linked_order_id && mappedOrderIdsForBE.has(st.linked_order_id)) return true;
+      if (
+        st.reference_doc_type === 'ORDER' &&
+        st.reference_doc_id &&
+        mappedOrderNumbersForBE.has(st.reference_doc_id)
+      ) {
+        return true;
+      }
+      if (st.recipient_id && mappedPartyIdsForBE.has(st.recipient_id)) return true;
+      return false;
+    },
+    [isBillingScoped, mappedOrderIdsForBE, mappedOrderNumbersForBE, mappedPartyIdsForBE]
+  );
 
-  const proofScopedDepotLedger = isBillingScoped
-    ? depotLedger.filter(doesLedgerEntryBelongToBE)
-    : depotLedger;
+  const proofScopedDepotLedger = useMemo(
+    () => (isBillingScoped ? depotLedger.filter(doesLedgerEntryBelongToBE) : depotLedger),
+    [isBillingScoped, depotLedger, doesLedgerEntryBelongToBE]
+  );
 
-  const pendingAcksCount = proofScopedDepotLedger.filter(
-    (st) => st.entry_type === 'DISPATCH_OUT' && st.ack_status === 'PENDING'
-  ).length;
+  const pendingAcksCount = useMemo(
+    () =>
+      proofScopedDepotLedger.filter(
+        (st) => st.entry_type === 'DISPATCH_OUT' && st.ack_status === 'PENDING'
+      ).length,
+    [proofScopedDepotLedger]
+  );
 
-  const totalVariancesCount = proofScopedDepotLedger.filter(
-    (st) => (st.variance_quantity || 0) !== 0
-  ).length;
+  const totalVariancesCount = useMemo(
+    () => proofScopedDepotLedger.filter((st) => (st.variance_quantity || 0) !== 0).length,
+    [proofScopedDepotLedger]
+  );
 
   const yesterdayStr = addDaysToYYYYMMDD(todayStr, -1);
   const tomorrowStr = getTomorrowISTDateString();
 
   // Orders matching Dispatch Sheet & Delivery Queue (supports active queue & historical IST dates)
-  const dpScopedDeliveryOrders =
-    deliveryDpScope === 'SELECTED' && selectedDpId
-      ? deliveryBaseOrders.filter((o) => resolveEffectiveOrderDpId(o) === selectedDpId)
-      : deliveryBaseOrders;
+  const dpScopedDeliveryOrders = useMemo(
+    () =>
+      deliveryDpScope === 'SELECTED' && selectedDpId
+        ? deliveryBaseOrders.filter((o) => resolveEffectiveOrderDpId(o) === selectedDpId)
+        : deliveryBaseOrders,
+    [deliveryDpScope, selectedDpId, deliveryBaseOrders, resolveEffectiveOrderDpId]
+  );
 
-  const dpScopedConsolidatedOrders =
-    deliveryDpScope === 'SELECTED' && selectedDpId
-      ? orders.filter((o) => resolveEffectiveOrderDpId(o) === selectedDpId)
-      : orders;
+  const dpScopedConsolidatedOrders = useMemo(
+    () =>
+      deliveryDpScope === 'SELECTED' && selectedDpId
+        ? orders.filter((o) => resolveEffectiveOrderDpId(o) === selectedDpId)
+        : orders,
+    [deliveryDpScope, selectedDpId, orders, resolveEffectiveOrderDpId]
+  );
 
-  const mappedOrderIdsSetForDeliveryGuard = new Set(deliveryBaseOrders.map((o) => o.id).filter(Boolean));
-  const isDeliveryAllowedForUser = (o: Order): boolean =>
-    !isBillingScoped || mappedOrderIdsSetForDeliveryGuard.has(o.id);
+  const mappedOrderIdsSetForDeliveryGuard = mappedOrderIdsForBE;
+  const isDeliveryAllowedForUser = useCallback(
+    (o: Order): boolean => !isBillingScoped || mappedOrderIdsSetForDeliveryGuard.has(o.id),
+    [isBillingScoped, mappedOrderIdsSetForDeliveryGuard]
+  );
 
   const isActionableDeliveryStage = (o: Order): boolean => {
     const s = String(o.status || '').trim().toUpperCase();
@@ -387,48 +449,67 @@ export const InventoryTally: React.FC = () => {
     );
   };
 
-  const pendingDeliveryOrders = sortNewestFirst(
-    (deliveryBatchFilter === 'DATE'
-      ? getConsolidatedDispatchOrdersForDate({
-          orders: dpScopedConsolidatedOrders,
-          targetDate: deliveryDateFilter,
-          includeAlreadyDispatched: true,
-          dispatchAllocations,
-          stockLedger,
-          todayIST: todayStr,
-        }).manifestOrders
-      : dpScopedDeliveryOrders.filter((o) => {
-          if (!isActionableDeliveryStage(o)) return false;
-          const effDate = getOrderEffectiveDispatchDate(o);
-          if (deliveryBatchFilter === 'TOMORROW' && effDate !== tomorrowStr) return false;
-          if (deliveryBatchFilter === 'TODAY') {
-            const dispatchedToday = Boolean(o.dispatched_at && getISTDateString(o.dispatched_at) === todayStr);
-            if (effDate !== todayStr && !dispatchedToday) return false;
+  const pendingDeliveryOrders = useMemo(
+    () =>
+      sortNewestFirst(
+        (deliveryBatchFilter === 'DATE'
+          ? getConsolidatedDispatchOrdersForDate({
+              orders: dpScopedConsolidatedOrders,
+              targetDate: deliveryDateFilter,
+              includeAlreadyDispatched: true,
+              dispatchAllocations,
+              stockLedger,
+              todayIST: todayStr,
+            }).manifestOrders
+          : dpScopedDeliveryOrders.filter((o) => {
+              if (!isActionableDeliveryStage(o)) return false;
+              const effDate = getOrderEffectiveDispatchDate(o);
+              if (deliveryBatchFilter === 'TOMORROW' && effDate !== tomorrowStr) return false;
+              if (deliveryBatchFilter === 'TODAY') {
+                const dispatchedToday = Boolean(o.dispatched_at && getISTDateString(o.dispatched_at) === todayStr);
+                if (effDate !== todayStr && !dispatchedToday) return false;
+              }
+              return true;
+            })
+        ).filter((o) => {
+          if (deliverySearch.trim()) {
+            const q = deliverySearch.toLowerCase();
+            return (
+              o.order_number.toLowerCase().includes(q) ||
+              o.retailer_name_raw.toLowerCase().includes(q) ||
+              (o.commission_agent_name || '').toLowerCase().includes(q)
+            );
           }
           return true;
         })
-    ).filter((o) => {
-      if (deliverySearch.trim()) {
-        const q = deliverySearch.toLowerCase();
-        return (
-          o.order_number.toLowerCase().includes(q) ||
-          o.retailer_name_raw.toLowerCase().includes(q) ||
-          (o.commission_agent_name || '').toLowerCase().includes(q)
-        );
-      }
-      return true;
-    })
+      ),
+    [
+      deliveryBatchFilter,
+      dpScopedConsolidatedOrders,
+      deliveryDateFilter,
+      dispatchAllocations,
+      stockLedger,
+      todayStr,
+      dpScopedDeliveryOrders,
+      tomorrowStr,
+      deliverySearch,
+    ]
   );
 
-  const actionableDeliveryOrders = pendingDeliveryOrders.filter(
-    (o) => isActionableDeliveryStage(o) && isDeliveryAllowedForUser(o)
+  const actionableDeliveryOrders = useMemo(
+    () => pendingDeliveryOrders.filter((o) => isActionableDeliveryStage(o) && isDeliveryAllowedForUser(o)),
+    [pendingDeliveryOrders, isDeliveryAllowedForUser]
   );
 
   const totalDeliveryPages = Math.max(1, Math.ceil(pendingDeliveryOrders.length / deliveryOrdersPageSize));
   const safeDeliveryPage = Math.min(deliveryOrdersPage, totalDeliveryPages);
-  const paginatedDeliveryOrders = pendingDeliveryOrders.slice(
-    (safeDeliveryPage - 1) * deliveryOrdersPageSize,
-    safeDeliveryPage * deliveryOrdersPageSize
+  const paginatedDeliveryOrders = useMemo(
+    () =>
+      pendingDeliveryOrders.slice(
+        (safeDeliveryPage - 1) * deliveryOrdersPageSize,
+        safeDeliveryPage * deliveryOrdersPageSize
+      ),
+    [pendingDeliveryOrders, safeDeliveryPage, deliveryOrdersPageSize]
   );
 
   useEffect(() => {
@@ -437,48 +518,51 @@ export const InventoryTally: React.FC = () => {
     }
   }, [deliveryOrdersPage, totalDeliveryPages]);
 
-  const recentlyDeliveredOrders = sortNewestFirst(
-    deliveryBaseOrders.filter((o) => o.status === 'DELIVERED')
-  ).slice(0, 8);
+  const recentlyDeliveredOrders = useMemo(
+    () => sortNewestFirst(deliveryBaseOrders.filter((o) => o.status === 'DELIVERED')).slice(0, 8),
+    [deliveryBaseOrders]
+  );
 
   // Filtered History Entries (Consolidated across tenant; proof queue & delivery actions stay BE-scoped)
-  const filteredHistory = sortNewestFirst(
-    depotLedger.filter((st) => {
-      if (historyFilterType !== 'ALL' && st.entry_type !== historyFilterType) return false;
-      if (historyFilterCompany !== 'ALL' && st.company_id !== historyFilterCompany) return false;
-      if (historyFilterAck !== 'ALL' && st.ack_status !== historyFilterAck) return false;
+  const filteredHistory = useMemo(
+    () =>
+      sortNewestFirst(
+        depotLedger.filter((st) => {
+          if (historyFilterType !== 'ALL' && st.entry_type !== historyFilterType) return false;
+          if (historyFilterCompany !== 'ALL' && st.company_id !== historyFilterCompany) return false;
+          if (historyFilterAck !== 'ALL' && st.ack_status !== historyFilterAck) return false;
 
-      if (historyVariancesOnly) {
-        const linkedOrder = st.linked_order_id
-          ? orders.find((o) => o.id === st.linked_order_id)
-          : undefined;
-        const hasLineVariance = Number(st.variance_quantity || 0) !== 0;
-        const isCorrectionEntry =
-          st.entry_type === 'INWARD_CORRECTION' || st.entry_type === 'DISPATCH_CORRECTION';
-        const isModifiedOrder = Boolean(linkedOrder?.delivery_modified);
-        if (!hasLineVariance && !isCorrectionEntry && !isModifiedOrder) {
-          return false;
-        }
-      }
+          if (historyVariancesOnly) {
+            const linkedOrder = st.linked_order_id ? orderById.get(st.linked_order_id) : undefined;
+            const hasLineVariance = Number(st.variance_quantity || 0) !== 0;
+            const isCorrectionEntry =
+              st.entry_type === 'INWARD_CORRECTION' || st.entry_type === 'DISPATCH_CORRECTION';
+            const isModifiedOrder = Boolean(linkedOrder?.delivery_modified);
+            if (!hasLineVariance && !isCorrectionEntry && !isModifiedOrder) {
+              return false;
+            }
+          }
 
-      if (searchQuery) {
-        const q = searchQuery.toLowerCase();
-        const sku = skus.find((s) => s.id === st.sku_id);
-        return (
-          st.reference_doc_id.toLowerCase().includes(q) ||
-          (st.vehicle_number || '').toLowerCase().includes(q) ||
-          (st.recipient_name || '').toLowerCase().includes(q) ||
-          (sku?.name || '').toLowerCase().includes(q) ||
-          (st.variance_reason || '').toLowerCase().includes(q) ||
-          st.notes.toLowerCase().includes(q)
-        );
-      }
-      return true;
-    })
+          if (searchQuery) {
+            const q = searchQuery.toLowerCase();
+            const sku = skuById.get(st.sku_id);
+            return (
+              st.reference_doc_id.toLowerCase().includes(q) ||
+              (st.vehicle_number || '').toLowerCase().includes(q) ||
+              (st.recipient_name || '').toLowerCase().includes(q) ||
+              (sku?.name || '').toLowerCase().includes(q) ||
+              (st.variance_reason || '').toLowerCase().includes(q) ||
+              st.notes.toLowerCase().includes(q)
+            );
+          }
+          return true;
+        })
+      ),
+    [depotLedger, historyFilterType, historyFilterCompany, historyFilterAck, historyVariancesOnly, orderById, searchQuery, skuById]
   );
 
   // Document-Level Grouping for Movement History
-  const groupedHistory = (() => {
+  const groupedHistory = useMemo(() => {
     const groupMap = new Map<
       string,
       {
@@ -506,11 +590,10 @@ export const InventoryTally: React.FC = () => {
         ? `trf_${st.transfer_id}`
         : `doc_${st.reference_doc_id || st.id}_${st.entry_type}`;
 
-      const linkedOrder = st.linked_order_id
-        ? orders.find((o) => o.id === st.linked_order_id)
-        : undefined;
-      const sku = skus.find((s) => s.id === st.sku_id);
-      const comp = companies.find((c) => c.id === (st.company_id || sku?.company_id));
+      const linkedOrder = st.linked_order_id ? orderById.get(st.linked_order_id) : undefined;
+      const sku = skuById.get(st.sku_id);
+      const compId = st.company_id || sku?.company_id;
+      const comp = compId ? companyById.get(compId) : undefined;
       const signedDelta = getStockLedgerEntrySignedDelta(st);
       const variance = Number(st.variance_quantity || 0);
 
@@ -550,7 +633,7 @@ export const InventoryTally: React.FC = () => {
     return Array.from(groupMap.values()).sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
     );
-  })();
+  }, [filteredHistory, orderById, skuById, companyById]);
 
   const toggleDocExpanded = (key: string) => {
     setExpandedDocKeys((prev) => ({ ...prev, [key]: !prev[key] }));

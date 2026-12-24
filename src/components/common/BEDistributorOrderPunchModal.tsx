@@ -18,6 +18,7 @@ import {
 } from '../../utils/dispatchRouting';
 import { isCreditTrackedUserRole, resolveOrderCreditExposure, sanitizeCreditPhone } from '../../utils/creditLedger';
 import { fetchNextSequentialDocNumber } from '../../utils/authClient';
+import { generateClientRequestId } from '../../utils/orderIdempotency';
 import { resolveDisplayUserCode } from '../../utils/userCode';
 import {
   X,
@@ -273,7 +274,10 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
   const [selectedCompanyFilter, setSelectedCompanyFilter] = useState<string>('ALL');
   const [skuSearchTerm, setSkuSearchTerm] = useState('');
   const [isSearchingSku, setIsSearchingSku] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [uiError, setUiError] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
+  const clientRequestIdRef = useRef<string>(generateClientRequestId('ord_be'));
 
   const [submittedOrder, setSubmittedOrder] = useState<Order | null>(null);
   const [submittedSplitOrders, setSubmittedSplitOrders] = useState<Order[]>([]);
@@ -291,6 +295,9 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
 
   useEffect(() => {
     if (isOpen) {
+      submitLockRef.current = false;
+      setIsSubmitting(false);
+      clientRequestIdRef.current = generateClientRequestId('ord_be');
       setSubmittedOrder(null);
       setSubmittedSplitOrders([]);
       setSubmittedPickups([]);
@@ -309,6 +316,9 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
   }, [isOpen, initialClientId]);
 
   const handleModalClose = () => {
+    submitLockRef.current = false;
+    setIsSubmitting(false);
+    clientRequestIdRef.current = generateClientRequestId('ord_be');
     setSubmittedOrder(null);
     setSubmittedSplitOrders([]);
     setSubmittedPickups([]);
@@ -538,155 +548,167 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
   if (!isOpen) return null;
 
   const handleGenerateOrder = async () => {
-    if (isAccessLocked || allowedCompanies.length === 0) {
-      setUiError('Zero-Trust Security: No Principal Companies are assigned to your profile.');
-      return;
-    }
-    if (!selectedUser) {
-      setUiError('Please select an active Sales Rep, CFS, or Distributor user.');
-      return;
-    }
-    if (draftLines.length === 0) {
-      setUiError('Cannot submit order: Please add at least one product SKU to the order.');
-      return;
-    }
-    if (isFieldUser) {
-      const hasUnauthorized = draftLines.some((l) => !accessibleSkus.some((s) => s.id === l.sku_id));
-      if (hasUnauthorized) {
-        setUiError('Order Blocked: One or more selected products belong to an unauthorized Principal Company.');
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
+    setIsSubmitting(true);
+
+    try {
+      if (isAccessLocked || allowedCompanies.length === 0) {
+        setUiError('Zero-Trust Security: No Principal Companies are assigned to your profile.');
         return;
       }
-    }
-    const totalQty = draftLines.reduce((sum, l) => sum + (Number(l.quantity) || 0), 0);
-    if (totalQty <= 0) {
-      setUiError('Cannot submit order: Please ensure at least one product SKU has a quantity greater than 0.');
-      return;
-    }
-    setUiError(null);
+      if (!selectedUser) {
+        setUiError('Please select an active Sales Rep, CFS, or Distributor user.');
+        return;
+      }
+      if (draftLines.length === 0) {
+        setUiError('Cannot submit order: Please add at least one product SKU to the order.');
+        return;
+      }
+      if (isFieldUser) {
+        const accessibleSkuIds = new Set(accessibleSkus.map((s) => s.id));
+        const hasUnauthorized = draftLines.some((l) => !accessibleSkuIds.has(l.sku_id));
+        if (hasUnauthorized) {
+          setUiError('Order Blocked: One or more selected products belong to an unauthorized Principal Company.');
+          return;
+        }
+      }
+      const totalQty = draftLines.reduce((sum, l) => sum + (Number(l.quantity) || 0), 0);
+      if (totalQty <= 0) {
+        setUiError('Cannot submit order: Please ensure at least one product SKU has a quantity greater than 0.');
+        return;
+      }
+      setUiError(null);
 
-    const orderNumber = await fetchNextSequentialDocNumber('ORD');
-    const primaryCompanyId = involvedCompanies[0]?.id || companies[0]?.id || '';
-    const allCompanyIds = Array.from(new Set(involvedCompanies.map((c) => c.id)));
+      const orderNumber = await fetchNextSequentialDocNumber('ORD');
+      const primaryCompanyId = involvedCompanies[0]?.id || companies[0]?.id || '';
+      const allCompanyIds = Array.from(new Set(involvedCompanies.map((c) => c.id)));
 
-    const orderLines: OrderLine[] = calculatedLines.map((cl) => {
-      const numQty = Math.max(0, Number(cl.quantity) || 0);
-      const numRate = Math.max(0, Number(cl.unit_price) || 0);
-      const landing = cl.sku?.landing_price || numRate * 0.85;
-      return {
-        id: `ord_line_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      const orderLines: OrderLine[] = calculatedLines.map((cl) => {
+        const numQty = Math.max(0, Number(cl.quantity) || 0);
+        const numRate = Math.max(0, Number(cl.unit_price) || 0);
+        const landing = cl.sku?.landing_price || numRate * 0.85;
+        return {
+          id: `ord_line_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          tenant_id: tenantId,
+          order_id: orderNumber,
+          sku_id: cl.sku_id,
+          sku_name: cl.sku?.name || 'Item',
+          quantity: numQty,
+          verified_quantity: numQty,
+          unit_price: numRate,
+          landing_price: landing,
+          total: cl.grossLineTotal,
+          discount_percentage: 0,
+          discount_amount: 0,
+          is_below_cost: cl.isBelowCost,
+          expected_claim_total: cl.isBelowCost ? Math.max(0, (landing - numRate) * numQty) : 0,
+          company_id: cl.sku?.company_id || primaryCompanyId,
+          company_name: cl.company?.name || 'Principal Company',
+          tax_rate: cl.taxRate,
+          gst_percent: cl.taxRate,
+          tax_amount: cl.gstAmount,
+          gst_amount: cl.gstAmount,
+          taxable_subtotal: cl.taxableSubtotal,
+          is_tax_inclusive: true,
+        };
+      });
+
+      // Resolve Dispatch Point automatically from Principal Company -> Dispatch Point mapping
+      const firstCompanyId = allCompanyIds[0] || primaryCompanyId;
+      const autoResolvedDp = resolveDispatchPointIdForCompany(
+        firstCompanyId,
+        companies,
+        dispatchPoints
+      );
+
+      const isSalesRep = selectedUser.role === 'SALES_EXECUTIVE';
+      const isCFS = selectedUser.role === 'COMMISSION_AGENT';
+      const isDist = selectedUser.role === 'DISTRIBUTOR';
+      const now = new Date();
+      const nowFormatted: string = new Intl.DateTimeFormat('en-IN', {
+                                      timeZone: 'Asia/Kolkata',
+                                      dateStyle: 'medium',
+                                      timeStyle: 'short',
+                                      }).format(now);
+      const partyGstin =
+        selectedUser.distributor?.gstin ||
+        retailers.find((r) => r.id === selectedUser.id)?.gstin ||
+        '';
+
+      const newOrder: Order = {
+        id: `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         tenant_id: tenantId,
-        order_id: orderNumber,
-        sku_id: cl.sku_id,
-        sku_name: cl.sku?.name || 'Item',
-        quantity: numQty,
-        verified_quantity: numQty,
-        unit_price: numRate,
-        landing_price: landing,
-        total: cl.grossLineTotal,
-        discount_percentage: 0,
-        discount_amount: 0,
-        is_below_cost: cl.isBelowCost,
-        expected_claim_total: cl.isBelowCost ? Math.max(0, (landing - numRate) * numQty) : 0,
-        company_id: cl.sku?.company_id || primaryCompanyId,
-        company_name: cl.company?.name || 'Principal Company',
-        tax_rate: cl.taxRate,
-        gst_percent: cl.taxRate,
-        tax_amount: cl.gstAmount,
-        gst_amount: cl.gstAmount,
-        taxable_subtotal: cl.taxableSubtotal,
+        order_number: orderNumber,
+        client_request_id: clientRequestIdRef.current,
+        channel: isDist
+          ? selectedUser.distributor?.channel === 'INSTITUTIONAL'
+            ? 'INSTITUTIONAL'
+            : 'DISTRIBUTOR'
+          : 'GT',
+        company_id: allCompanyIds.length === 1 ? allCompanyIds[0] : 'MULTI',
+        company_ids: allCompanyIds,
+        retailer_id: selectedUser.id,
+        retailer_name_raw: selectedUser.name,
+        beat_name:
+          selectedUser.beatName ||
+          (isSalesRep
+            ? 'Field Sales Beat'
+            : isCFS
+              ? 'CFS Territory'
+              : 'Direct / Institutional (No Beat)'),
+        dispatch_point_id: autoResolvedDp,
+        billing_executive_id: resolvedBillingExecutiveId,
+        order_source_role: selectedUser.role as Order['order_source_role'],
+        order_raiser_name: selectedUser.name,
+        created_by_user_id: selectedUser.user?.id || currentUser?.id || selectedUser.id,
+        commission_agent_id: isCFS ? selectedUser.id : null,
+        commission_agent_name: isCFS ? selectedUser.name : undefined,
+        order_date: orderDate || getTodayLocalDate(),
+        delivery_date: orderDate || getTodayLocalDate(),
+        status: isDirectBeAutoVerified ? 'VERIFIED' : 'PENDING_VERIFICATION',
+        total_amount: finalGrandTotal,
+        total_payable: finalGrandTotal,
+        original_total_amount: finalGrandTotal,
+        tax_amount: estimatedTax,
+        gst_amount: estimatedTax,
+        taxable_subtotal: taxableSubtotal,
+        gross_subtotal: taxableSubtotal,
         is_tax_inclusive: true,
+        lines: orderLines,
+        has_below_cost_lines: orderLines.some((l) => l.is_below_cost),
+        credit_limit_exceeded: isCreditTrackedParty ? liveExposure.isExceeded : false,
+        exposure_variance: isCreditTrackedParty ? liveExposure.fundShortage : 0,
+        approved_credit_limit_snapshot: isCreditTrackedParty ? liveExposure.creditLimit : 0,
+        retailer_outstanding_snapshot: isCreditTrackedParty ? liveExposure.priorUnpaidOrders : 0,
+        be_approval_reason: isDirectBeAutoVerified ? 'Direct BE Order' : null,
+        verified_by_user_id: isDirectBeAutoVerified ? currentUser?.id || null : null,
+        verified_by_name: isDirectBeAutoVerified
+          ? currentUser?.name || String(effectiveRole || 'Billing Executive')
+          : null,
+        verified_at: isDirectBeAutoVerified ? nowFormatted : null,
+        order_invoicing_type: isDirectBeAutoVerified
+          ? partyGstin
+            ? 'REGISTERED_GST'
+            : 'UNREGISTERED_CASH'
+          : undefined,
+        is_locked: isDirectBeAutoVerified,
+        source_type: 'BE_DIRECT',
+        is_direct_be_order: true,
+        notes: orderNotes.trim(),
       };
-    });
 
-    // Resolve Dispatch Point automatically from Principal Company -> Dispatch Point mapping
-    const firstCompanyId = allCompanyIds[0] || primaryCompanyId;
-    const autoResolvedDp = resolveDispatchPointIdForCompany(
-      firstCompanyId,
-      companies,
-      dispatchPoints
-    );
-
-    const isSalesRep = selectedUser.role === 'SALES_EXECUTIVE';
-    const isCFS = selectedUser.role === 'COMMISSION_AGENT';
-    const isDist = selectedUser.role === 'DISTRIBUTOR';
-    const now = new Date();
-    const nowFormatted: string = new Intl.DateTimeFormat('en-IN', {
-                                    timeZone: 'Asia/Kolkata',
-                                    dateStyle: 'medium',
-                                    timeStyle: 'short',
-                                    }).format(now);
-    const partyGstin =
-      selectedUser.distributor?.gstin ||
-      retailers.find((r) => r.id === selectedUser.id)?.gstin ||
-      '';
-
-    const newOrder: Order = {
-      id: `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      tenant_id: tenantId,
-      order_number: orderNumber,
-      channel: isDist
-        ? selectedUser.distributor?.channel === 'INSTITUTIONAL'
-          ? 'INSTITUTIONAL'
-          : 'DISTRIBUTOR'
-        : 'GT',
-      company_id: allCompanyIds.length === 1 ? allCompanyIds[0] : 'MULTI',
-      company_ids: allCompanyIds,
-      retailer_id: selectedUser.id,
-      retailer_name_raw: selectedUser.name,
-      beat_name:
-        selectedUser.beatName ||
-        (isSalesRep
-          ? 'Field Sales Beat'
-          : isCFS
-            ? 'CFS Territory'
-            : 'Direct / Institutional (No Beat)'),
-      dispatch_point_id: autoResolvedDp,
-      billing_executive_id: resolvedBillingExecutiveId,
-      order_source_role: selectedUser.role as Order['order_source_role'],
-      order_raiser_name: selectedUser.name,
-      created_by_user_id: selectedUser.user?.id || currentUser?.id || selectedUser.id,
-      commission_agent_id: isCFS ? selectedUser.id : null,
-      commission_agent_name: isCFS ? selectedUser.name : undefined,
-      order_date: orderDate || getTodayLocalDate(),
-      delivery_date: orderDate || getTodayLocalDate(),
-      status: isDirectBeAutoVerified ? 'VERIFIED' : 'PENDING_VERIFICATION',
-      total_amount: finalGrandTotal,
-      total_payable: finalGrandTotal,
-      original_total_amount: finalGrandTotal,
-      tax_amount: estimatedTax,
-      gst_amount: estimatedTax,
-      taxable_subtotal: taxableSubtotal,
-      gross_subtotal: taxableSubtotal,
-      is_tax_inclusive: true,
-      lines: orderLines,
-      has_below_cost_lines: orderLines.some((l) => l.is_below_cost),
-      credit_limit_exceeded: isCreditTrackedParty ? liveExposure.isExceeded : false,
-      exposure_variance: isCreditTrackedParty ? liveExposure.fundShortage : 0,
-      approved_credit_limit_snapshot: isCreditTrackedParty ? liveExposure.creditLimit : 0,
-      retailer_outstanding_snapshot: isCreditTrackedParty ? liveExposure.priorUnpaidOrders : 0,
-      be_approval_reason: isDirectBeAutoVerified ? 'Direct BE Order' : null,
-      verified_by_user_id: isDirectBeAutoVerified ? currentUser?.id || null : null,
-      verified_by_name: isDirectBeAutoVerified
-        ? currentUser?.name || String(effectiveRole || 'Billing Executive')
-        : null,
-      verified_at: isDirectBeAutoVerified ? nowFormatted : null,
-      order_invoicing_type: isDirectBeAutoVerified
-        ? partyGstin
-          ? 'REGISTERED_GST'
-          : 'UNREGISTERED_CASH'
-        : undefined,
-      is_locked: isDirectBeAutoVerified,
-      source_type: 'BE_DIRECT',
-      is_direct_be_order: true,
-      notes: orderNotes.trim(),
-    };
-
-    const createdOrders = addOrder(newOrder);
-    const primaryCreated = createdOrders[0] || newOrder;
-    setSubmittedSplitOrders(createdOrders);
-    setSubmittedPickups(getDispatchPickupBreakdown(createdOrders, companies, skus, dispatchPoints));
-    setSubmittedOrder(primaryCreated);
-    if (onOrderGenerated) createdOrders.forEach((o) => onOrderGenerated(o));
+      const createdOrders = addOrder(newOrder);
+      clientRequestIdRef.current = generateClientRequestId('ord_be');
+      const primaryCreated = createdOrders[0] || newOrder;
+      setSubmittedSplitOrders(createdOrders);
+      setSubmittedPickups(getDispatchPickupBreakdown(createdOrders, companies, skus, dispatchPoints));
+      setSubmittedOrder(primaryCreated);
+      if (onOrderGenerated) createdOrders.forEach((o) => onOrderGenerated(o));
+    } finally {
+      submitLockRef.current = false;
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -1349,11 +1371,17 @@ export const BEDistributorOrderPunchModal: React.FC<BEDistributorOrderPunchModal
                 <button
                   type="button"
                   onClick={handleGenerateOrder}
-                  disabled={isAccessLocked || allowedCompanies.length === 0 || !selectedUser}
+                  disabled={isSubmitting || isAccessLocked || allowedCompanies.length === 0 || !selectedUser}
                   className={`${THEME_CLASSES.buttonPrimary} flex-1 sm:flex-initial py-2`}
                 >
                   <CheckCircle2 size={14} />
-                  <span>{isAccessLocked ? 'Access Restricted (0 Brands)' : 'Submit Order'}</span>
+                  <span>
+                    {isSubmitting
+                      ? 'Submitting...'
+                      : isAccessLocked
+                        ? 'Access Restricted (0 Brands)'
+                        : 'Submit Order'}
+                  </span>
                 </button>
               </div>
             </div>

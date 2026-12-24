@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useAppStore } from '../../data/store';
 import { THEME_CLASSES, getStatusBadgeClasses } from '../../theme/tokens';
 import { Invoice, InvoiceType, Payment, PaymentMode, Order, Retailer } from '../../types';
@@ -60,6 +60,7 @@ import {
   PartyCreditRecord,
 } from '../../utils/creditLedger';
 import { fetchNextSequentialDocNumber } from '../../utils/authClient';
+import { generateClientRequestId } from '../../utils/orderIdempotency';
 import {
   resolveCfsMarginRatePercent,
   resolveCfsUserForInvoice,
@@ -287,6 +288,9 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
   const [punchSkuId, setPunchSkuId] = useState<string>('');
   const [punchQty, setPunchQty] = useState<number>(50);
   const [punchUnitPrice, setPunchUnitPrice] = useState<number>(0);
+  const [isPunchSubmitting, setIsPunchSubmitting] = useState<boolean>(false);
+  const punchSubmitLockRef = useRef(false);
+  const punchClientRequestIdRef = useRef<string>(generateClientRequestId('ord_bi'));
 
   // Payment Form State (used from All Invoices 'Record Pay')
   const [payRetailerId, setPayRetailerId] = useState<string>('');
@@ -430,43 +434,81 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
       ? currentUser?.id || ''
       : '';
 
+  // Pre-indexed O(1) lookup maps for render loops and handlers
+  const skuById = useMemo(() => new Map(skus.map((s) => [s.id, s])), [skus]);
+  const retailerById = useMemo(() => new Map(retailers.map((r) => [r.id, r])), [retailers]);
+  const distributorById = useMemo(() => new Map(rawDistributors.map((d) => [d.id, d])), [rawDistributors]);
+  const companyById = useMemo(() => new Map(companies.map((c) => [c.id, c])), [companies]);
+  const userById = useMemo(() => new Map((users || []).map((u) => [u.id, u])), [users]);
+  const orderById = useMemo(() => new Map(rawOrders.map((o) => [o.id, o])), [rawOrders]);
+
+  // Keep reference active for O(1) lookups without unused-variable warnings
+  void distributorById;
+  void companyById;
+  void orderById;
+
   // Orders taken by Commission Agents, Sales Reps & Distributors needing Billing Executive Verification
-  const pendingVerificationOrders = orders.filter((o) => {
-    const isVerified = ['VERIFIED', 'VERIFIED_BY_BILLING', 'CONFIRMED', 'READY_FOR_DISPATCH', 'APPROVED', 'PO_GENERATED', 'PUNCHED_TO_PRINCIPAL', 'PRINCIPAL_DISPATCHED'].includes(o.status) || Boolean(o.verified_at);
-    const isTerminated = ['CANCELLED', 'INVOICED', 'DISPATCHED', 'DELIVERED'].includes(o.status);
-    if (isVerified || isTerminated) return false;
-    if (activeRole === 'BILLING' || currentUser?.role === 'BILLING') {
-      return isOrderAssignedToBE(o, effectiveBEId, users, rawDistributors);
-    }
-    return true;
-  });
-
-  // Orders confirmed via Principal PO or Depot Stock Fast-Track (un-dispatched active queue)
-  const confirmedOrders = orders.filter(
-    (o) =>
-      !o.dispatched_at &&
-      (o.status === 'CONFIRMED' ||
-        o.status === 'READY_FOR_DISPATCH' ||
-        o.status === 'PUNCHED_TO_PRINCIPAL' ||
-        o.status === 'APPROVED')
-  );
-
-  // Orders ready for Final Invoicing (Strictly locked until status === 'DELIVERED')
-  const readyToInvoiceOrders = sortNewestFirst(
-    orders.filter((o) => {
-      if (o.status !== 'DELIVERED') return false;
-      if (activeRole === 'BILLING' || currentUser?.role === 'BILLING') {
+  const pendingVerificationOrders = useMemo(() => {
+    const postVerifiedSet = new Set([
+      'VERIFIED',
+      'VERIFIED_BY_BILLING',
+      'CONFIRMED',
+      'READY_FOR_DISPATCH',
+      'APPROVED',
+      'PO_GENERATED',
+      'PUNCHED_TO_PRINCIPAL',
+      'PRINCIPAL_DISPATCHED',
+    ]);
+    const terminatedSet = new Set(['CANCELLED', 'INVOICED', 'DISPATCHED', 'DELIVERED']);
+    const isBEScoped = activeRole === 'BILLING' || currentUser?.role === 'BILLING';
+    return orders.filter((o) => {
+      const isVerified = postVerifiedSet.has(o.status) || Boolean(o.verified_at);
+      const isTerminated = terminatedSet.has(o.status);
+      if (isVerified || isTerminated) return false;
+      if (isBEScoped) {
         return isOrderAssignedToBE(o, effectiveBEId, users, rawDistributors);
       }
       return true;
-    })
+    });
+  }, [orders, activeRole, currentUser?.role, effectiveBEId, users, rawDistributors]);
+
+  // Orders confirmed via Principal PO or Depot Stock Fast-Track (un-dispatched active queue)
+  const confirmedOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          !o.dispatched_at &&
+          (o.status === 'CONFIRMED' ||
+            o.status === 'READY_FOR_DISPATCH' ||
+            o.status === 'PUNCHED_TO_PRINCIPAL' ||
+            o.status === 'APPROVED')
+      ),
+    [orders]
   );
+
+  // Orders ready for Final Invoicing (Strictly locked until status === 'DELIVERED')
+  const readyToInvoiceOrders = useMemo(() => {
+    const isBEScoped = activeRole === 'BILLING' || currentUser?.role === 'BILLING';
+    return sortNewestFirst(
+      orders.filter((o) => {
+        if (o.status !== 'DELIVERED') return false;
+        if (isBEScoped) {
+          return isOrderAssignedToBE(o, effectiveBEId, users, rawDistributors);
+        }
+        return true;
+      })
+    );
+  }, [orders, activeRole, currentUser?.role, effectiveBEId, users, rawDistributors]);
 
   const totalReadyPages = Math.max(1, Math.ceil(readyToInvoiceOrders.length / readyOrdersPageSize));
   const safeReadyPage = Math.min(readyOrdersPage, totalReadyPages);
-  const paginatedReadyToInvoiceOrders = readyToInvoiceOrders.slice(
-    (safeReadyPage - 1) * readyOrdersPageSize,
-    safeReadyPage * readyOrdersPageSize
+  const paginatedReadyToInvoiceOrders = useMemo(
+    () =>
+      readyToInvoiceOrders.slice(
+        (safeReadyPage - 1) * readyOrdersPageSize,
+        safeReadyPage * readyOrdersPageSize
+      ),
+    [readyToInvoiceOrders, safeReadyPage, readyOrdersPageSize]
   );
 
   useEffect(() => {
@@ -476,19 +518,23 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
   }, [readyOrdersPage, totalReadyPages]);
 
   // Scope orders first by Dispatch Point & Principal Company filters (tenant-wide for Consolidated Dispatch Sheet)
-  const dpAndCompanyScopedOrders = rawOrders.filter((o) => {
-    if (dispatchPointFilter !== 'ALL' && !doesOrderBelongToDispatchPoint(o, dispatchPointFilter, companies, skus)) {
-      return false;
-    }
-    if (dispatchCompanyFilter !== 'ALL') {
-      const matchesOrderCompany =
-        o.company_id === dispatchCompanyFilter ||
-        (o.company_ids || []).includes(dispatchCompanyFilter) ||
-        (o.lines || []).some((l) => getEffectiveLineCompanyId(l, o, skus) === dispatchCompanyFilter);
-      if (!matchesOrderCompany) return false;
-    }
-    return true;
-  });
+  const dpAndCompanyScopedOrders = useMemo(
+    () =>
+      rawOrders.filter((o) => {
+        if (dispatchPointFilter !== 'ALL' && !doesOrderBelongToDispatchPoint(o, dispatchPointFilter, companies, skus)) {
+          return false;
+        }
+        if (dispatchCompanyFilter !== 'ALL') {
+          const matchesOrderCompany =
+            o.company_id === dispatchCompanyFilter ||
+            (o.company_ids || []).includes(dispatchCompanyFilter) ||
+            (o.lines || []).some((l) => getEffectiveLineCompanyId(l, o, skus) === dispatchCompanyFilter);
+          if (!matchesOrderCompany) return false;
+        }
+        return true;
+      }),
+    [rawOrders, dispatchPointFilter, dispatchCompanyFilter, companies, skus]
+  );
 
   // Strictly partition confirmed orders by selected Dispatch Batch Date (Tomorrow IST by default).
   // For past dates (< todayIST), reconstruct the full historical load sheet including DISPATCHED/DELIVERED/INVOICED orders.
@@ -498,36 +544,52 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
     dispatchedForDateOrders,
     isPastDate: isViewingPastDispatchDate,
     manifestOrders: dispatchManifestOrders,
-  } = getConsolidatedDispatchOrdersForDate({
-    orders: dpAndCompanyScopedOrders,
-    targetDate: dispatchDateFilter,
-    includeAlreadyDispatched: dispatchStatusScope === 'ALL_POST_PO',
-    dispatchAllocations,
-    stockLedger,
-    todayIST,
-  });
+  } = useMemo(
+    () =>
+      getConsolidatedDispatchOrdersForDate({
+        orders: dpAndCompanyScopedOrders,
+        targetDate: dispatchDateFilter,
+        includeAlreadyDispatched: dispatchStatusScope === 'ALL_POST_PO',
+        dispatchAllocations,
+        stockLedger,
+        todayIST,
+      }),
+    [dpAndCompanyScopedOrders, dispatchDateFilter, dispatchStatusScope, dispatchAllocations, stockLedger, todayIST]
+  );
 
   // Compute DP-segregated SKU-vs-Party Matrices (each DP strictly pulls only SKUs from its mapped Principal Companies)
-  const activeMatrixDispatchPointIds = dispatchPointFilter !== 'ALL'
-    ? [dispatchPointFilter]
-    : [...dispatchPoints.map((dp) => dp.id), UNMAPPED_DISPATCH_POINT_ID];
+  const activeMatrixDispatchPointIds = useMemo(
+    () =>
+      dispatchPointFilter !== 'ALL'
+        ? [dispatchPointFilter]
+        : [...dispatchPoints.map((dp) => dp.id), UNMAPPED_DISPATCH_POINT_ID],
+    [dispatchPointFilter, dispatchPoints]
+  );
 
-  const scopedCompaniesForMatrix = dispatchCompanyFilter === 'ALL'
-    ? companies
-    : companies.filter((c) => c.id === dispatchCompanyFilter);
+  const scopedCompaniesForMatrix = useMemo(
+    () =>
+      dispatchCompanyFilter === 'ALL'
+        ? companies
+        : companies.filter((c) => c.id === dispatchCompanyFilter),
+    [dispatchCompanyFilter, companies]
+  );
 
-  const dispatchPointMatrices = activeMatrixDispatchPointIds
-    .map((dpId) =>
-      buildDispatchSkuPartyMatrix(
-        dispatchManifestOrders,
-        dpId,
-        scopedCompaniesForMatrix,
-        skus,
-        users,
-        dispatchPoints
-      )
-    )
-    .filter((m) => m.rows.length > 0 || dispatchPointFilter !== 'ALL');
+  const dispatchPointMatrices = useMemo(
+    () =>
+      activeMatrixDispatchPointIds
+        .map((dpId) =>
+          buildDispatchSkuPartyMatrix(
+            dispatchManifestOrders,
+            dpId,
+            scopedCompaniesForMatrix,
+            skus,
+            users,
+            dispatchPoints
+          )
+        )
+        .filter((m) => m.rows.length > 0 || dispatchPointFilter !== 'ALL'),
+    [activeMatrixDispatchPointIds, dispatchManifestOrders, scopedCompaniesForMatrix, skus, users, dispatchPoints, dispatchPointFilter]
+  );
 
   const downloadCsvFile = (csvContent: string, filename: string) => {
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -1641,6 +1703,9 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
 
   // Open Punch Order Modal
   const handleOpenPunchOrder = () => {
+    punchSubmitLockRef.current = false;
+    setIsPunchSubmitting(false);
+    punchClientRequestIdRef.current = generateClientRequestId('ord_bi');
     const firstRetId = retailers[0]?.id || partyCreditRecords[0]?.id || '';
     const firstComp = companies[0];
     const compSkus = firstComp ? skus.filter((s) => s.company_id === firstComp.id) : skus;
@@ -1656,93 +1721,104 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
   // Submit Punch Store Order
   const handleCreatePunchOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentUser?.id) {
-      showBillingBanner('error', 'Authentication required: Please sign in before punching an order.');
-      return;
-    }
-    const retObj = retailers.find((r) => r.id === punchRetailerId);
-    const partyObj = partyCreditRecords.find((p) => p.id === punchRetailerId || p.matchIds.includes(punchRetailerId));
-    const resolvedParty = retObj
-      ? { id: retObj.id, name: retObj.name, channel: retObj.channel || 'GT', beat_name: retObj.beat_name || 'Central Beat', commission_agent_id: (retObj as any).commission_agent_id }
-      : partyObj
-        ? { id: partyObj.id, name: partyObj.name, channel: partyObj.category === 'DISTRIBUTOR' ? 'DISTRIBUTOR' as const : 'GT' as const, beat_name: partyObj.routeOrLocation || 'Central Beat', commission_agent_id: partyObj.linkedUserId }
-        : null;
-    const targetSku = skus.find((s) => s.id === punchSkuId) || skus[0];
-    if (!resolvedParty || !targetSku) return;
+    if (punchSubmitLockRef.current) return;
+    punchSubmitLockRef.current = true;
+    setIsPunchSubmitting(true);
 
-    const qty = Math.max(1, Number(punchQty) || 1);
-    const rate = Math.max(0, Number(punchUnitPrice) || targetSku.selling_price);
-    if (!isCreditNoteApprover && rate < targetSku.selling_price) {
-      showBillingBanner(
-        'error',
-        `Price Reduction Blocked: Billing Executives cannot punch orders below SKU billing rate (₹${targetSku.selling_price}). Issue a Credit Note discount after invoicing so it routes for Admin / Sub-Admin approval.`
+    try {
+      if (!currentUser?.id) {
+        showBillingBanner('error', 'Authentication required: Please sign in before punching an order.');
+        return;
+      }
+      const retObj = retailerById.get(punchRetailerId);
+      const partyObj = partyCreditRecords.find((p) => p.id === punchRetailerId || p.matchIds.includes(punchRetailerId));
+      const resolvedParty = retObj
+        ? { id: retObj.id, name: retObj.name, channel: retObj.channel || 'GT', beat_name: retObj.beat_name || 'Central Beat', commission_agent_id: (retObj as any).commission_agent_id }
+        : partyObj
+          ? { id: partyObj.id, name: partyObj.name, channel: partyObj.category === 'DISTRIBUTOR' ? 'DISTRIBUTOR' as const : 'GT' as const, beat_name: partyObj.routeOrLocation || 'Central Beat', commission_agent_id: partyObj.linkedUserId }
+          : null;
+      const targetSku = skuById.get(punchSkuId) || skus[0];
+      if (!resolvedParty || !targetSku) return;
+
+      const qty = Math.max(1, Number(punchQty) || 1);
+      const rate = Math.max(0, Number(punchUnitPrice) || targetSku.selling_price);
+      if (!isCreditNoteApprover && rate < targetSku.selling_price) {
+        showBillingBanner(
+          'error',
+          `Price Reduction Blocked: Billing Executives cannot punch orders below SKU billing rate (₹${targetSku.selling_price}). Issue a Credit Note discount after invoicing so it routes for Admin / Sub-Admin approval.`
+        );
+        return;
+      }
+
+      const landing = targetSku.landing_price;
+      const isBelow = rate < landing;
+      const lineTotal = qty * rate;
+
+      const orderId = `ord_punch_${Date.now()}`;
+      const inclusive = recalculateOrderInclusiveTax(
+        [
+          {
+            id: `ol_punch_${Date.now()}_1`,
+            tenant_id: activeTenant.id,
+            order_id: orderId,
+            sku_id: targetSku.id,
+            sku_name: targetSku.name,
+            quantity: qty,
+            verified_quantity: qty,
+            unit_price: rate,
+            landing_price: landing,
+            total: lineTotal,
+            is_below_cost: isBelow,
+            expected_claim_total: isBelow ? (landing - rate) * qty : 0,
+          },
+        ],
+        skus,
+        { useVerifiedQty: false }
       );
-      return;
+
+      const sequentialOrderNumber = await fetchNextSequentialDocNumber('ORD');
+      const resolvedCfsId =
+        resolvedParty.commission_agent_id ||
+        users?.find((u) => u.role === 'COMMISSION_AGENT')?.id ||
+        null;
+      const newOrder: Order = {
+        id: orderId,
+        tenant_id: activeTenant.id,
+        order_number: sequentialOrderNumber,
+        client_request_id: punchClientRequestIdRef.current,
+        channel: resolvedParty.channel,
+        company_id: targetSku.company_id,
+        retailer_id: resolvedParty.id,
+        retailer_name_raw: resolvedParty.name,
+        beat_name: resolvedParty.beat_name,
+        dispatch_point_id: resolveDispatchPointIdForCompany(targetSku.company_id, companies, dispatchPoints),
+        created_by_user_id: currentUser.id,
+        commission_agent_id: resolvedCfsId,
+        commission_agent_name: resolvedCfsId
+          ? (userById.get(resolvedCfsId)?.name || 'Commission Agent')
+          : undefined,
+        order_date: new Date().toISOString(),
+        delivery_date: new Date(Date.now() + 86400000).toISOString(),
+        status: 'PUNCHED',
+        total_amount: inclusive.totalAmount,
+        total_payable: inclusive.totalAmount,
+        tax_amount: inclusive.taxAmount,
+        gst_amount: inclusive.taxAmount,
+        taxable_subtotal: inclusive.taxableSubtotal,
+        gross_subtotal: inclusive.taxableSubtotal,
+        is_tax_inclusive: true,
+        has_below_cost_lines: isBelow,
+        lines: inclusive.lines,
+      };
+
+      addOrder(newOrder);
+      punchClientRequestIdRef.current = generateClientRequestId('ord_bi');
+      setIsPunchOrderOpen(false);
+      showBillingBanner('success', `New Store Order ${newOrder.order_number} punched for ${resolvedParty.name} & added to Billing Queue.`);
+    } finally {
+      punchSubmitLockRef.current = false;
+      setIsPunchSubmitting(false);
     }
-
-    const landing = targetSku.landing_price;
-    const isBelow = rate < landing;
-    const lineTotal = qty * rate;
-
-    const orderId = `ord_punch_${Date.now()}`;
-    const inclusive = recalculateOrderInclusiveTax(
-      [
-        {
-          id: `ol_punch_${Date.now()}_1`,
-          tenant_id: activeTenant.id,
-          order_id: orderId,
-          sku_id: targetSku.id,
-          sku_name: targetSku.name,
-          quantity: qty,
-          verified_quantity: qty,
-          unit_price: rate,
-          landing_price: landing,
-          total: lineTotal,
-          is_below_cost: isBelow,
-          expected_claim_total: isBelow ? (landing - rate) * qty : 0,
-        },
-      ],
-      skus,
-      { useVerifiedQty: false }
-    );
-
-    const sequentialOrderNumber = await fetchNextSequentialDocNumber('ORD');
-    const resolvedCfsId =
-      resolvedParty.commission_agent_id ||
-      users?.find((u) => u.role === 'COMMISSION_AGENT')?.id ||
-      null;
-    const newOrder: Order = {
-      id: orderId,
-      tenant_id: activeTenant.id,
-      order_number: sequentialOrderNumber,
-      channel: resolvedParty.channel,
-      company_id: targetSku.company_id,
-      retailer_id: resolvedParty.id,
-      retailer_name_raw: resolvedParty.name,
-      beat_name: resolvedParty.beat_name,
-      dispatch_point_id: resolveDispatchPointIdForCompany(targetSku.company_id, companies, dispatchPoints),
-      created_by_user_id: currentUser.id,
-      commission_agent_id: resolvedCfsId,
-      commission_agent_name: resolvedCfsId
-        ? (users?.find((u) => u.id === resolvedCfsId)?.name || 'Commission Agent')
-        : undefined,
-      order_date: new Date().toISOString(),
-      delivery_date: new Date(Date.now() + 86400000).toISOString(),
-      status: 'PUNCHED',
-      total_amount: inclusive.totalAmount,
-      total_payable: inclusive.totalAmount,
-      tax_amount: inclusive.taxAmount,
-      gst_amount: inclusive.taxAmount,
-      taxable_subtotal: inclusive.taxableSubtotal,
-      gross_subtotal: inclusive.taxableSubtotal,
-      is_tax_inclusive: true,
-      has_below_cost_lines: isBelow,
-      lines: inclusive.lines,
-    };
-
-    addOrder(newOrder);
-    setIsPunchOrderOpen(false);
-    showBillingBanner('success', `New Store Order ${newOrder.order_number} punched for ${resolvedParty.name} & added to Billing Queue.`);
   };
 
   return (
@@ -4268,9 +4344,10 @@ export const BillingInvoicing: React.FC<BillingInvoicingProps> = ({
                 </button>
                 <button
                   type="submit"
+                  disabled={isPunchSubmitting}
                   className={THEME_CLASSES.buttonPrimary}
                 >
-                  Punch Order to Queue
+                  {isPunchSubmitting ? 'Punching Order...' : 'Punch Order to Queue'}
                 </button>
               </div>
             </form>

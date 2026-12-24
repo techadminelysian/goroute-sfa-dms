@@ -4,6 +4,7 @@ import {
   getDocs,
   getDoc,
   setDoc,
+  updateDoc,
   deleteDoc,
   writeBatch,
   runTransaction,
@@ -1210,9 +1211,13 @@ export const publishUserAccountSummaryToFirestore = async (
       ...(extraUserFields || {}),
       account_summary: accountSummary,
     });
-    await setDoc(docRef, payload, { merge: true });
+    await updateDoc(docRef, payload);
     return true;
-  } catch (error) {
+  } catch (error: any) {
+    const code = String(error?.code || '').toLowerCase();
+    if (code === 'not-found' || String(error?.message || '').includes('No document to update')) {
+      return false;
+    }
     handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.USERS}/${userDocId}`);
     return false;
   }
@@ -1341,13 +1346,23 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
   if (!db) return () => {};
 
   const unsubscribes: Unsubscribe[] = [];
+  const createSnapshotGuard = () => {
+    let seenInitial = false;
+    return (snapshot: { docChanges: () => unknown[] }) => {
+      if (seenInitial && snapshot.docChanges().length === 0) return false;
+      seenInitial = true;
+      return true;
+    };
+  };
 
   try {
     // Tenants
+    const shouldProcessTenants = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.TENANTS),
         (snapshot) => {
+          if (!shouldProcessTenants(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({ tenants: snapshot.docs.map((d) => d.data() as Tenant) });
           }
@@ -1359,10 +1374,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Companies
+    const shouldProcessCompanies = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.COMPANIES),
         (snapshot) => {
+          if (!shouldProcessCompanies(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({ companies: snapshot.docs.map((d) => normalizeFirestoreCompany(d.id, d.data())) });
           }
@@ -1374,10 +1391,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Dispatch Points / Hubs
+    const shouldProcessDps = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.DISPATCH_POINTS),
         (snapshot) => {
+          if (!shouldProcessDps(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({
               dispatchPoints: snapshot.docs.map((d) => normalizeDispatchPoint(d.data(), d.id)),
@@ -1391,10 +1410,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // SKUs
+    const shouldProcessSkus = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.SKUS),
         (snapshot) => {
+          if (!shouldProcessSkus(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({ skus: snapshot.docs.map((d) => d.data() as SKU) });
           }
@@ -1406,10 +1427,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Beats
+    const shouldProcessBeats = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.BEATS),
         (snapshot) => {
+          if (!shouldProcessBeats(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({ beats: snapshot.docs.map((d) => d.data() as Beat) });
           }
@@ -1421,10 +1444,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Retailers
+    const shouldProcessRetailers = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.RETAILERS),
         (snapshot) => {
+          if (!shouldProcessRetailers(snapshot)) return;
           if (!snapshot.empty) {
             const nextRetailers = snapshot.docs.map((d) => d.data() as Retailer);
             cachedLookupRetailers = nextRetailers;
@@ -1438,10 +1463,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Distributors & Institutions
+    const shouldProcessDistributors = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.DISTRIBUTORS),
         (snapshot) => {
+          if (!shouldProcessDistributors(snapshot)) return;
           if (!snapshot.empty) {
             const nextDistributors = snapshot.docs.map((d) => d.data() as DistributorInstitution);
             cachedLookupDistributors = nextDistributors;
@@ -1455,10 +1482,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Orders
+    const shouldProcessOrders = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.ORDERS),
         (snapshot) => {
+          if (!shouldProcessOrders(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({
               orders: deduplicateOrders(
@@ -1476,10 +1505,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Inward Receipts (PO Inward Manifests)
+    const shouldProcessInwardReceipts = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.INWARD_RECEIPTS),
         (snapshot) => {
+          if (!shouldProcessInwardReceipts(snapshot)) return;
           onDataUpdate({
             inwardReceipts: snapshot.docs.map((d) => normalizeInwardReceipt(d.id, d.data())),
           });
@@ -1491,10 +1522,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Dispatch Allocations (D+1 Dispatch Batches)
+    const shouldProcessDispatchAllocations = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.DISPATCH_ALLOCATIONS),
         (snapshot) => {
+          if (!shouldProcessDispatchAllocations(snapshot)) return;
           onDataUpdate({
             dispatchAllocations: snapshot.docs.map((d) => normalizeDispatchAllocation(d.id, d.data())),
           });
@@ -1506,10 +1539,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Closing Stock Transfers (Spoke -> Central Warehouse)
+    const shouldProcessStockTransfers = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.STOCK_TRANSFERS),
         (snapshot) => {
+          if (!shouldProcessStockTransfers(snapshot)) return;
           onDataUpdate({
             stockTransfers: snapshot.docs.map((d) => normalizeStockTransfer(d.id, d.data())),
           });
@@ -1521,10 +1556,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Stock Ledger
+    const shouldProcessStockLedger = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.STOCK_LEDGER),
         (snapshot) => {
+          if (!shouldProcessStockLedger(snapshot)) return;
           onDataUpdate({
             stockLedger: snapshot.docs.map((d) => normalizeFirestoreStockLedgerEntry(d.id, d.data())),
           });
@@ -1536,10 +1573,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Returnable Asset Ledger (Crates)
+    const shouldProcessAssetLedger = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.RETURNABLE_ASSET_LEDGER),
         (snapshot) => {
+          if (!shouldProcessAssetLedger(snapshot)) return;
           onDataUpdate({
             returnableAssetLedger: snapshot.docs.map((d) => ({
               ...(d.data() as ReturnableAssetLedgerEntry),
@@ -1554,10 +1593,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Dispatcher Typo Correction Requests
+    const shouldProcessStockCorrections = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.STOCK_CORRECTION_REQUESTS),
         (snapshot) => {
+          if (!shouldProcessStockCorrections(snapshot)) return;
           onDataUpdate({
             stockCorrectionRequests: snapshot.docs.map((d) =>
               normalizeStockCorrectionRequest(d.id, d.data())
@@ -1571,10 +1612,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Invoices
+    const shouldProcessInvoices = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.INVOICES),
         (snapshot) => {
+          if (!shouldProcessInvoices(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({
               invoices: snapshot.docs.map((d) => normalizeFirestoreInvoice(d.id, d.data())),
@@ -1588,10 +1631,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Claims
+    const shouldProcessClaims = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.CLAIMS),
         (snapshot) => {
+          if (!shouldProcessClaims(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({ claims: snapshot.docs.map((d) => d.data() as Claim) });
           }
@@ -1603,10 +1648,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Payments
+    const shouldProcessPayments = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.PAYMENTS),
         (snapshot) => {
+          if (!shouldProcessPayments(snapshot)) return;
           const nextPayments = snapshot.docs.map((d) => normalizeFirestorePayment(d.id, d.data()));
           cachedLookupPayments = nextPayments;
           onDataUpdate({ payments: nextPayments });
@@ -1618,10 +1665,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Party Ledger
+    const shouldProcessPartyLedger = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.PARTY_LEDGER),
         (snapshot) => {
+          if (!shouldProcessPartyLedger(snapshot)) return;
           const reconciled = reconcileAndDeduplicatePartyLedgerEntries({
             entries: snapshot.docs.map((d) => ({
               docId: d.id,
@@ -1644,10 +1693,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // CFS Margin Ledger
+    const shouldProcessCfsMarginLedger = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.CFS_MARGIN_LEDGER),
         (snapshot) => {
+          if (!shouldProcessCfsMarginLedger(snapshot)) return;
           onDataUpdate({
             cfsMarginLedger: deduplicateCfsMarginLedger(
               snapshot.docs.map((d) => normalizeCfsMarginLedgerEntry(d.id, d.data()))
@@ -1661,10 +1712,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // CFS Margin Payout Requests
+    const shouldProcessMarginPayouts = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.MARGIN_PAYOUT_REQUESTS),
         (snapshot) => {
+          if (!shouldProcessMarginPayouts(snapshot)) return;
           onDataUpdate({
             marginPayoutRequests: snapshot.docs.map((d) => normalizeMarginPayoutRequest(d.id, d.data())),
           });
@@ -1676,10 +1729,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Credit Note & Discount Approval Requests
+    const shouldProcessCreditNotes = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.CREDIT_NOTE_REQUESTS),
         (snapshot) => {
+          if (!shouldProcessCreditNotes(snapshot)) return;
           onDataUpdate({
             creditNoteRequests: snapshot.docs.map((d) =>
               normalizeFirestoreCreditNoteRequest(d.id, d.data())
@@ -1693,10 +1748,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Sales Rep Remittance Ledger
+    const shouldProcessRemittances = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.SALES_REP_REMITTANCE_LEDGER),
         (snapshot) => {
+          if (!shouldProcessRemittances(snapshot)) return;
           onDataUpdate({
             salesRepRemittanceLedger: deduplicateSalesRepRemittanceLedger(
               snapshot.docs.map((d) => ({
@@ -1713,10 +1770,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Workflow Notifications
+    const shouldProcessNotifications = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.WORKFLOW_NOTIFICATIONS),
         (snapshot) => {
+          if (!shouldProcessNotifications(snapshot)) return;
           if (!snapshot.empty) {
             onDataUpdate({
               workflowNotifications: snapshot.docs.map((d) => ({
@@ -1733,10 +1792,12 @@ export const subscribeToAllCollections = (onDataUpdate: (data: Partial<Firestore
     );
 
     // Users
+    const shouldProcessUsers = createSnapshotGuard();
     unsubscribes.push(
       onSnapshot(
         collection(db, COLLECTIONS.USERS),
         (snapshot) => {
+          if (!shouldProcessUsers(snapshot)) return;
           const { users: nextUsers } = backfillMissingUserCodes(
             snapshot.docs.map((d) => normalizeFirestoreUser(d.id, d.data()))
           );
@@ -2478,7 +2539,7 @@ export const deduplicateAndSyncCfsMarginLedgerInFirestore = async (params?: {
             remaining_credit: summary.available_credit,
             credit_limit: summary.credit_limit,
           };
-          batch.set(doc(db, COLLECTIONS.USERS, docId), stripUndefined(userPatch), { merge: true });
+          batch.update(doc(db, COLLECTIONS.USERS, docId), stripUndefined(userPatch));
           updatedUsersMap.set(cfsUser.id, { ...cfsUser, ...userPatch });
           updatedUsersCount += 1;
         });

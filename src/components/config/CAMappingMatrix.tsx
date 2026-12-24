@@ -33,14 +33,15 @@ export const CAMappingMatrix: React.FC = () => {
     users,
     distributors = [],
     beats = [],
-    updateUser,
     updateDistributor,
     updateCAAssignments,
     currentUser,
     activeRole
   } = useAppStore();
 
-  const isAdmin = currentUser ? currentUser.role === 'ADMIN' : activeRole === 'ADMIN';
+  const isAdmin = currentUser
+    ? currentUser.role === 'ADMIN' || currentUser.role === 'SUB_ADMIN'
+    : activeRole === 'ADMIN' || activeRole === 'SUB_ADMIN';
 
   const billingExecutives = useMemo(
     () => users.filter((u) => u.role === 'BILLING'),
@@ -150,6 +151,7 @@ export const CAMappingMatrix: React.FC = () => {
   const [bulkBE, setBulkBE] = useState<string>('');
   const [bulkFeedback, setBulkFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [savedRowId, setSavedRowId] = useState<string | null>(null);
+  const [isBulkSaving, setIsBulkSaving] = useState(false);
 
   const filteredRaisers = useMemo(() => {
     return allRaisers.filter((item) => {
@@ -186,17 +188,25 @@ export const CAMappingMatrix: React.FC = () => {
     return { total, fullyMapped, unmappedBE, caCount, seCount, distCount };
   }, [allRaisers]);
 
-  const handleSingleBEChange = (item: UnifiedRaiserItem, beId: string) => {
-    if (item.is_distributor_client) {
-      updateDistributor(item.id, { billing_executive_id: beId || null });
-    } else {
-      updateUser(item.id, { billing_executive_id: beId || null, dispatch_point_id: null });
+  const handleSingleBEChange = async (item: UnifiedRaiserItem, beId: string) => {
+    setBulkFeedback(null);
+    const res = item.is_distributor_client
+      ? await updateDistributor(item.id, { billing_executive_id: beId || null })
+      : await updateCAAssignments([item.id], beId || null, null);
+
+    if (!res.success) {
+      setBulkFeedback({
+        type: 'error',
+        text: res.error || `Failed to update Billing Executive for ${item.name}.`,
+      });
+      return;
     }
+
     setSavedRowId(item.id);
     setTimeout(() => setSavedRowId(null), 1800);
   };
 
-  const handleApplyBulkMapping = () => {
+  const handleApplyBulkMapping = async () => {
     if (selectedRaiserIds.length === 0) {
       setBulkFeedback({ type: 'error', text: 'Please select at least one Order Raiser (CFS / SE / Distributor).' });
       return;
@@ -207,9 +217,20 @@ export const CAMappingMatrix: React.FC = () => {
       return;
     }
 
-    updateCAAssignments(selectedRaiserIds, bulkBE, null);
-
+    setIsBulkSaving(true);
+    setBulkFeedback(null);
     const count = selectedRaiserIds.length;
+    const res = await updateCAAssignments(selectedRaiserIds, bulkBE, null);
+    setIsBulkSaving(false);
+
+    if (!res.success) {
+      setBulkFeedback({
+        type: 'error',
+        text: res.error || 'Failed to update Order Raiser assignments. Changes were rolled back.',
+      });
+      return;
+    }
+
     setBulkFeedback({
       type: 'success',
       text: `Successfully updated ${count} Order Raiser(s) to designated Billing Executive!`
@@ -307,7 +328,7 @@ export const CAMappingMatrix: React.FC = () => {
                   bulkFeedback.type === 'success' ? 'text-success-fg' : 'text-destructive-fg'
                 }`}
               >
-                <CheckCircle2 size={14} />
+                {bulkFeedback.type === 'success' ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
                 {bulkFeedback.text}
               </span>
             )}
@@ -336,11 +357,11 @@ export const CAMappingMatrix: React.FC = () => {
               <button
                 type="button"
                 onClick={handleApplyBulkMapping}
-                disabled={selectedRaiserIds.length === 0 || !bulkBE}
+                disabled={selectedRaiserIds.length === 0 || !bulkBE || isBulkSaving}
                 className={`${THEME_CLASSES.buttonPrimary} w-full py-2`}
               >
                 <Check size={14} />
-                <span>Apply to {selectedRaiserIds.length} Selected</span>
+                <span>{isBulkSaving ? 'Saving...' : `Apply to ${selectedRaiserIds.length} Selected`}</span>
               </button>
             </div>
           </div>

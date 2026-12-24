@@ -119,6 +119,9 @@ import {
   resolveDispatchPointForPO,
 } from '../utils/dispatcherSync';
 import {
+  findDuplicateOrders,
+} from '../utils/orderIdempotency';
+import {
   CratePartyType,
   applyDispatchPointCrateDelta,
   buildCrateMovementResult,
@@ -501,8 +504,17 @@ const subscribeToStore = (listener: () => void) => {
 
 const getStoreSnapshot = () => storeVersion;
 
-const persist = () => {
-  storeVersion++;
+const LOCAL_STORAGE_PERSIST_DEBOUNCE_MS = 250;
+let notifyScheduled = false;
+let localStoragePersistTimer: ReturnType<typeof setTimeout> | null = null;
+let hasPendingLocalStoragePersist = false;
+
+const writeLocalStoragePrefsNow = () => {
+  hasPendingLocalStoragePersist = false;
+  if (localStoragePersistTimer !== null) {
+    clearTimeout(localStoragePersistTimer);
+    localStoragePersistTimer = null;
+  }
   try {
     const safePrefs = {
       activeTenantId: memoryStore.activeTenantId,
@@ -516,7 +528,52 @@ const persist = () => {
   } catch (e) {
     console.error('Failed to persist store preferences', e);
   }
-  listeners.forEach((listener) => listener());
+};
+
+const scheduleLocalStoragePersist = () => {
+  hasPendingLocalStoragePersist = true;
+  if (localStoragePersistTimer !== null) {
+    clearTimeout(localStoragePersistTimer);
+  }
+  localStoragePersistTimer = setTimeout(() => {
+    writeLocalStoragePrefsNow();
+  }, LOCAL_STORAGE_PERSIST_DEBOUNCE_MS);
+};
+
+const scheduleNotifyListeners = () => {
+  if (notifyScheduled) return;
+  notifyScheduled = true;
+  const flushNotify = () => {
+    notifyScheduled = false;
+    listeners.forEach((listener) => listener());
+  };
+  if (typeof queueMicrotask === 'function') {
+    queueMicrotask(flushNotify);
+  } else {
+    Promise.resolve().then(flushNotify);
+  }
+};
+
+if (typeof window !== 'undefined') {
+  const flushPendingPrefs = () => {
+    if (hasPendingLocalStoragePersist) {
+      writeLocalStoragePrefsNow();
+    }
+  };
+  window.addEventListener('beforeunload', flushPendingPrefs);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingPrefs();
+      }
+    });
+  }
+}
+
+const persist = () => {
+  storeVersion++;
+  scheduleLocalStoragePersist();
+  scheduleNotifyListeners();
 };
 
 // Background Firestore Initializer & Real-time Live Synchronizer
@@ -650,7 +707,10 @@ export const initFirestoreIntegration = async (forceRefetch = false) => {
           memoryStore.users = backfilledUsers.map((u) => sanitizeUserForClient(u));
           if (backfilledChangedUsers.length > 0 && isFirebaseConfigured()) {
             backfilledChangedUsers.forEach((u) => {
-              saveRecordToFirestore(COLLECTIONS.USERS, u.firestore_doc_id || u.id, { user_code: u.user_code });
+              saveRecordToFirestore(COLLECTIONS.USERS, u.firestore_doc_id || u.id, {
+                tenant_id: u.tenant_id || memoryStore.activeTenantId,
+                user_code: u.user_code,
+              });
             });
           }
         }
@@ -950,6 +1010,8 @@ export const calculateRetailerOutstanding = (
  * (verified_by, verified_by_user_id, approved_by, invoiced_by, created_by_user_id,
  * stockLedger entries, or audit_trail logs).
  */
+type SyncPersistenceOutcome = { label: string; ok: boolean; error?: string };
+
 const syncDeskOwnershipForParties = (
   partyIds: string[],
   rawNewBeId: string | null,
@@ -959,9 +1021,10 @@ const syncDeskOwnershipForParties = (
     persistUserIds?: Set<string>;
     persistDistIds?: Set<string>;
   }
-) => {
+): Array<Promise<SyncPersistenceOutcome>> => {
+  const syncTasks: Array<Promise<SyncPersistenceOutcome>> = [];
   const cleanPartyIds = partyIds.filter((v): v is string => Boolean(v && String(v).trim()));
-  if (cleanPartyIds.length === 0) return;
+  if (cleanPartyIds.length === 0) return syncTasks;
 
   const normalizedBeId = rawNewBeId ? resolveEffectiveBEId(rawNewBeId, memoryStore.users || []) || rawNewBeId : null;
   const partyMatchSet = new Set<string>();
@@ -1040,23 +1103,52 @@ const syncDeskOwnershipForParties = (
     });
 
     updatedUsersForSync.forEach((updatedUser) => {
+      const userTenantId = updatedUser.tenant_id || memoryStore.activeTenantId;
       if (isFirebaseConfigured()) {
-        saveRecordToFirestore(
-          COLLECTIONS.USERS,
-          updatedUser.firestore_doc_id || updatedUser.id,
-          { billing_executive_id: normalizedBeId }
+        syncTasks.push(
+          saveRecordToFirestore(
+            COLLECTIONS.USERS,
+            updatedUser.firestore_doc_id || updatedUser.id,
+            {
+              tenant_id: userTenantId,
+              billing_executive_id: normalizedBeId,
+            }
+          ).then((ok) => ({
+            label: `Firestore users/${updatedUser.id}`,
+            ok,
+            error: ok ? undefined : `Failed to update Firestore user ${updatedUser.name || updatedUser.id}.`,
+          }))
         );
       }
-      fetch(`/api/users/${encodeURIComponent(updatedUser.id)}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
-        },
-        body: JSON.stringify({ billing_executive_id: normalizedBeId }),
-      }).catch((err) => {
-        console.warn('[DB SYNC] Failed to sync linked user BE desk:', updatedUser.id, err);
-      });
+      if (activeToken) {
+        syncTasks.push(
+          fetch(`/api/users/${encodeURIComponent(updatedUser.id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeToken}`,
+            },
+            body: JSON.stringify({ billing_executive_id: normalizedBeId }),
+          })
+            .then(async (res) => {
+              if (!res.ok) {
+                const body = await res.json().catch(() => null);
+                const msg = body?.error || `HTTP ${res.status} updating user ${updatedUser.name || updatedUser.id}.`;
+                console.warn('[DB SYNC] Failed to sync linked user BE desk:', updatedUser.id, msg);
+                return { label: `API users/${updatedUser.id}`, ok: false, error: msg };
+              }
+              return { label: `API users/${updatedUser.id}`, ok: true };
+            })
+            .catch((err) => {
+              console.warn('[DB SYNC] Failed to sync linked user BE desk:', updatedUser.id, err);
+              return {
+                label: `API users/${updatedUser.id}`,
+                ok: false,
+                error: err instanceof Error ? err.message : `Network error updating user ${updatedUser.id}.`,
+              };
+            })
+        );
+      }
     });
   }
 
@@ -1075,13 +1167,50 @@ const syncDeskOwnershipForParties = (
       return d;
     });
 
-    if (isFirebaseConfigured()) {
-      updatedDistsForSync.forEach((d) => {
-        saveRecordToFirestore(COLLECTIONS.DISTRIBUTORS, d.id, {
-          billing_executive_id: normalizedBeId,
-        });
-      });
-    }
+    updatedDistsForSync.forEach((d) => {
+      const distTenantId = d.tenant_id || memoryStore.activeTenantId;
+      if (isFirebaseConfigured()) {
+        syncTasks.push(
+          saveRecordToFirestore(COLLECTIONS.DISTRIBUTORS, d.id, {
+            tenant_id: distTenantId,
+            billing_executive_id: normalizedBeId,
+          }).then((ok) => ({
+            label: `Firestore distributors/${d.id}`,
+            ok,
+            error: ok ? undefined : `Failed to update Firestore distributor ${d.name || d.id}.`,
+          }))
+        );
+      }
+      if (activeToken) {
+        syncTasks.push(
+          fetch(`/api/distributors/${encodeURIComponent(d.id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeToken}`,
+            },
+            body: JSON.stringify({ billing_executive_id: normalizedBeId }),
+          })
+            .then(async (res) => {
+              if (!res.ok) {
+                const body = await res.json().catch(() => null);
+                const msg = body?.error || `HTTP ${res.status} updating distributor ${d.name || d.id}.`;
+                console.warn('[DB SYNC] Failed to sync linked distributor BE desk:', d.id, msg);
+                return { label: `API distributors/${d.id}`, ok: false, error: msg };
+              }
+              return { label: `API distributors/${d.id}`, ok: true };
+            })
+            .catch((err) => {
+              console.warn('[DB SYNC] Failed to sync linked distributor BE desk:', d.id, err);
+              return {
+                label: `API distributors/${d.id}`,
+                ok: false,
+                error: err instanceof Error ? err.message : `Network error updating distributor ${d.id}.`,
+              };
+            })
+        );
+      }
+    });
   }
 
   // 3. Update ONLY `billing_executive_id` on matching non-cancelled orders (audit fields untouched)
@@ -1106,9 +1235,16 @@ const syncDeskOwnershipForParties = (
 
   if (isFirebaseConfigured() && changedOrders.length > 0) {
     changedOrders.forEach((ord) => {
-      saveRecordToFirestore(COLLECTIONS.ORDERS, ord.firestore_doc_id || ord.id, {
-        billing_executive_id: normalizedBeId,
-      });
+      syncTasks.push(
+        saveRecordToFirestore(COLLECTIONS.ORDERS, ord.firestore_doc_id || ord.id, {
+          tenant_id: ord.tenant_id || memoryStore.activeTenantId,
+          billing_executive_id: normalizedBeId,
+        }).then((ok) => ({
+          label: `Firestore orders/${ord.id}`,
+          ok,
+          error: ok ? undefined : `Failed to update Firestore order ${ord.order_number || ord.id}.`,
+        }))
+      );
     });
   }
 
@@ -1130,11 +1266,20 @@ const syncDeskOwnershipForParties = (
 
   if (isFirebaseConfigured() && changedAllocations.length > 0) {
     changedAllocations.forEach((alloc) => {
-      saveRecordToFirestore(COLLECTIONS.DISPATCH_ALLOCATIONS, alloc.id, {
-        billing_executive_id: normalizedBeId,
-      });
+      syncTasks.push(
+        saveRecordToFirestore(COLLECTIONS.DISPATCH_ALLOCATIONS, alloc.id, {
+          tenant_id: alloc.tenant_id || memoryStore.activeTenantId,
+          billing_executive_id: normalizedBeId,
+        }).then((ok) => ({
+          label: `Firestore dispatch_allocations/${alloc.id}`,
+          ok,
+          error: ok ? undefined : `Failed to update Firestore dispatch allocation ${alloc.id}.`,
+        }))
+      );
     });
   }
+
+  return syncTasks;
 };
 
 const buildAccountSummaryInStore = (user: User, nowIso?: string) => {
@@ -1204,7 +1349,10 @@ const publishAccountSummaryForUserIds = (
       publishUserAccountSummaryToFirestore(
         u.firestore_doc_id || u.id,
         summary,
-        extraFields
+        {
+          tenant_id: u.tenant_id || tenantId || memoryStore.activeTenantId,
+          ...extraFields,
+        }
       );
     }
     return nextUser;
@@ -1449,6 +1597,7 @@ const syncPartyCreditAndWriteLedger = (params: {
             updatedUser.firestore_doc_id || updatedUser.id,
             accountSummary,
             {
+              tenant_id: updatedUser.tenant_id || params.tenantId || memoryStore.activeTenantId,
               current_outstanding: updatedUser.current_outstanding,
               utilized_credit: updatedUser.utilized_credit,
               available_credit: updatedUser.available_credit,
@@ -2523,7 +2672,10 @@ const syncSalesRepUserPendingRemittance = (repUserId: string, overrideBalance?: 
       publishUserAccountSummaryToFirestore(
         updatedUser.firestore_doc_id || updatedUser.id,
         updatedUser.account_summary,
-        { pending_remittance: liveBalance }
+        {
+          tenant_id: updatedUser.tenant_id || memoryStore.activeTenantId,
+          pending_remittance: liveBalance,
+        }
       );
     }
   }
@@ -4500,7 +4652,15 @@ export const useAppStore = () => {
       }
     },
 
-    updateDistributor: (id: string, updatedFields: Partial<DistributorInstitution>) => {
+    updateDistributor: async (
+      id: string,
+      updatedFields: Partial<DistributorInstitution>
+    ): Promise<{ success: boolean; error?: string }> => {
+      const previousDistributors = memoryStore.distributors;
+      const previousUsers = memoryStore.users;
+      const previousOrders = memoryStore.orders;
+      const previousAllocations = memoryStore.dispatchAllocations;
+
       const hasBeChange = Object.prototype.hasOwnProperty.call(updatedFields, 'billing_executive_id');
       const normalizedBeId = hasBeChange
         ? updatedFields.billing_executive_id
@@ -4512,24 +4672,97 @@ export const useAppStore = () => {
         ? { ...updatedFields, billing_executive_id: normalizedBeId }
         : updatedFields;
 
-      memoryStore.distributors = (memoryStore.distributors || []).map((d) =>
-        d.id === id ? { ...d, ...effectiveUpdates } : d
-      );
+      let updatedDistributor: DistributorInstitution | undefined;
+      memoryStore.distributors = (memoryStore.distributors || []).map((d) => {
+        if (d.id === id) {
+          updatedDistributor = { ...d, ...effectiveUpdates };
+          return updatedDistributor;
+        }
+        return d;
+      });
 
+      if (!updatedDistributor) {
+        return { success: false, error: 'Distributor not found.' };
+      }
+
+      const syncTasks: Array<Promise<SyncPersistenceOutcome>> = [];
       if (hasBeChange) {
-        syncDeskOwnershipForParties([id], normalizedBeId ?? null, {
-          syncUsers: true,
-          syncDistributors: false,
-          persistDistIds: new Set([id]),
-        });
+        syncTasks.push(
+          ...syncDeskOwnershipForParties([id], normalizedBeId ?? null, {
+            syncUsers: true,
+            syncDistributors: false,
+            persistDistIds: new Set([id]),
+          })
+        );
       }
 
       persist();
 
-      if (isFirebaseConfigured()) {
-        const updated = memoryStore.distributors.find((d) => d.id === id);
-        if (updated) saveRecordToFirestore(COLLECTIONS.DISTRIBUTORS, id, updated);
+      const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
+      const distTenantId = updatedDistributor.tenant_id || memoryStore.activeTenantId;
+      const distPayload = { ...updatedDistributor, tenant_id: distTenantId };
+
+      if (activeToken) {
+        syncTasks.push(
+          fetch(`/api/distributors/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeToken}`,
+            },
+            body: JSON.stringify(effectiveUpdates),
+          })
+            .then(async (res) => {
+              if (!res.ok) {
+                const errBody = await res.json().catch(() => null);
+                const msg = errBody?.error || `Failed to update distributor (HTTP ${res.status}).`;
+                console.warn('[DB SYNC] PATCH /api/distributors rejected:', res.status, msg);
+                return { label: `API distributors/${id}`, ok: false, error: msg };
+              }
+              return { label: `API distributors/${id}`, ok: true };
+            })
+            .catch((err) => {
+              console.warn('[DB SYNC] Failed to update distributor in backend DB:', err);
+              return {
+                label: `API distributors/${id}`,
+                ok: false,
+                error: err instanceof Error ? err.message : 'Network error updating distributor.',
+              };
+            })
+        );
       }
+
+      if (isFirebaseConfigured()) {
+        syncTasks.push(
+          saveRecordToFirestore(COLLECTIONS.DISTRIBUTORS, id, distPayload).then((ok) => ({
+            label: `Firestore distributors/${id}`,
+            ok,
+            error: ok ? undefined : `Failed to persist distributor ${updatedDistributor?.name || id} to Firestore.`,
+          }))
+        );
+      }
+
+      if (syncTasks.length > 0) {
+        const results = await Promise.allSettled(syncTasks);
+        const failures: string[] = [];
+        for (const r of results) {
+          if (r.status === 'rejected') {
+            failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+          } else if (!r.value.ok) {
+            failures.push(r.value.error || `Persistence failed: ${r.value.label}`);
+          }
+        }
+        if (failures.length > 0) {
+          memoryStore.distributors = previousDistributors;
+          memoryStore.users = previousUsers;
+          memoryStore.orders = previousOrders;
+          memoryStore.dispatchAllocations = previousAllocations;
+          persist();
+          return { success: false, error: failures[0] };
+        }
+      }
+
+      return { success: true };
     },
 
     updateDistributorStatus: (id: string, status: DistributorInstitution['phase_status']) => {
@@ -4612,6 +4845,11 @@ export const useAppStore = () => {
         memoryStore.distributors
       );
 
+      const existingDuplicates = findDuplicateOrders(memoryStore.orders, effectiveOrder);
+      if (existingDuplicates.length > 0) {
+        return existingDuplicates;
+      }
+
       const tenantDps = (memoryStore.dispatchPoints || []).filter((dp) => dp.tenant_id === effectiveOrder.tenant_id);
       const splitOrders = splitOrderByDispatchPoint(
         effectiveOrder,
@@ -4635,6 +4873,7 @@ export const useAppStore = () => {
         });
         enrichedSplitOrders.push({
           ...rawSplit,
+          client_request_id: effectiveOrder.client_request_id || rawSplit.client_request_id || null,
           credit_limit_exceeded: exp.creditTracked === false ? false : exp.isExceeded,
           exposure_variance: exp.creditTracked === false ? 0 : exp.fundShortage,
           approved_credit_limit_snapshot: exp.creditTracked === false ? 0 : exp.creditLimit,
@@ -4642,9 +4881,10 @@ export const useAppStore = () => {
         });
       }
 
+      // Apply optimistic in-memory update synchronously (<20ms) so UI updates & modal closes immediately
       memoryStore.orders = [...enrichedSplitOrders, ...memoryStore.orders];
 
-      // Persist each split order, reserve credit & record ORDER_DEBIT in party_ledger (only for credit-tracked parties)
+      // Reserve credit & record ORDER_DEBIT in party_ledger + sync dispatch allocation synchronously in memory
       enrichedSplitOrders.forEach((splitOrd) => {
         syncPartyCreditAndWriteLedger({
           tenantId: splitOrd.tenant_id,
@@ -4658,31 +4898,108 @@ export const useAppStore = () => {
           actorUserId: splitOrd.created_by_user_id || splitOrd.commission_agent_id,
           actorName: splitOrd.order_raiser_name || splitOrd.commission_agent_name,
         });
-
-        const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
-        fetch('/api/orders', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
-          },
-          body: JSON.stringify(splitOrd),
-        })
-          .then(async (res) => {
-            if (!res.ok) {
-              const errBody = await res.json().catch(() => null);
-              console.warn('[DB SYNC] Server rejected POST /api/orders:', errBody?.error || res.status);
-            }
-          })
-          .catch((err) => console.warn('[DB SYNC] Failed to save order to server database:', err));
-
-        if (isFirebaseConfigured()) {
-          saveRecordToFirestore(COLLECTIONS.ORDERS, splitOrd.id, splitOrd);
-        }
         syncDispatchAllocationForOrder(splitOrd);
       });
 
       persist();
+
+      // Dispatch all remote persistence writes concurrently in the background with failure reconciliation
+      const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
+      const firebaseReady = isFirebaseConfigured();
+      const writeTasks: Array<{
+        kind: 'server' | 'firestore';
+        order: Order;
+        promise: Promise<{ ok: boolean; status?: number; error?: string; canonicalOrders?: Order[]; duplicate?: boolean }>;
+      }> = [];
+
+      enrichedSplitOrders.forEach((splitOrd) => {
+        writeTasks.push({
+          kind: 'server',
+          order: splitOrd,
+          promise: fetch('/api/orders', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+            },
+            body: JSON.stringify(splitOrd),
+          }).then(async (res) => {
+            const body = await res.json().catch(() => null);
+            if (!res.ok) {
+              const errMsg = body?.error || `HTTP ${res.status}`;
+              console.warn('[DB SYNC] Server rejected POST /api/orders:', errMsg);
+              return { ok: false, status: res.status, error: errMsg };
+            }
+            return {
+              ok: true,
+              status: res.status,
+              canonicalOrders: Array.isArray(body?.orders) ? (body.orders as Order[]) : undefined,
+              duplicate: Boolean(body?.duplicate),
+            };
+          }),
+        });
+
+        if (firebaseReady) {
+          writeTasks.push({
+            kind: 'firestore',
+            order: splitOrd,
+            promise: saveRecordToFirestore(COLLECTIONS.ORDERS, splitOrd.id, splitOrd).then((saved) => ({
+              ok: saved,
+              error: saved ? undefined : 'Firestore write failed or permission denied.',
+            })),
+          });
+        }
+      });
+
+      if (writeTasks.length > 0) {
+        Promise.allSettled(writeTasks.map((t) => t.promise)).then((results) => {
+          const failedServerHard: Array<{ orderId: string; status?: number; error?: string }> = [];
+          const failureMessages: string[] = [];
+          let reconciledAnyDuplicate = false;
+
+          results.forEach((res, idx) => {
+            const task = writeTasks[idx];
+            if (res.status === 'rejected') {
+              const errText = res.reason?.message || String(res.reason || 'Network error');
+              console.warn(`[DB SYNC] Background ${task.kind} write rejected for ${task.order.order_number}:`, errText);
+              failureMessages.push(`${task.kind === 'server' ? 'Server' : 'Firestore'} (${task.order.order_number}): ${errText}`);
+              return;
+            }
+            const val = res.value;
+            if (!val.ok) {
+              failureMessages.push(`${task.kind === 'server' ? 'Server' : 'Firestore'} (${task.order.order_number}): ${val.error || 'Write failed'}`);
+              if (task.kind === 'server' && val.status && [400, 403, 409].includes(val.status)) {
+                failedServerHard.push({ orderId: task.order.id, status: val.status, error: val.error });
+              }
+              return;
+            }
+            if (task.kind === 'server' && val.duplicate && val.canonicalOrders && val.canonicalOrders.length > 0) {
+              const canonicalById = new Map(val.canonicalOrders.map((co) => [co.id, co]));
+              const optimisticId = task.order.id;
+              const nextOrders = memoryStore.orders.filter((o) => o.id !== optimisticId && !canonicalById.has(o.id));
+              memoryStore.orders = [...val.canonicalOrders, ...nextOrders];
+              reconciledAnyDuplicate = true;
+            }
+          });
+
+          if (failedServerHard.length > 0) {
+            const failedIds = new Set(failedServerHard.map((f) => f.orderId));
+            memoryStore.orders = memoryStore.orders.filter((o) => !failedIds.has(o.id));
+          }
+
+          if (failureMessages.length > 0) {
+            const summary = `Order sync failed — ${failureMessages[0]}`;
+            memoryStore.firebaseErrorMessage = summary;
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('gropulse:sync-error', { detail: { message: summary, failures: failureMessages } }));
+            }
+            persist();
+          } else if (reconciledAnyDuplicate) {
+            persist();
+          }
+        });
+      }
+
       return enrichedSplitOrders;
     },
 
@@ -10730,6 +11047,10 @@ export const useAppStore = () => {
 
       // Persist user updates to backend persistent DB (e.g. BE mapping, dispatch point, sales target)
       const targetUserId = updatedUser?.id || userId;
+      const userTenantId = updatedUser?.tenant_id || memoryStore.activeTenantId;
+      const userPayloadForFirestore = updatedUser
+        ? { ...updatedUser, tenant_id: userTenantId }
+        : undefined;
       const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
       fetch(`/api/users/${encodeURIComponent(targetUserId)}`, {
         method: 'PATCH',
@@ -10741,10 +11062,17 @@ export const useAppStore = () => {
       })
         .then(async (res) => {
           if (res.ok) {
-            if (isFirebaseConfigured() && updatedUser) {
-              saveRecordToFirestore(COLLECTIONS.USERS, updatedUser.firestore_doc_id || updatedUser.id, updatedUser);
+            if (isFirebaseConfigured() && userPayloadForFirestore) {
+              saveRecordToFirestore(
+                COLLECTIONS.USERS,
+                userPayloadForFirestore.firestore_doc_id || userPayloadForFirestore.id,
+                userPayloadForFirestore
+              );
               changedDispatchPoints.forEach((dp) => {
-                saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+                saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, {
+                  ...dp,
+                  tenant_id: dp.tenant_id || userTenantId,
+                });
               });
             }
             return;
@@ -10757,19 +11085,33 @@ export const useAppStore = () => {
             persist();
             return;
           }
-          if (isFirebaseConfigured() && updatedUser) {
-            saveRecordToFirestore(COLLECTIONS.USERS, updatedUser.firestore_doc_id || updatedUser.id, updatedUser);
+          if (isFirebaseConfigured() && userPayloadForFirestore) {
+            saveRecordToFirestore(
+              COLLECTIONS.USERS,
+              userPayloadForFirestore.firestore_doc_id || userPayloadForFirestore.id,
+              userPayloadForFirestore
+            );
             changedDispatchPoints.forEach((dp) => {
-              saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+              saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, {
+                ...dp,
+                tenant_id: dp.tenant_id || userTenantId,
+              });
             });
           }
         })
         .catch((err) => {
           console.warn('[DB SYNC] Failed to update user in backend DB:', err);
-          if (isFirebaseConfigured() && updatedUser) {
-            saveRecordToFirestore(COLLECTIONS.USERS, updatedUser.firestore_doc_id || updatedUser.id, updatedUser);
+          if (isFirebaseConfigured() && userPayloadForFirestore) {
+            saveRecordToFirestore(
+              COLLECTIONS.USERS,
+              userPayloadForFirestore.firestore_doc_id || userPayloadForFirestore.id,
+              userPayloadForFirestore
+            );
             changedDispatchPoints.forEach((dp) => {
-              saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, dp);
+              saveRecordToFirestore(COLLECTIONS.DISPATCH_POINTS, dp.id, {
+                ...dp,
+                tenant_id: dp.tenant_id || userTenantId,
+              });
             });
           }
         });
@@ -11115,11 +11457,11 @@ export const useAppStore = () => {
     },
 
     // Permanent Roster Re-assignment & Order Raiser (CFS / SE / Distributor) Mapping
-    updateCAAssignments: (
+    updateCAAssignments: async (
       agentUserIds: string[],
       newBillingExecutiveId?: string | null,
       _newDispatchPointId?: string | null
-    ): { success: boolean; error?: string } => {
+    ): Promise<{ success: boolean; error?: string }> => {
       const actorUser = memoryStore.currentUserId
         ? memoryStore.users.find((u) => u.id === memoryStore.currentUserId)
         : undefined;
@@ -11153,8 +11495,18 @@ export const useAppStore = () => {
           : undefined;
 
       const activeToken = memoryStore.authToken || getSavedSession()?.token || null;
+      if (!activeToken) {
+        return { success: false, error: 'Authentication required. Please sign in again.' };
+      }
+
+      const previousUsers = memoryStore.users;
+      const previousDistributors = memoryStore.distributors;
+      const previousOrders = memoryStore.orders;
+      const previousAllocations = memoryStore.dispatchAllocations;
+
       const updatedUserIds = new Set<string>();
       const updatedDistIds = new Set<string>();
+      const syncTasks: Array<Promise<SyncPersistenceOutcome>> = [];
 
       // 1. Update matching users (Commission Agents, Sales Executives, Distributors)
       memoryStore.users = memoryStore.users.map((u) => {
@@ -11165,24 +11517,54 @@ export const useAppStore = () => {
             dispatch_point_id: u.role === 'DISPATCHER' ? u.dispatch_point_id : null,
           };
           updatedUserIds.add(u.id);
+          const userTenantId = u.tenant_id || memoryStore.activeTenantId;
           if (isFirebaseConfigured()) {
-            saveRecordToFirestore(COLLECTIONS.USERS, u.firestore_doc_id || u.id, {
-              billing_executive_id: updated.billing_executive_id,
-              dispatch_point_id: updated.dispatch_point_id,
-            });
+            syncTasks.push(
+              saveRecordToFirestore(COLLECTIONS.USERS, u.firestore_doc_id || u.id, {
+                tenant_id: userTenantId,
+                billing_executive_id: updated.billing_executive_id,
+                dispatch_point_id: updated.dispatch_point_id,
+              }).then((ok) => ({
+                label: `Firestore users/${u.id}`,
+                ok,
+                error: ok ? undefined : `Failed to persist user ${u.name || u.id} to Firestore.`,
+              }))
+            );
           }
-          fetch(`/api/users/${encodeURIComponent(u.id)}`, {
-            method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
-            },
-            body: JSON.stringify({
-              billing_executive_id: updated.billing_executive_id,
-            }),
-          }).catch((err) => {
-            console.warn('[DB SYNC] Failed to sync reassigned BE for user:', u.id, err);
-          });
+          syncTasks.push(
+            fetch(`/api/users/${encodeURIComponent(u.id)}`, {
+              method: 'PATCH',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${activeToken}`,
+              },
+              body: JSON.stringify({
+                billing_executive_id: updated.billing_executive_id,
+                dispatch_point_id: updated.dispatch_point_id,
+              }),
+            })
+              .then(async (res) => {
+                if (!res.ok) {
+                  const errBody = await res.json().catch(() => null);
+                  const msg =
+                    errBody?.error || `Failed to reassign user ${u.name || u.id} (HTTP ${res.status}).`;
+                  console.warn('[DB SYNC] Failed to sync reassigned BE for user:', u.id, msg);
+                  return { label: `API users/${u.id}`, ok: false, error: msg };
+                }
+                return { label: `API users/${u.id}`, ok: true };
+              })
+              .catch((err) => {
+                console.warn('[DB SYNC] Failed to sync reassigned BE for user:', u.id, err);
+                return {
+                  label: `API users/${u.id}`,
+                  ok: false,
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : `Network error reassigning user ${u.name || u.id}.`,
+                };
+              })
+          );
           return updated;
         }
         return u;
@@ -11196,11 +11578,53 @@ export const useAppStore = () => {
             billing_executive_id: normalizedBeId !== undefined ? normalizedBeId : d.billing_executive_id,
           };
           updatedDistIds.add(d.id);
+          const distTenantId = d.tenant_id || memoryStore.activeTenantId;
           if (isFirebaseConfigured()) {
-            saveRecordToFirestore(COLLECTIONS.DISTRIBUTORS, d.id, {
-              billing_executive_id: updated.billing_executive_id,
-            });
+            syncTasks.push(
+              saveRecordToFirestore(COLLECTIONS.DISTRIBUTORS, d.id, {
+                tenant_id: distTenantId,
+                billing_executive_id: updated.billing_executive_id,
+              }).then((ok) => ({
+                label: `Firestore distributors/${d.id}`,
+                ok,
+                error: ok ? undefined : `Failed to persist distributor ${d.name || d.id} to Firestore.`,
+              }))
+            );
           }
+          syncTasks.push(
+            fetch(`/api/distributors/${encodeURIComponent(d.id)}`, {
+              method: 'PATCH',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${activeToken}`,
+              },
+              body: JSON.stringify({
+                billing_executive_id: updated.billing_executive_id,
+              }),
+            })
+              .then(async (res) => {
+                if (!res.ok) {
+                  const errBody = await res.json().catch(() => null);
+                  const msg =
+                    errBody?.error ||
+                    `Failed to reassign distributor ${d.name || d.id} (HTTP ${res.status}).`;
+                  console.warn('[DB SYNC] Failed to sync reassigned BE for distributor:', d.id, msg);
+                  return { label: `API distributors/${d.id}`, ok: false, error: msg };
+                }
+                return { label: `API distributors/${d.id}`, ok: true };
+              })
+              .catch((err) => {
+                console.warn('[DB SYNC] Failed to sync reassigned BE for distributor:', d.id, err);
+                return {
+                  label: `API distributors/${d.id}`,
+                  ok: false,
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : `Network error reassigning distributor ${d.name || d.id}.`,
+                };
+              })
+          );
           return updated;
         }
         return d;
@@ -11208,15 +11632,41 @@ export const useAppStore = () => {
 
       // 3. Sync linked User <-> DistributorInstitution records, non-cancelled orders, and dispatchAllocations (audit fields untouched)
       if (normalizedBeId !== undefined) {
-        syncDeskOwnershipForParties(agentUserIds, normalizedBeId, {
-          syncUsers: true,
-          syncDistributors: true,
-          persistUserIds: updatedUserIds,
-          persistDistIds: updatedDistIds,
-        });
+        syncTasks.push(
+          ...syncDeskOwnershipForParties(agentUserIds, normalizedBeId, {
+            syncUsers: true,
+            syncDistributors: true,
+            persistUserIds: updatedUserIds,
+            persistDistIds: updatedDistIds,
+          })
+        );
       }
 
       persist();
+
+      if (syncTasks.length > 0) {
+        const results = await Promise.allSettled(syncTasks);
+        const failures: string[] = [];
+        for (const r of results) {
+          if (r.status === 'rejected') {
+            failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+          } else if (!r.value.ok) {
+            failures.push(r.value.error || `Persistence failed: ${r.value.label}`);
+          }
+        }
+        if (failures.length > 0) {
+          memoryStore.users = previousUsers;
+          memoryStore.distributors = previousDistributors;
+          memoryStore.orders = previousOrders;
+          memoryStore.dispatchAllocations = previousAllocations;
+          persist();
+          return {
+            success: false,
+            error: failures[0],
+          };
+        }
+      }
+
       return { success: true };
     },
 

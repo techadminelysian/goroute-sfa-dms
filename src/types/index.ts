@@ -623,6 +623,7 @@ export interface Order {
   crates_returned?: number;
   fulfillment_source?: 'PRINCIPAL_PO' | 'DEPOT_STOCK' | null;
   parent_order_id?: string | null;
+  client_request_id?: string | null;
   split_sequence?: number;
   po_punched_company_ids?: string[];
   po_ids_by_company?: Record<string, string>;

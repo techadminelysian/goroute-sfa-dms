@@ -60,6 +60,9 @@ import {
   UNMAPPED_DISPATCH_POINT_ID,
 } from '../src/utils/dispatchRouting';
 import {
+  findDuplicateOrderForSingleUpsert,
+} from '../src/utils/orderIdempotency';
+import {
   buildDispatchAllocationFromOrder,
   normalizeDispatchAllocation,
   normalizeInwardReceipt,
@@ -1567,7 +1570,7 @@ export function addDbUser(userData: {
   return { success: true, user: newUser };
 }
 
-export function updateDbUser(userId: string, updates: Partial<User>): User | undefined {
+export async function updateDbUser(userId: string, updates: Partial<User>): Promise<User | undefined> {
   const user = findDbUserById(userId);
   if (!user) return undefined;
 
@@ -1575,30 +1578,47 @@ export function updateDbUser(userId: string, updates: Partial<User>): User | und
   const prevDpId = user.dispatch_point_id;
 
   const { password_hash: _ph, salt: _s, password: _pw, ...safeUpdates } = updates as any;
-  Object.assign(user, safeUpdates);
+  const nextTenantId = safeUpdates.tenant_id || user.tenant_id;
+  const nextUser: User = {
+    ...user,
+    ...safeUpdates,
+    ...(nextTenantId ? { tenant_id: nextTenantId } : {}),
+  };
   if (updates.role) {
-    user.platform = getPlatformForRole(updates.role);
+    nextUser.platform = getPlatformForRole(updates.role);
   }
-  user.user_code =
-    normalizeUserCode(updates.user_code ?? user.user_code, user.role) ||
-    generateNextUserCode(user.role, inMemoryDb.users, user.id);
+  nextUser.user_code =
+    normalizeUserCode(updates.user_code ?? nextUser.user_code, nextUser.role) ||
+    generateNextUserCode(nextUser.role, inMemoryDb.users, nextUser.id);
+  if (!isCreditTrackedUserRole(nextUser.role)) {
+    nextUser.credit_gate_enabled = false;
+    delete nextUser.credit_limit;
+    delete nextUser.current_outstanding;
+    delete nextUser.utilized_credit;
+    delete nextUser.available_credit;
+    delete nextUser.remaining_credit;
+    delete nextUser.fund_shortage;
+  }
+  const targetDocId = nextUser.firestore_doc_id || nextUser.id || userId;
+
+  // Persist directly to Cloud Firestore before committing to in-memory state
+  const db = getFirestoreDb();
+  if (db) {
+    const payload = stripUndefined(sanitizeUserForClient(nextUser));
+    await setDoc(doc(db, 'users', targetDocId), payload, { merge: true }).catch((err) => {
+      console.error('[DATABASE] Firestore update user error:', err);
+      throw err;
+    });
+  }
+
+  Object.assign(user, nextUser);
   if (!isCreditTrackedUserRole(user.role)) {
-    user.credit_gate_enabled = false;
     delete user.credit_limit;
     delete user.current_outstanding;
     delete user.utilized_credit;
     delete user.available_credit;
     delete user.remaining_credit;
     delete user.fund_shortage;
-  }
-  const targetDocId = user.firestore_doc_id || user.id || userId;
-
-  // Persist directly to Cloud Firestore
-  const db = getFirestoreDb();
-  if (db) {
-    setDoc(doc(db, 'users', targetDocId), stripUndefined(sanitizeUserForClient(user)), { merge: true }).catch((err) =>
-      console.error('[DATABASE] Firestore update user error:', err)
-    );
   }
 
   if (
@@ -1612,6 +1632,67 @@ export function updateDbUser(userId: string, updates: Partial<User>): User | und
   }
 
   return user;
+}
+
+export function findDbDistributorById(distributorId: string): DistributorInstitution | undefined {
+  if (!distributorId) return undefined;
+  return (inMemoryDb.distributors || []).find((d) => d.id === distributorId);
+}
+
+export async function findDbDistributorByIdLive(
+  distributorId: string
+): Promise<DistributorInstitution | undefined> {
+  if (!distributorId) return undefined;
+  const cached = findDbDistributorById(distributorId);
+  if (cached) return cached;
+  const db = getFirestoreDb();
+  if (!db) return undefined;
+  try {
+    const snap = await getDoc(doc(db, 'distributors', distributorId));
+    if (!snap.exists()) return undefined;
+    const raw = snap.data() as DistributorInstitution;
+    const hydrated: DistributorInstitution = { ...raw, id: raw.id || snap.id };
+    inMemoryDb.distributors = [...(inMemoryDb.distributors || []), hydrated];
+    return hydrated;
+  } catch (err) {
+    console.error('[DATABASE] Firestore live distributor lookup error:', err);
+    return undefined;
+  }
+}
+
+export async function updateDbDistributor(
+  distributorId: string,
+  updates: Partial<DistributorInstitution>
+): Promise<DistributorInstitution | undefined> {
+  const existing = await findDbDistributorByIdLive(distributorId);
+  if (!existing) return undefined;
+
+  const { id: _ignoredId, ...safeUpdates } = updates as any;
+  const nextTenantId = safeUpdates.tenant_id || existing.tenant_id;
+  const nextDistributor: DistributorInstitution = {
+    ...existing,
+    ...safeUpdates,
+    id: existing.id,
+    ...(nextTenantId ? { tenant_id: nextTenantId } : {}),
+  };
+
+  const db = getFirestoreDb();
+  if (db) {
+    await setDoc(
+      doc(db, 'distributors', nextDistributor.id),
+      stripUndefined(nextDistributor),
+      { merge: true }
+    ).catch((err) => {
+      console.error('[DATABASE] Firestore update distributor error:', err);
+      throw err;
+    });
+  }
+
+  inMemoryDb.distributors = (inMemoryDb.distributors || []).map((d) =>
+    d.id === nextDistributor.id ? nextDistributor : d
+  );
+
+  return nextDistributor;
 }
 
 export function syncDbDispatchPointsSupervisor(affectedDpIds?: (string | null | undefined)[]): DispatchPoint[] {
@@ -1962,12 +2043,69 @@ export async function publishDbAccountSummaryForUserIds(
 
     if (db) {
       const targetDocId = u.firestore_doc_id || u.id;
+      const userRef = doc(db, 'users', targetDocId);
+      const mergePayload = stripUndefined({
+        ...(u.tenant_id ? { tenant_id: u.tenant_id } : {}),
+        ...extraFields,
+        account_summary: summary,
+      });
       writes.push(
-        setDoc(
-          doc(db, 'users', targetDocId),
-          stripUndefined({ ...extraFields, account_summary: summary }),
-          { merge: true }
-        ).catch((err) => console.error('[DATABASE] Firestore account_summary merge error:', err))
+        setDoc(userRef, mergePayload, { merge: true }).catch(async (err: any) => {
+          const code = String(err?.code || '').toLowerCase();
+          if (code === 'not-found' || String(err?.message || '').includes('No document to update')) {
+            return;
+          }
+          if (code === 'permission-denied') {
+            try {
+              const snap = await getDoc(userRef);
+              if (snap.exists()) {
+                const raw = snap.data() as {
+                  tenant_id?: string;
+                  password_hash?: string;
+                  salt?: string;
+                  password?: string;
+                };
+                const existingTenantId = raw?.tenant_id || u.tenant_id;
+                const safeRetryPayload = stripUndefined({
+                  ...mergePayload,
+                  ...(existingTenantId ? { tenant_id: existingTenantId } : {}),
+                });
+                const hasLegacySecret = Boolean(raw?.password_hash || raw?.salt || raw?.password);
+                if (hasLegacySecret) {
+                  if (raw.password_hash && raw.salt) {
+                    const migrated = await saveDbUserCredentials(
+                      targetDocId,
+                      u.id,
+                      raw.password_hash,
+                      raw.salt
+                    );
+                    if (!migrated) {
+                      console.error(
+                        `[DATABASE] Firestore account_summary merge aborted: failed to migrate legacy credentials for users/${targetDocId}`
+                      );
+                      return;
+                    }
+                  }
+                  await updateDoc(userRef, {
+                    ...safeRetryPayload,
+                    password_hash: deleteField(),
+                    salt: deleteField(),
+                    password: deleteField(),
+                  });
+                  return;
+                }
+                if (raw?.tenant_id && raw.tenant_id !== mergePayload.tenant_id) {
+                  await setDoc(userRef, safeRetryPayload, { merge: true });
+                  return;
+                }
+              }
+            } catch (retryErr) {
+              console.error('[DATABASE] Firestore account_summary merge retry error:', retryErr);
+              return;
+            }
+          }
+          console.error('[DATABASE] Firestore account_summary merge error:', err);
+        })
       );
     }
   }
@@ -1979,6 +2117,12 @@ export async function publishDbAccountSummaryForUserIds(
 
 export function upsertDbOrder(order: Order): Order {
   const existingIdx = inMemoryDb.orders.findIndex((o) => o.id === order.id || (order.firestore_doc_id && o.firestore_doc_id === order.firestore_doc_id));
+  if (existingIdx < 0) {
+    const duplicateMatch = findDuplicateOrderForSingleUpsert(inMemoryDb.orders, order);
+    if (duplicateMatch) {
+      return duplicateMatch;
+    }
+  }
   const rawId = String(order.id || '').trim();
   const deterministicOrderId =
     rawId && !rawId.startsWith('ord_') && !rawId.startsWith('#') ? `ord_${rawId}` : rawId;

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useAppStore } from '../../data/store';
 import { Order, OrderLine, SKU, Payment, PaymentMode, Retailer, Company, User as AppUser } from '../../types';
 import { StoreOnboardSuccessModal } from '../common/StoreOnboardSuccessModal';
@@ -36,6 +36,7 @@ import {
   computeSalesRepPerformanceMetrics,
 } from '../../utils/salesRepMetrics';
 import { fetchLivePartyCreditFromFirestore } from '../../firebase/firestoreService';
+import { generateClientRequestId } from '../../utils/orderIdempotency';
 import {
   validateGSTIN,
   validatePhoneNumber,
@@ -529,6 +530,30 @@ export const MobileAgentView: React.FC = () => {
   const allowedSkus = useMemo(() => {
     return getAllowedSkusForUser(activeAgent, companies, skus);
   }, [activeAgent, companies, skus]);
+
+  const allowedCompaniesById = useMemo(
+    () => new Map(allowedCompanies.map((c) => [c.id, c])),
+    [allowedCompanies]
+  );
+
+  const allowedSkusById = useMemo(
+    () => new Map(allowedSkus.map((s) => [s.id, s])),
+    [allowedSkus]
+  );
+
+  const allowedSkusByCompanyId = useMemo(() => {
+    const map = new Map<string, SKU[]>();
+    for (const s of allowedSkus) {
+      const list = map.get(s.company_id) || [];
+      list.push(s);
+      map.set(s.company_id, list);
+    }
+    return map;
+  }, [allowedSkus]);
+
+  const [isOrderSubmitting, setIsOrderSubmitting] = useState(false);
+  const orderSubmitLockRef = useRef(false);
+  const orderClientRequestIdRef = useRef<string>(generateClientRequestId('ord_mob'));
 
   const isAccessLocked = useMemo(() => {
     return isFieldUserAccessLocked(activeAgent);
@@ -1055,187 +1080,197 @@ export const MobileAgentView: React.FC = () => {
   // Create Order for the Store (Combined Single Order ID with Multi-Principal Line Tags)
   const handlePunchMultiCompanyOrder = (e: React.FormEvent) => {
     e.preventDefault();
+    if (orderSubmitLockRef.current) return;
+    orderSubmitLockRef.current = true;
+    setIsOrderSubmitting(true);
 
-    if (!selectedRetailer) {
-      alert('Please select a valid store outlet.');
-      return;
-    }
+    try {
+      if (!selectedRetailer) {
+        alert('Please select a valid store outlet.');
+        return;
+      }
 
-    if (isAccessLocked || allowedCompanies.length === 0) {
-      alert('Order Punch Blocked: Zero-Trust Security Policy enforces that you must have at least one Principal Company assigned before punching orders. Please contact your administrator.');
-      return;
-    }
+      if (isAccessLocked || allowedCompanies.length === 0) {
+        alert('Order Punch Blocked: Zero-Trust Security Policy enforces that you must have at least one Principal Company assigned before punching orders. Please contact your administrator.');
+        return;
+      }
 
-    // Ensure all groups belong to allowed companies
-    const unauthorizedGroup = (mobileCompanyGroups || []).find((g) => !allowedCompanyIds.has(g.companyId));
-    if (unauthorizedGroup) {
-      alert('Order Punch Blocked: One or more selected Principal Companies are not authorized for your profile.');
-      return;
-    }
+      // Ensure all groups belong to allowed companies
+      const unauthorizedGroup = (mobileCompanyGroups || []).find((g) => !allowedCompanyIds.has(g.companyId));
+      if (unauthorizedGroup) {
+        alert('Order Punch Blocked: One or more selected Principal Companies are not authorized for your profile.');
+        return;
+      }
 
-    if (mobileOrderStats.totalSkusCount === 0 || mobileOrderStats.totalUnits === 0) {
-      alert('Please add at least one product SKU line with quantity > 0.');
-      return;
-    }
+      if (mobileOrderStats.totalSkusCount === 0 || mobileOrderStats.totalUnits === 0) {
+        alert('Please add at least one product SKU line with quantity > 0.');
+        return;
+      }
 
-    // Enforce SKU uniqueness and Zero-Trust authorization across entire order
-    const seenSkus = new Set<string>();
-    const duplicateSkuNames: string[] = [];
-    for (const g of mobileCompanyGroups || []) {
-      for (const l of g.lines || []) {
-        if (!l.sku_id) continue;
-        const authorizedSku = allowedSkus.find((s) => s.id === l.sku_id);
-        if (!authorizedSku || !allowedCompanyIds.has(authorizedSku.company_id)) {
-          alert('Order Punch Blocked: One or more selected products belong to an unauthorized Principal Company.');
-          return;
-        }
-        if (seenSkus.has(l.sku_id)) {
-          duplicateSkuNames.push(authorizedSku.name || l.sku_id);
-        } else {
-          seenSkus.add(l.sku_id);
+      // Enforce SKU uniqueness and Zero-Trust authorization across entire order
+      const seenSkus = new Set<string>();
+      const duplicateSkuNames: string[] = [];
+      for (const g of mobileCompanyGroups || []) {
+        for (const l of g.lines || []) {
+          if (!l.sku_id) continue;
+          const authorizedSku = allowedSkusById.get(l.sku_id);
+          if (!authorizedSku || !allowedCompanyIds.has(authorizedSku.company_id)) {
+            alert('Order Punch Blocked: One or more selected products belong to an unauthorized Principal Company.');
+            return;
+          }
+          if (seenSkus.has(l.sku_id)) {
+            duplicateSkuNames.push(authorizedSku.name || l.sku_id);
+          } else {
+            seenSkus.add(l.sku_id);
+          }
         }
       }
-    }
 
-    if (duplicateSkuNames.length > 0) {
-      alert(
-        `Duplicate products detected: "${duplicateSkuNames.join(
-          ', '
-        )}".\n\nDuplicate products should not be selected or added in the same order. Please consolidate order quantities into a single line or remove duplicate rows before submitting.`
+      if (duplicateSkuNames.length > 0) {
+        alert(
+          `Duplicate products detected: "${duplicateSkuNames.join(
+            ', '
+          )}".\n\nDuplicate products should not be selected or added in the same order. Please consolidate order quantities into a single line or remove duplicate rows before submitting.`
+        );
+        return;
+      }
+
+      for (const g of mobileCompanyGroups || []) {
+        for (const l of g.lines || []) {
+          if (!l.quantity || l.quantity < 1) {
+            alert('Every product row must have a quantity of at least 1 unit.');
+            return;
+          }
+        }
+      }
+
+      const orderNum = Math.floor(1000 + Math.random() * 9000);
+      const orderId = `ord_mob_comb_${Date.now()}`;
+      const orderNumber = `ORD-GT-${orderNum}`;
+      const today = new Date().toISOString().split('T')[0];
+      const tomorrow = new Date(Date.now() + 86400000).toISOString().split('T')[0];
+
+      const caMapping = applyCAMappingsToOrder(
+        {},
+        activeAgent,
+        users,
+        ''
       );
-      return;
-    }
 
-    for (const g of mobileCompanyGroups || []) {
-      for (const l of g.lines || []) {
-        if (!l.quantity || l.quantity < 1) {
-          alert('Every product row must have a quantity of at least 1 unit.');
-          return;
-        }
-      }
-    }
+      const distinctCompanyIds = Array.from(new Set((mobileCompanyGroups || []).map((g) => g.companyId))) as string[];
+      const companyNames = distinctCompanyIds.map((cid) => allowedCompaniesById.get(cid)?.name || cid);
 
-    const orderNum = Math.floor(1000 + Math.random() * 9000);
-    const orderId = `ord_mob_comb_${Date.now()}`;
-    const orderNumber = `ORD-GT-${orderNum}`;
-    const today = new Date().toISOString().split('T')[0];
-    const tomorrow = new Date(Date.now() + 86400000).toISOString().split('T')[0];
+      const allCompiledLines: OrderLine[] = [];
 
-    const caMapping = applyCAMappingsToOrder(
-      {},
-      activeAgent,
-      users,
-      ''
-    );
+      (mobileCompanyGroups || []).forEach((group, gIdx) => {
+        const comp = allowedCompaniesById.get(group.companyId);
 
-    const distinctCompanyIds = Array.from(new Set((mobileCompanyGroups || []).map((g) => g.companyId))) as string[];
-    const companyNames = distinctCompanyIds.map((cid) => (allowedCompanies || []).find((c) => c.id === cid)?.name || cid);
+        (group.lines || []).forEach((l, lIdx) => {
+          const targetSku = allowedSkusById.get(l.sku_id);
+          if (!targetSku) return;
+          const rate = targetSku.selling_price || 0;
+          const landing = targetSku.landing_price || 0;
+          const isBelow = rate < landing;
+          const lineQty = l.quantity || 1;
 
-    const allCompiledLines: OrderLine[] = [];
-
-    (mobileCompanyGroups || []).forEach((group, gIdx) => {
-      const comp = (allowedCompanies || []).find((c) => c.id === group.companyId);
-
-      (group.lines || []).forEach((l, lIdx) => {
-        const targetSku = (allowedSkus || []).find((s) => s.id === l.sku_id);
-        if (!targetSku) return;
-        const rate = targetSku.selling_price || 0;
-        const landing = targetSku.landing_price || 0;
-        const isBelow = rate < landing;
-        const lineQty = l.quantity || 1;
-
-        allCompiledLines.push({
-          id: `ol_mob_${Date.now()}_${gIdx}_${lIdx}`,
-          tenant_id: activeTenant?.id || 't1',
-          order_id: orderId,
-          sku_id: targetSku.id,
-          sku_name: targetSku.name || 'SKU',
-          quantity: lineQty,
-          unit_price: rate,
-          landing_price: landing,
-          total: lineQty * rate,
-          is_below_cost: isBelow,
-          expected_claim_total: isBelow ? (landing - rate) * lineQty : 0,
-          company_id: group.companyId,
-          company_name: comp?.name || 'Principal',
+          allCompiledLines.push({
+            id: `ol_mob_${Date.now()}_${gIdx}_${lIdx}`,
+            tenant_id: activeTenant?.id || 't1',
+            order_id: orderId,
+            sku_id: targetSku.id,
+            sku_name: targetSku.name || 'SKU',
+            quantity: lineQty,
+            unit_price: rate,
+            landing_price: landing,
+            total: lineQty * rate,
+            is_below_cost: isBelow,
+            expected_claim_total: isBelow ? (landing - rate) * lineQty : 0,
+            company_id: group.companyId,
+            company_name: comp?.name || 'Principal',
+          });
         });
       });
-    });
 
-    const inclusive = recalculateOrderInclusiveTax(allCompiledLines, skus, { useVerifiedQty: false });
-    const hasBelow = inclusive.lines.some((l) => l.is_below_cost);
+      const inclusive = recalculateOrderInclusiveTax(allCompiledLines, skus, { useVerifiedQty: false });
+      const hasBelow = inclusive.lines.some((l) => l.is_below_cost);
 
-    const rawBEId = caMapping.billing_executive_id || activeAgent?.billing_executive_id || null;
-    const assignedBEId = resolveEffectiveBEId(rawBEId, users);
-    const assignedDPId = resolveDispatchPointIdForCompany(
-      distinctCompanyIds[0] || '',
-      companies,
-      dispatchPoints
-    );
+      const rawBEId = caMapping.billing_executive_id || activeAgent?.billing_executive_id || null;
+      const assignedBEId = resolveEffectiveBEId(rawBEId, users);
+      const assignedDPId = resolveDispatchPointIdForCompany(
+        distinctCompanyIds[0] || '',
+        companies,
+        dispatchPoints
+      );
 
-    const combinedOrder: Order = {
-      id: orderId,
-      tenant_id: activeTenant?.id || 't1',
-      order_number: orderNumber,
-      channel: 'GT',
-      company_id: distinctCompanyIds.length === 1 ? distinctCompanyIds[0] : 'MULTI',
-      company_ids: distinctCompanyIds,
-      retailer_id: selectedRetailer?.id || '',
-      retailer_name_raw: selectedRetailer?.name || 'Store',
-      beat_name: selectedRetailer?.beat_name || '',
-      dispatch_point_id: assignedDPId,
-      billing_executive_id: assignedBEId,
-      created_by_user_id: activeAgent?.id || caMapping.commission_agent_id || '',
-      order_source_role: caMapping.order_source_role || activeAgent?.role || 'COMMISSION_AGENT',
-      order_raiser_name: caMapping.order_raiser_name || activeAgent?.name || agentName,
-      commission_agent_id: caMapping.commission_agent_id || null,
-      commission_agent_name: caMapping.commission_agent_name || undefined,
-      order_date: today,
-      delivery_date: tomorrow,
-      status: 'PENDING_VERIFICATION',
-      total_amount: inclusive.totalAmount,
-      total_payable: inclusive.totalAmount,
-      tax_amount: inclusive.taxAmount,
-      gst_amount: inclusive.taxAmount,
-      taxable_subtotal: inclusive.taxableSubtotal,
-      gross_subtotal: inclusive.taxableSubtotal,
-      is_tax_inclusive: true,
-      lines: inclusive.lines,
-      has_below_cost_lines: hasBelow,
-      exception_comment: mobileVisitNotes.trim()
-        ? `[Multi-Company: ${companyNames.join(', ')}] ${mobileVisitNotes}`
-        : `[Multi-Company: ${companyNames.join(', ')}] Field Beat Order`,
-      source_type: 'GT_AGENT',
-    };
+      const combinedOrder: Order = {
+        id: orderId,
+        tenant_id: activeTenant?.id || 't1',
+        order_number: orderNumber,
+        client_request_id: orderClientRequestIdRef.current,
+        channel: 'GT',
+        company_id: distinctCompanyIds.length === 1 ? distinctCompanyIds[0] : 'MULTI',
+        company_ids: distinctCompanyIds,
+        retailer_id: selectedRetailer?.id || '',
+        retailer_name_raw: selectedRetailer?.name || 'Store',
+        beat_name: selectedRetailer?.beat_name || '',
+        dispatch_point_id: assignedDPId,
+        billing_executive_id: assignedBEId,
+        created_by_user_id: activeAgent?.id || caMapping.commission_agent_id || '',
+        order_source_role: caMapping.order_source_role || activeAgent?.role || 'COMMISSION_AGENT',
+        order_raiser_name: caMapping.order_raiser_name || activeAgent?.name || agentName,
+        commission_agent_id: caMapping.commission_agent_id || null,
+        commission_agent_name: caMapping.commission_agent_name || undefined,
+        order_date: today,
+        delivery_date: tomorrow,
+        status: 'PENDING_VERIFICATION',
+        total_amount: inclusive.totalAmount,
+        total_payable: inclusive.totalAmount,
+        tax_amount: inclusive.taxAmount,
+        gst_amount: inclusive.taxAmount,
+        taxable_subtotal: inclusive.taxableSubtotal,
+        gross_subtotal: inclusive.taxableSubtotal,
+        is_tax_inclusive: true,
+        lines: inclusive.lines,
+        has_below_cost_lines: hasBelow,
+        exception_comment: mobileVisitNotes.trim()
+          ? `[Multi-Company: ${companyNames.join(', ')}] ${mobileVisitNotes}`
+          : `[Multi-Company: ${companyNames.join(', ')}] Field Beat Order`,
+        source_type: 'GT_AGENT',
+      };
 
-    const createdOrders = addOrder(combinedOrder);
-    const pickupLocations = getDispatchPickupBreakdown(createdOrders, companies, skus, dispatchPoints);
+      const createdOrders = addOrder(combinedOrder);
+      orderClientRequestIdRef.current = generateClientRequestId('ord_mob');
+      const pickupLocations = getDispatchPickupBreakdown(createdOrders, companies, skus, dispatchPoints);
 
-    // Show popup summary of created / dynamically split orders & pickup depots
-    setMobileCreatedOrderSummary({
-      order: createdOrders[0] || combinedOrder,
-      splitOrders: createdOrders,
-      pickupLocations,
-      retailerName: selectedRetailer?.name || 'Store Outlet',
-      companyBreakdowns: mobileOrderStats.companyBreakdowns || [],
-    });
+      // Show popup summary of created / dynamically split orders & pickup depots
+      setMobileCreatedOrderSummary({
+        order: createdOrders[0] || combinedOrder,
+        splitOrders: createdOrders,
+        pickupLocations,
+        retailerName: selectedRetailer?.name || 'Store Outlet',
+        companyBreakdowns: mobileOrderStats.companyBreakdowns || [],
+      });
 
-    // Reset lines strictly within allowedCompanies & allowedSkus
-    const firstComp = allowedCompanies[0];
-    const compSkus = firstComp ? allowedSkus.filter((s) => s.company_id === firstComp.id) : allowedSkus;
-    const firstSku = compSkus[0] || allowedSkus[0];
-    setMobileCompanyGroups(
-      firstComp && firstSku
-        ? [
-            {
-              groupId: `mob_grp_${Date.now()}_1`,
-              companyId: firstComp.id,
-              lines: [{ id: `mob_line_${Date.now()}_1`, sku_id: firstSku.id, current_stock: 0, quantity: 10 }],
-            },
-          ]
-        : []
-    );
-    setMobileVisitNotes('');
+      // Reset lines strictly within allowedCompanies & allowedSkus
+      const firstComp = allowedCompanies[0];
+      const compSkus = firstComp ? (allowedSkusByCompanyId.get(firstComp.id) || []) : allowedSkus;
+      const firstSku = compSkus[0] || allowedSkus[0];
+      setMobileCompanyGroups(
+        firstComp && firstSku
+          ? [
+              {
+                groupId: `mob_grp_${Date.now()}_1`,
+                companyId: firstComp.id,
+                lines: [{ id: `mob_line_${Date.now()}_1`, sku_id: firstSku.id, current_stock: 0, quantity: 10 }],
+              },
+            ]
+          : []
+      );
+      setMobileVisitNotes('');
+    } finally {
+      orderSubmitLockRef.current = false;
+      setIsOrderSubmitting(false);
+    }
   };
 
   const isCompletedOrder = (ord: Pick<Order, 'status'>) =>
@@ -2265,11 +2300,11 @@ export const MobileAgentView: React.FC = () => {
           {/* Company-Grouped Product Sections */}
           <div className="space-y-3">
             {mobileCompanyGroups.map((group, gIdx) => {
-              const compObj = allowedCompanies.find((c) => c.id === group.companyId);
-              const compSkus = allowedSkus.filter((s) => s.company_id === group.companyId);
+              const compObj = allowedCompaniesById.get(group.companyId);
+              const compSkus = allowedSkusByCompanyId.get(group.companyId) || [];
               const availableSkusForGroup = compSkus.filter((s) => !allMobileSelectedSkuIds.has(s.id));
               const groupSubtotal = group.lines.reduce((sum, l) => {
-                const sku = allowedSkus.find((s) => s.id === l.sku_id);
+                const sku = allowedSkusById.get(l.sku_id);
                 return sum + (sku?.selling_price || 0) * l.quantity;
               }, 0);
 
@@ -2540,11 +2575,13 @@ export const MobileAgentView: React.FC = () => {
           {/* Submit Button */}
           <button
             type="submit"
-            disabled={!selectedRetailer || agentAssignedStores.length === 0 || isAccessLocked || allowedCompanies.length === 0}
+            disabled={isOrderSubmitting || !selectedRetailer || agentAssignedStores.length === 0 || isAccessLocked || allowedCompanies.length === 0}
             className="w-full py-3.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-extrabold text-xs flex items-center justify-center gap-2 shadow-lg shadow-blue-900/40 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Send size={15} />
-            {isAccessLocked || allowedCompanies.length === 0
+            {isOrderSubmitting
+              ? (language === 'hi' ? 'ऑर्डर सबमिट हो रहा है...' : 'Submitting Order...')
+              : isAccessLocked || allowedCompanies.length === 0
               ? (language === 'hi' ? 'ऑर्डर निर्माण प्रतिबंधित (0 ब्रांड आवंटित)' : 'Order Punching Restricted (0 Brands Assigned)')
               : agentAssignedBeats.length === 0
               ? t('orderPunchingDisabledNoBeats', language)

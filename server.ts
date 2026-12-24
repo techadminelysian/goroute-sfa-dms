@@ -33,6 +33,8 @@ import {
   updateDbUserCompanyScope,
   batchUpdateDbUserCompanyScopes,
   deleteDbUser,
+  findDbDistributorByIdLive,
+  updateDbDistributor,
   getDbOrders,
   findDbOrderById,
   upsertDbOrder,
@@ -68,6 +70,7 @@ import {
   isLegacyRandomDocNumber
 } from "./server/dbService.js";
 import { splitOrderByDispatchPoint } from "./src/utils/dispatchRouting.js";
+import { findDuplicateOrders } from "./src/utils/orderIdempotency.js";
 import { isMobileOnlyRole, getWebPortalBlockedMessage, getPlatformForRole, sanitizeUserForClient, isPlatformAdminUser } from "./src/utils/authClient.js";
 import { isCreditTrackedUserRole, normalizeUserCreditGate, canApproveCreditNoteDiscount } from "./src/utils/creditLedger.js";
 import { normalizeCfsPayoutCycle } from "./src/utils/cfsMarginLedger.js";
@@ -508,6 +511,13 @@ async function startServer() {
     const isDelegationOnly =
       updateKeys.length > 0 && updateKeys.every((k) => delegationFields.has(k));
 
+    const deskAssignmentFields = new Set([
+      "billing_executive_id",
+      "dispatch_point_id",
+    ]);
+    const isDeskAssignmentOnly =
+      updateKeys.length > 0 && updateKeys.every((k) => deskAssignmentFields.has(k));
+
     if (isCreditOrRemittanceOnly) {
       const allowedSyncRoles = new Set(["ADMIN", "SUB_ADMIN", "ACCOUNTANT", "BILLING", "DISPATCHER"]);
       if (!allowedSyncRoles.has(actorUser.role)) {
@@ -516,11 +526,13 @@ async function startServer() {
           error: "Permission denied: Not authorized to update user credit or remittance balances."
         });
       }
-    } else if (isDelegationOnly) {
+    } else if (isDelegationOnly || isDeskAssignmentOnly) {
       if (actorUser.role !== "ADMIN" && actorUser.role !== "SUB_ADMIN") {
         return res.status(403).json({
           success: false,
-          error: "Permission denied: Only Admin or Sub-Admin users can manage BE leave delegation."
+          error: isDelegationOnly
+            ? "Permission denied: Only Admin or Sub-Admin users can manage BE leave delegation."
+            : "Permission denied: Only Admin or Sub-Admin users can manage desk BE assignments."
         });
       }
     } else if (actorUser.role !== "ADMIN") {
@@ -541,11 +553,86 @@ async function startServer() {
       });
     }
 
-    const updated = updateDbUser(userId, { ...safeUpdates, tenant_id: targetUser.tenant_id });
-    if (!updated) {
-      return res.status(404).json({ success: false, error: "User not found." });
+    try {
+      const updated = await updateDbUser(userId, { ...safeUpdates, tenant_id: targetUser.tenant_id });
+      if (!updated) {
+        return res.status(404).json({ success: false, error: "User not found." });
+      }
+      res.json({ success: true, user: sanitizeUserForClient(updated) });
+    } catch (err: any) {
+      console.error("[API] PATCH /api/users/:id Firestore persistence error:", err);
+      res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to persist user update to Firestore."
+      });
     }
-    res.json({ success: true, user: sanitizeUserForClient(updated) });
+  });
+
+  // PATCH /api/distributors/:id - Update distributor institution properties (ADMIN and SUB_ADMIN within same tenant)
+  app.patch("/api/distributors/:id", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required. Bearer token missing."
+      });
+    }
+    const token = authHeader.substring(7).trim();
+    const session = getSession(token);
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        error: "Session expired or invalid."
+      });
+    }
+    const actorUser = await findDbUserByIdLive(session.userId);
+    if (!actorUser) {
+      return res.status(401).json({
+        success: false,
+        error: "User session no longer exists."
+      });
+    }
+    if (actorUser.role !== "ADMIN" && actorUser.role !== "SUB_ADMIN") {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Only Admin or Sub-Admin users can update distributor records."
+      });
+    }
+
+    const distributorId = req.params.id;
+    const {
+      id: _ignoredId,
+      tenant_id: _ignoredTenantId,
+      ...safeUpdates
+    } = (req.body || {}) as Record<string, any>;
+
+    const targetDistributor = await findDbDistributorByIdLive(distributorId);
+    if (!targetDistributor) {
+      return res.status(404).json({ success: false, error: "Distributor not found." });
+    }
+    if (targetDistributor.tenant_id !== actorUser.tenant_id) {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Cannot modify distributors belonging to another tenant."
+      });
+    }
+
+    try {
+      const updated = await updateDbDistributor(distributorId, {
+        ...safeUpdates,
+        tenant_id: targetDistributor.tenant_id,
+      });
+      if (!updated) {
+        return res.status(404).json({ success: false, error: "Distributor not found." });
+      }
+      res.json({ success: true, distributor: updated });
+    } catch (err: any) {
+      console.error("[API] PATCH /api/distributors/:id Firestore persistence error:", err);
+      res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to persist distributor update to Firestore."
+      });
+    }
   });
 
   // DELETE /api/users/:id - Delete user from DB and Cloud Firestore (strictly ADMIN only)
@@ -715,6 +802,17 @@ async function startServer() {
       (db.users || []).filter((u) => u.tenant_id === actorUser.tenant_id),
       (db.distributors || []).filter((d) => d.tenant_id === actorUser.tenant_id)
     );
+    const tenantOrders = (db.orders || []).filter((o) => o.tenant_id === actorUser.tenant_id);
+    const duplicateOrders = findDuplicateOrders(tenantOrders, reconciledOrder);
+    if (duplicateOrders.length > 0 && !tenantOrders.some((o) => o.id === reconciledOrder.id)) {
+      return res.json({
+        success: true,
+        duplicate: true,
+        order: duplicateOrders[0],
+        orders: duplicateOrders,
+        splitCount: duplicateOrders.length,
+      });
+    }
     const splitOrders = splitOrderByDispatchPoint(
       reconciledOrder,
       (db.companies || []).filter((c) => c.tenant_id === actorUser.tenant_id),

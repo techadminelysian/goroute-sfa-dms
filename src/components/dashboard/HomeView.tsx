@@ -574,6 +574,163 @@ export const HomeView: React.FC<HomeViewProps> = ({
     });
   }, [companies, periodOrders, safeSkus]);
 
+  const userById = useMemo(() => new Map((users || []).map((u) => [u.id, u])), [users]);
+
+  const billingHomeMemo = useMemo(() => {
+    if (activeRole !== 'BILLING') return null;
+    const currentBEUser =
+      currentUser?.role === 'BILLING'
+        ? currentUser
+        : users.find((u) => u.id === currentUser?.id && u.role === 'BILLING') || null;
+    const effectiveCurrentBEId = currentBEUser?.id || '';
+    const selfCoverBE = currentBEUser?.delegate_be_id
+      ? userById.get(currentBEUser.delegate_be_id)
+      : undefined;
+    const coveredAbsentBEs = getCoveredAbsentBEs(effectiveCurrentBEId, users);
+    const assignedCAs = users.filter(
+      (u) =>
+        u.role === 'COMMISSION_AGENT' &&
+        resolveEffectiveBEId(u.billing_executive_id, users) === effectiveCurrentBEId
+    );
+    const beQueueOrders = getMappedOrdersForBE(
+      effectiveCurrentBEId,
+      safeOrders,
+      users,
+      distributors
+    );
+    const beMappedPartyIds = getMappedPartyIdsForBE(
+      effectiveCurrentBEId,
+      beQueueOrders,
+      users,
+      distributors
+    );
+    const beInvoices = getMappedInvoicesForBE(safeInvoices, beQueueOrders, beMappedPartyIds);
+    const beCreditNoteRequests = getMappedCreditNoteRequestsForBE(
+      effectiveCurrentBEId,
+      creditNoteRequests || [],
+      beInvoices
+    );
+    const beInvoiceOrderIds = new Set(beInvoices.map((inv) => inv.order_id));
+    const activeWorkOrders = beQueueOrders.filter(
+      (o) =>
+        o.status !== 'CANCELLED' &&
+        o.status !== 'INVOICED' &&
+        o.status !== 'VERIFIED_AND_INVOICED' &&
+        !beInvoiceOrderIds.has(o.id)
+    );
+    const postVerifiedSet = new Set([
+      'VERIFIED',
+      'VERIFIED_BY_BILLING',
+      'CONFIRMED',
+      'READY_FOR_DISPATCH',
+      'APPROVED',
+      'PO_GENERATED',
+      'PUNCHED_TO_PRINCIPAL',
+      'PRINCIPAL_DISPATCHED',
+    ]);
+    const pendingVerificationOrders = sortOldestFirst(
+      activeWorkOrders.filter((o) => {
+        const isVerified = postVerifiedSet.has(o.status) || Boolean(o.verified_at);
+        const isDispatchedOrDelivered = o.status === 'DISPATCHED' || o.status === 'DELIVERED';
+        return !isVerified && !isDispatchedOrDelivered;
+      }),
+      (o) => o.created_at || o.order_date
+    );
+
+    let overLimitCount = 0;
+    let priceVarianceCount = 0;
+    let missingModeCount = 0;
+    const verificationBlockFlagsByOrderId = new Map<
+      string,
+      { overLimit: boolean; priceGap: boolean; missingMode: boolean; isBlocked: boolean }
+    >();
+
+    pendingVerificationOrders.forEach((ord) => {
+      const fin = getOrderFinancialSummary(ord, safeSkus);
+      const exp = resolveOrderCreditExposure({
+        order: ord,
+        overrideOrderValue: fin.totalAmountWithGst,
+        retailers: safeRetailers,
+        distributors,
+        users,
+        orders: safeOrders,
+        invoices: safeInvoices,
+        payments,
+        defaultCreditLimit: creditThreshold,
+      });
+      const overLimit = exp.creditTracked !== false && exp.isExceeded;
+      const priceGap =
+        Boolean(ord.has_below_cost_lines) ||
+        (ord.lines || []).some((l) => l.is_below_cost || l.unit_price < l.landing_price);
+      const missingMode = !ord.order_invoicing_type;
+      const isBlocked = overLimit || priceGap || missingMode;
+
+      if (overLimit) overLimitCount += 1;
+      if (priceGap) priceVarianceCount += 1;
+      if (missingMode) missingModeCount += 1;
+
+      verificationBlockFlagsByOrderId.set(ord.id, {
+        overLimit,
+        priceGap,
+        missingMode,
+        isBlocked,
+      });
+    });
+
+    const blockedHeldOrders = pendingVerificationOrders.filter(
+      (o) => verificationBlockFlagsByOrderId.get(o.id)?.isBlocked
+    );
+    const dispatchedMappedOrders = sortOldestFirst(
+      activeWorkOrders.filter(
+        (o) => o.status === 'DISPATCHED' || o.status === 'PRINCIPAL_DISPATCHED'
+      ),
+      (o) => o.dispatched_at || o.dispatch_date || o.updated_at || o.created_at || o.order_date
+    );
+    const readyToInvoiceOrders = sortOldestFirst(
+      activeWorkOrders.filter((o) => o.status === 'DELIVERED'),
+      (o) => o.delivered_at || o.updated_at || o.dispatched_at || o.created_at || o.order_date
+    );
+    const readyToInvoiceTotalValue = readyToInvoiceOrders.reduce(
+      (sum, ord) => sum + (getOrderFinancialSummary(ord, safeSkus).totalAmountWithGst || 0),
+      0
+    );
+
+    return {
+      currentBEUser,
+      effectiveCurrentBEId,
+      selfCoverBE,
+      coveredAbsentBEs,
+      assignedCAs,
+      beQueueOrders,
+      beMappedPartyIds,
+      beInvoices,
+      beCreditNoteRequests,
+      activeWorkOrders,
+      pendingVerificationOrders,
+      overLimitCount,
+      priceVarianceCount,
+      missingModeCount,
+      verificationBlockFlagsByOrderId,
+      blockedHeldOrders,
+      dispatchedMappedOrders,
+      readyToInvoiceOrders,
+      readyToInvoiceTotalValue,
+    };
+  }, [
+    activeRole,
+    currentUser,
+    users,
+    userById,
+    safeOrders,
+    distributors,
+    safeInvoices,
+    creditNoteRequests,
+    safeSkus,
+    safeRetailers,
+    payments,
+    creditThreshold,
+  ]);
+
   // ---------------------------------------------------------------------------
   // 1. ADMIN / SUB-ADMIN HOME (Cross-Module Overview)
   // ---------------------------------------------------------------------------
@@ -1495,49 +1652,31 @@ export const HomeView: React.FC<HomeViewProps> = ({
   // ---------------------------------------------------------------------------
   // 2. BILLING EXECUTIVE HOME (Billing Queue)
   // ---------------------------------------------------------------------------
-  if (activeRole === 'BILLING') {
-    // Strictly scoped to the signed-in Billing Executive's user ID (no fallback to another BE or 'usr_billing_1')
-    const currentBEUser =
-      currentUser?.role === 'BILLING'
-        ? currentUser
-        : users.find((u) => u.id === currentUser?.id && u.role === 'BILLING') || null;
+  if (activeRole === 'BILLING' && billingHomeMemo) {
+    const {
+      currentBEUser,
+      effectiveCurrentBEId,
+      selfCoverBE,
+      coveredAbsentBEs,
+      assignedCAs,
+      beQueueOrders,
+      beMappedPartyIds,
+      beInvoices,
+      beCreditNoteRequests,
+      activeWorkOrders,
+      pendingVerificationOrders,
+      overLimitCount,
+      priceVarianceCount,
+      missingModeCount,
+      verificationBlockFlagsByOrderId,
+      blockedHeldOrders,
+      dispatchedMappedOrders,
+      readyToInvoiceOrders,
+      readyToInvoiceTotalValue,
+    } = billingHomeMemo;
 
-    const effectiveCurrentBEId = currentBEUser?.id || '';
     const currentBEName = currentBEUser?.name || 'Unassigned BE';
     const isSelfOnLeave = currentBEUser?.leave_status === 'ON_LEAVE';
-    const selfCoverBE = currentBEUser?.delegate_be_id
-      ? users.find((u) => u.id === currentBEUser.delegate_be_id)
-      : undefined;
-
-    // Absent BEs whose desk is currently delegated to this BE
-    const coveredAbsentBEs = getCoveredAbsentBEs(effectiveCurrentBEId, users);
-
-    // Commission Agents assigned to this BE (or covered absent BEs)
-    const assignedCAs = users.filter(
-      (u) =>
-        u.role === 'COMMISSION_AGENT' &&
-        resolveEffectiveBEId(u.billing_executive_id, users) === effectiveCurrentBEId
-    );
-
-    // Unified Single Source of Truth BE-scoped datasets
-    const beQueueOrders = getMappedOrdersForBE(
-      effectiveCurrentBEId,
-      safeOrders,
-      users,
-      distributors
-    );
-    const beMappedPartyIds = getMappedPartyIdsForBE(
-      effectiveCurrentBEId,
-      beQueueOrders,
-      users,
-      distributors
-    );
-    const beInvoices = getMappedInvoicesForBE(safeInvoices, beQueueOrders, beMappedPartyIds);
-    const beCreditNoteRequests = getMappedCreditNoteRequestsForBE(
-      effectiveCurrentBEId,
-      creditNoteRequests || [],
-      beInvoices
-    );
 
     // Helper: identify whether an order belongs to a delegated absent BE desk
     const getCoverSourceBE = (ord: Order) => {
@@ -1559,80 +1698,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
       return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
     };
 
-    const beInvoiceOrderIds = new Set(beInvoices.map((inv) => inv.order_id));
+    void beMappedPartyIds;
+    void activeWorkOrders;
 
-    // Exclude CANCELLED and INVOICED orders from active Home work queues
-    const activeWorkOrders = beQueueOrders.filter(
-      (o) =>
-        o.status !== 'CANCELLED' &&
-        o.status !== 'INVOICED' &&
-        o.status !== 'VERIFIED_AND_INVOICED' &&
-        !beInvoiceOrderIds.has(o.id)
-    );
-
-    // Step 1: Orders Pending Verification (FIFO Oldest-First)
-    const postVerifiedStatuses = [
-      'VERIFIED',
-      'VERIFIED_BY_BILLING',
-      'CONFIRMED',
-      'READY_FOR_DISPATCH',
-      'APPROVED',
-      'PO_GENERATED',
-      'PUNCHED_TO_PRINCIPAL',
-      'PRINCIPAL_DISPATCHED',
-    ];
-    const pendingVerificationOrders = sortOldestFirst(
-      activeWorkOrders.filter((o) => {
-        const isVerified = postVerifiedStatuses.includes(o.status) || Boolean(o.verified_at);
-        const isDispatchedOrDelivered = ['DISPATCHED', 'DELIVERED'].includes(o.status);
-        return !isVerified && !isDispatchedOrDelivered;
-      }),
-      (o) => o.created_at || o.order_date
-    );
-
-    let overLimitCount = 0;
-    let priceVarianceCount = 0;
-    let missingModeCount = 0;
-    const verificationBlockFlagsByOrderId = new Map<
-      string,
-      { overLimit: boolean; priceGap: boolean; missingMode: boolean; isBlocked: boolean }
-    >();
-
-    pendingVerificationOrders.forEach((ord) => {
-      const fin = getOrderFinancialSummary(ord, safeSkus);
-      const exp = resolveOrderCreditExposure({
-        order: ord,
-        overrideOrderValue: fin.totalAmountWithGst,
-        retailers: safeRetailers,
-        distributors,
-        users,
-        orders: safeOrders,
-        invoices: safeInvoices,
-        payments,
-        defaultCreditLimit: creditThreshold,
-      });
-      const overLimit = exp.creditTracked !== false && exp.isExceeded;
-      const priceGap =
-        Boolean(ord.has_below_cost_lines) ||
-        (ord.lines || []).some((l) => l.is_below_cost || l.unit_price < l.landing_price);
-      const missingMode = !ord.order_invoicing_type;
-      const isBlocked = overLimit || priceGap || missingMode;
-
-      if (overLimit) overLimitCount += 1;
-      if (priceGap) priceVarianceCount += 1;
-      if (missingMode) missingModeCount += 1;
-
-      verificationBlockFlagsByOrderId.set(ord.id, {
-        overLimit,
-        priceGap,
-        missingMode,
-        isBlocked,
-      });
-    });
-
-    const blockedHeldOrders = pendingVerificationOrders.filter(
-      (o) => verificationBlockFlagsByOrderId.get(o.id)?.isBlocked
-    );
     const displayedVerificationOrders = beBlockedOnlyFilter
       ? blockedHeldOrders
       : pendingVerificationOrders;
@@ -1644,13 +1712,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
           )
         : '—';
 
-    // Step 2: Out for Delivery (FIFO Oldest-First)
-    const dispatchedMappedOrders = sortOldestFirst(
-      activeWorkOrders.filter(
-        (o) => o.status === 'DISPATCHED' || o.status === 'PRINCIPAL_DISPATCHED'
-      ),
-      (o) => o.dispatched_at || o.dispatch_date || o.updated_at || o.created_at || o.order_date
-    );
     const oldestDispatchedAge =
       dispatchedMappedOrders.length > 0
         ? formatAgeCompact(
@@ -1661,16 +1722,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
               dispatchedMappedOrders[0].order_date
           )
         : '—';
-
-    // Step 3: Delivered, Not Yet Billed (Strictly DELIVERED & Uninvoiced, FIFO Oldest-First)
-    const readyToInvoiceOrders = sortOldestFirst(
-      activeWorkOrders.filter((o) => o.status === 'DELIVERED'),
-      (o) => o.delivered_at || o.updated_at || o.dispatched_at || o.created_at || o.order_date
-    );
-    const readyToInvoiceTotalValue = readyToInvoiceOrders.reduce(
-      (sum, ord) => sum + (getOrderFinancialSummary(ord, safeSkus).totalAmountWithGst || 0),
-      0
-    );
     const oldestDeliveredAge =
       readyToInvoiceOrders.length > 0
         ? formatAgeCompact(
